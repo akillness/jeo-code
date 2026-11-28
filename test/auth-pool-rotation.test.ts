@@ -9,6 +9,7 @@ import {
   resolveCredential,
   rotateCredential,
   hasUnblockedPoolSibling,
+  wrapAndRefreshOAuthPool,
   addApiKeyToPool,
   removeApiKeyFromPool,
   removeOAuthAccount,
@@ -1344,4 +1345,366 @@ test("persistDirPools prunes expired cooldowns across loaded dirs and drops empt
       await resetAuthPoolState();
     }
   }
+});
+
+test("wrapAndRefreshOAuthPool wraps exhausted pool to index 0, clears cooldowns, and refreshes slots from start", async () => {
+  const future = Date.now() + 3_600_000;
+  for (const [idx, email] of ["w1@example.com", "w2@example.com", "w3@example.com"].entries()) {
+    await setOauthCredential("anthropic", {
+      access: `wrap-tok-${idx + 1}-v1`,
+      refresh: `wrap-ref-${idx + 1}-v1`,
+      expires: future,
+      email,
+    });
+  }
+
+  // Start mid-pool at #2 and exhaust #2 -> #3 -> #1.
+  await selectAuthAccount("anthropic", 2);
+  const c2 = await resolveCredential("anthropic");
+  const r23 = await rotateCredential("anthropic", c2, new Error("HTTP 429: Rate limit exceeded"));
+  expect(r23.rotated).toBe(true);
+  const r31 = await rotateCredential("anthropic", r23.credential, new Error("HTTP 429: Rate limit exceeded"));
+  expect(r31.rotated).toBe(true);
+  const rExhausted = await rotateCredential("anthropic", r31.credential, new Error("HTTP 429: Rate limit exceeded"));
+  expect(rExhausted.rotated).toBe(false);
+
+  const refreshOrder: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.anthropic.com/v1/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { refresh_token?: string };
+      const ref = body.refresh_token ?? "";
+      refreshOrder.push(ref);
+      const slotNum = ref.match(/wrap-ref-(\d+)/)?.[1] ?? "0";
+      return new Response(
+        JSON.stringify({
+          access_token: `wrap-tok-${slotNum}-v2`,
+          refresh_token: `wrap-ref-${slotNum}-v2`,
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }) as typeof fetch;
+
+  const wrapped = await wrapAndRefreshOAuthPool("anthropic");
+  expect(wrapped.wrapped).toBe(true);
+  expect(wrapped.toIndex).toBe(0);
+  expect(wrapped.total).toBe(3);
+  expect(wrapped.refreshedCount).toBe(3);
+  expect(wrapped.changedTokenCount).toBe(3);
+  expect(wrapped.toLabel).toBe("w1@example.com");
+  expect(wrapped.credential.kind === "oauth" && wrapped.credential.token).toBe("wrap-tok-1-v2");
+  expect(refreshOrder).toEqual(["wrap-ref-1-v1", "wrap-ref-2-v1", "wrap-ref-3-v1"]);
+
+  const snap = await snapshotProvider("anthropic");
+  expect(snap.accounts?.find(a => a.active)?.index).toBe(0);
+  expect(snap.accounts?.every(a => a.blockedUntil === undefined)).toBe(true);
+  const pool = await getStoredOAuthPool("anthropic");
+  expect(pool.map(e => (typeof e === "string" ? e : e.access))).toEqual([
+    "wrap-tok-1-v2",
+    "wrap-tok-2-v2",
+    "wrap-tok-3-v2",
+  ]);
+});
+
+test("ModelManager.call() wraps to index 0, refreshes OAuth pool from start, and reuses pool after traversing all accounts", async () => {
+  const future = Date.now() + 3_600_000;
+  for (const [idx, email] of ["m1@example.com", "m2@example.com", "m3@example.com"].entries()) {
+    await setOauthCredential("anthropic", {
+      access: `call-tok-${idx + 1}-v1`,
+      refresh: `call-ref-${idx + 1}-v1`,
+      expires: future,
+      email,
+    });
+  }
+  // Start mid-list at account #2 so Pass 1 traverses #2 -> #3 -> #1 before wrapping to #1.
+  await selectAuthAccount("anthropic", 2);
+
+  const seenAuth: string[] = [];
+  const refreshOrder: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.anthropic.com/v1/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { refresh_token?: string };
+      const ref = body.refresh_token ?? "";
+      refreshOrder.push(ref);
+      const slotNum = ref.match(/call-ref-(\d+)/)?.[1] ?? "0";
+      return new Response(
+        JSON.stringify({
+          access_token: `call-tok-${slotNum}-v2`,
+          refresh_token: `call-ref-${slotNum}-v2`,
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    const auth = getHeader(init, "authorization") ?? "";
+    seenAuth.push(auth);
+    if (auth.endsWith("-v1")) {
+      return new Response(
+        JSON.stringify({
+          type: "error",
+          error: { type: "rate_limit_error", message: "Rate limit exceeded" },
+        }),
+        { status: 429, headers: { "content-type": "application/json", "retry-after": "60" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        model: "claude-sonnet-4-6",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: `ok-${auth.replace("Bearer ", "")}` }],
+        usage: { input_tokens: 5, output_tokens: 3 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const manager = createModelManager();
+  const notices: string[] = [];
+  const reply = await manager.call([{ role: "user", content: "wrap test" }], {
+    model: "claude-sonnet-4-6",
+    onNotice: msg => notices.push(msg),
+  });
+
+  expect(reply).toBe("ok-call-tok-1-v2");
+  expect(seenAuth).toEqual([
+    "Bearer call-tok-2-v1",
+    "Bearer call-tok-3-v1",
+    "Bearer call-tok-1-v1",
+    "Bearer call-tok-1-v2",
+  ]);
+  expect(refreshOrder).toEqual(["call-ref-1-v1", "call-ref-2-v1", "call-ref-3-v1"]);
+  expect(notices.some(n => n.includes("pool exhausted") && n.includes("#1/3 (m1@example.com)"))).toBe(true);
+});
+
+test("ModelManager.stream() wraps OAuth pool to index 0, refreshes from start, and rotates across refreshed siblings", async () => {
+  const future = Date.now() + 3_600_000;
+  await setOauthCredential("anthropic", {
+    access: "stream-tok-1-v1",
+    refresh: "stream-ref-1-v1",
+    expires: future,
+    email: "s1@example.com",
+  });
+  await setOauthCredential("anthropic", {
+    access: "stream-tok-2-v1",
+    refresh: "stream-ref-2-v1",
+    expires: future,
+    email: "s2@example.com",
+  });
+
+  const seenAuth: string[] = [];
+  const refreshOrder: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.anthropic.com/v1/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { refresh_token?: string };
+      const ref = body.refresh_token ?? "";
+      refreshOrder.push(ref);
+      const slotNum = ref.match(/stream-ref-(\d+)/)?.[1] ?? "0";
+      return new Response(
+        JSON.stringify({
+          access_token: `stream-tok-${slotNum}-v2`,
+          refresh_token: `stream-ref-${slotNum}-v2`,
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    const auth = getHeader(init, "authorization") ?? "";
+    seenAuth.push(auth);
+    if (auth === "Bearer stream-tok-2-v2") {
+      return sseResponse([
+        'data: {"type":"message_start","message":{"model":"claude-sonnet-4-6"}}\n\n',
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"stream-wrapped-ok"}}\n\n',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+        'data: {"type":"message_stop"}\n\n',
+      ]);
+    }
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: { type: "rate_limit_error", message: "Rate limit exceeded" },
+      }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "30" } },
+    );
+  }) as typeof fetch;
+
+  const manager = createModelManager();
+  const chunks: string[] = [];
+  for await (const chunk of manager.stream([{ role: "user", content: "stream wrap" }], {
+    model: "claude-sonnet-4-6",
+  })) {
+    chunks.push(chunk);
+  }
+
+  expect(chunks.join("")).toBe("stream-wrapped-ok");
+  expect(refreshOrder).toEqual(["stream-ref-1-v1", "stream-ref-2-v1"]);
+  expect(seenAuth).toEqual([
+    "Bearer stream-tok-1-v1",
+    "Bearer stream-tok-2-v1",
+    "Bearer stream-tok-1-v2",
+    "Bearer stream-tok-2-v2",
+  ]);
+});
+
+test("Wrap-around refresh removes invalid_grant slot #1 while refreshing and reusing healthy slot #2", async () => {
+  const future = Date.now() + 3_600_000;
+  await setOauthCredential("anthropic", {
+    access: "dead-on-wrap-1",
+    refresh: "dead-ref-1",
+    expires: future,
+    email: "dead-wrap@example.com",
+  });
+  await setOauthCredential("anthropic", {
+    access: "alive-on-wrap-2",
+    refresh: "alive-ref-2",
+    expires: future,
+    email: "alive-wrap@example.com",
+  });
+
+  const seenAuth: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.anthropic.com/v1/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { refresh_token?: string };
+      if (body.refresh_token === "dead-ref-1") {
+        return new Response(
+          JSON.stringify({ error: "invalid_grant", error_description: "Token revoked" }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          access_token: "alive-on-wrap-2-v2",
+          refresh_token: "alive-ref-2-v2",
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    const auth = getHeader(init, "authorization") ?? "";
+    seenAuth.push(auth);
+    if (auth === "Bearer alive-on-wrap-2-v2") {
+      return new Response(
+        JSON.stringify({
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "survived-after-prune" }],
+          usage: { input_tokens: 4, output_tokens: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: { type: "rate_limit_error", message: "Rate limit exceeded" },
+      }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "20" } },
+    );
+  }) as typeof fetch;
+
+  const manager = createModelManager();
+  const reply = await manager.call([{ role: "user", content: "prune on wrap" }], {
+    model: "claude-sonnet-4-6",
+  });
+  expect(reply).toBe("survived-after-prune");
+  expect(seenAuth).toEqual([
+    "Bearer dead-on-wrap-1",
+    "Bearer alive-on-wrap-2",
+    "Bearer alive-on-wrap-2-v2",
+  ]);
+  const pool = await getStoredOAuthPool("anthropic");
+  expect(pool).toHaveLength(1);
+  expect(typeof pool[0] === "object" && pool[0].email).toBe("alive-wrap@example.com");
+});
+
+test("ModelManager.call() bounds OAuth wrap-around to one cycle when all accounts keep failing", async () => {
+  const future = Date.now() + 3_600_000;
+  await setOauthCredential("anthropic", {
+    access: "bound-tok-1-v1",
+    refresh: "bound-ref-1-v1",
+    expires: future,
+    email: "b1@example.com",
+  });
+  await setOauthCredential("anthropic", {
+    access: "bound-tok-2-v1",
+    refresh: "bound-ref-2-v1",
+    expires: future,
+    email: "b2@example.com",
+  });
+
+  const seenAuth: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.anthropic.com/v1/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { refresh_token?: string };
+      const slotNum = (body.refresh_token ?? "").match(/bound-ref-(\d+)/)?.[1] ?? "0";
+      return new Response(
+        JSON.stringify({
+          access_token: `bound-tok-${slotNum}-v2`,
+          refresh_token: `bound-ref-${slotNum}-v2`,
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    seenAuth.push(getHeader(init, "authorization") ?? "");
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: { type: "rate_limit_error", message: "usage_limit_reached" },
+      }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "3600" } },
+    );
+  }) as typeof fetch;
+
+  const manager = createModelManager();
+  await expect(
+    manager.call([{ role: "user", content: "bounded fail" }], { model: "claude-sonnet-4-6" }),
+  ).rejects.toThrow();
+
+  // Pass 1 (v1: #1, #2) + 1 wrap-around refresh + Pass 2 (v2: #1, #2).
+  expect(seenAuth).toEqual([
+    "Bearer bound-tok-1-v1",
+    "Bearer bound-tok-2-v1",
+    "Bearer bound-tok-1-v2",
+    "Bearer bound-tok-2-v2",
+  ]);
+});
+
+test("resolveCredential refreshes tokens within OAUTH_REFRESH_SKEW_MS and falls back to healthy sibling on transient refresh error", async () => {
+  // Slot #1 expires in 30s (within the 60s OAUTH_REFRESH_SKEW_MS window).
+  await setOauthCredential("anthropic", {
+    access: "skew-tok-1",
+    refresh: "skew-ref-1",
+    expires: Date.now() + 30_000,
+    email: "skew1@example.com",
+  });
+  await setOauthCredential("anthropic", {
+    access: "healthy-tok-2",
+    refresh: "healthy-ref-2",
+    expires: Date.now() + 3_600_000,
+    email: "healthy2@example.com",
+  });
+
+  const refreshCalls: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.anthropic.com/v1/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { refresh_token?: string };
+      refreshCalls.push(body.refresh_token ?? "");
+      return new Response("upstream unavailable", { status: 503 });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }) as typeof fetch;
+
+  const resolved = await resolveCredential("anthropic");
+  expect(refreshCalls).toEqual(["skew-ref-1"]);
+  expect(resolved.kind).toBe("oauth");
+  if (resolved.kind !== "oauth") throw new Error("expected oauth credential");
+  expect(resolved.token).toBe("healthy-tok-2");
 });

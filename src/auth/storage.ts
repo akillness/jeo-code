@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { z } from "zod";
 import {
+  clearConfigReadCache,
   readGlobalConfig,
   readRawGlobalConfig,
   saveConfigPatch,
@@ -886,6 +887,30 @@ async function removeOAuthSlotNoLock(provider: AuthProvider, identityKey: string
   return true;
 }
 
+async function refreshSlotSingleFlight(
+  ownerProvider: OAuthProvider,
+  identityKey: string,
+  accountIndex: number,
+  force?: boolean,
+): Promise<RefreshResult> {
+  const flightKey = `${resolveConfigDir()}\0${ownerProvider}\0${identityKey}`;
+  let refreshPromise = inFlightRefresh.get(flightKey);
+  if (!refreshPromise) {
+    refreshPromise = refreshOAuthSlot(ownerProvider, {
+      identityKey,
+      accountIndex,
+      force,
+    });
+    inFlightRefresh.set(flightKey, refreshPromise);
+    void refreshPromise
+      .finally(() => {
+        inFlightRefresh.delete(flightKey);
+      })
+      .catch(() => {});
+  }
+  return refreshPromise;
+}
+
 /**
  * Refresh a single OAuth slot in the provider's pool (under file lock).
  * Only that slot is updated on success or removed on definitive failure;
@@ -900,6 +925,7 @@ export async function refreshOAuthSlot(
   }
   const lockNonce = await acquireLock(provider);
   try {
+    clearConfigReadCache();
     const cfg = await readGlobalConfig();
     const pool = normalizeOAuthPool(cfg.oauth?.[provider]);
     if (pool.length === 0) {
@@ -1049,6 +1075,7 @@ export async function resolveCredential(
   const dirMap = await getDirPools();
   const runtimeOAuth = getPoolRuntimeEntry(dirMap, `${provider}:oauth`);
   const triedDeadIdentities = new Set<string>();
+  const triedTransientIdentities = new Set<string>();
 
   while (opts?.preferKind !== "api_key") {
     const slots = buildOAuthSlots(provider, cfg, allowFallback).filter(s => !triedDeadIdentities.has(s.identityKey));
@@ -1066,26 +1093,16 @@ export async function resolveCredential(
     const needsRefresh =
       typeof entry !== "string" &&
       !!entry.refresh &&
-      (opts?.forceRefresh || (!!entry.expires && entry.expires <= Date.now()));
+      (opts?.forceRefresh || (!!entry.expires && entry.expires <= Date.now() + OAUTH_REFRESH_SKEW_MS));
 
     if (needsRefresh && isOAuthProvider(chosen.ownerProvider)) {
-      const flightKey = `${resolveConfigDir()}\0${chosen.ownerProvider}\0${chosen.identityKey}`;
-      let refreshPromise = inFlightRefresh.get(flightKey);
-      if (!refreshPromise) {
-        refreshPromise = refreshOAuthSlot(chosen.ownerProvider, {
-          identityKey: chosen.identityKey,
-          accountIndex: chosen.ownerIndex,
-          force: opts?.forceRefresh,
-        });
-        inFlightRefresh.set(flightKey, refreshPromise);
-        void refreshPromise
-          .finally(() => {
-            inFlightRefresh.delete(flightKey);
-          })
-          .catch(() => {});
-      }
       try {
-        const result = await refreshPromise;
+        const result = await refreshSlotSingleFlight(
+          chosen.ownerProvider,
+          chosen.identityKey,
+          chosen.ownerIndex,
+          opts?.forceRefresh,
+        );
         if (result.reason === "refresh_token_invalid") {
           triedDeadIdentities.add(chosen.identityKey);
           cfg = await readGlobalConfig();
@@ -1099,6 +1116,30 @@ export async function resolveCredential(
             return { kind: "none", provider };
           }
           return result.credential;
+        }
+        if (
+          result.reason === "refresh_transient_error" &&
+          opts?.accountIndex === undefined &&
+          !triedTransientIdentities.has(chosen.identityKey)
+        ) {
+          triedTransientIdentities.add(chosen.identityKey);
+          const hasOtherHealthySlot = slots.some(s => {
+            if (s.identityKey === chosen.identityKey || s.dead || triedTransientIdentities.has(s.identityKey)) {
+              return false;
+            }
+            const until = getEffectiveBlockedUntil(runtimeOAuth, s, opts?.model);
+            return !until || until <= Date.now();
+          });
+          if (hasOtherHealthySlot) {
+            runtimeOAuth.blockedUntil.set(chosen.identityKey, Date.now() + DEFAULT_AUTH_FAILURE_COOLDOWN_MS);
+            runtimeOAuth.blockedReason.set(chosen.identityKey, "refresh_transient_error");
+            runtimeOAuth.cursor = (chosen.index + 1) % slots.length;
+            if (opts?.sessionKey && runtimeOAuth.sessionPinned.get(opts.sessionKey) === chosen.identityKey) {
+              runtimeOAuth.sessionPinned.delete(opts.sessionKey);
+            }
+            await persistDirPools();
+            continue;
+          }
         }
         runtimeOAuth.cursor = chosen.index;
         setSessionPin(runtimeOAuth, opts?.sessionKey, chosen.identityKey);
@@ -1292,12 +1333,16 @@ export async function rotateCredential(
     if (candidate.kind === "oauth" && isOAuthProvider(candidate.ownerProvider)) {
       const entry = candidate.entry;
       const needsRefresh =
-        typeof entry === "object" && !!entry.refresh && !!entry.expires && entry.expires <= Date.now();
+        typeof entry === "object" &&
+        !!entry.refresh &&
+        !!entry.expires &&
+        entry.expires <= Date.now() + OAUTH_REFRESH_SKEW_MS;
       if (needsRefresh) {
-        const refreshed = await refreshOAuthSlot(candidate.ownerProvider, {
-          identityKey: candidate.identityKey,
-          accountIndex: candidate.ownerIndex,
-        });
+        const refreshed = await refreshSlotSingleFlight(
+          candidate.ownerProvider,
+          candidate.identityKey,
+          candidate.ownerIndex,
+        );
         if (refreshed.reason === "refresh_token_invalid") {
           cfg = await readGlobalConfig();
           continue;
@@ -1330,8 +1375,8 @@ export async function rotateCredential(
     };
   }
 
-  // All accounts are currently blocked; advance cursor circularly for the next unblocked window.
-  runtime.cursor = (baseIdx + 1) % slots.length;
+  // All accounts are currently blocked; reset cursor to 0 so the next pass wraps cleanly from start of list.
+  runtime.cursor = 0;
   await persistDirPools();
 
   let earliestUnblockAt: number | undefined;
@@ -1354,6 +1399,159 @@ export async function rotateCredential(
   };
 }
 
+
+export interface WrapPoolResult {
+  wrapped: boolean;
+  credential: Credential;
+  total: number;
+  refreshedCount: number;
+  removedDeadCount: number;
+  changedTokenCount: number;
+  toIndex: number;
+  toLabel?: string;
+  reason: string;
+}
+
+/** Return the current number of non-dead OAuth slots configured for `provider`. */
+export async function getOAuthPoolSize(
+  provider: AuthProvider,
+  opts?: { allowGeminiFallback?: boolean },
+): Promise<number> {
+  const cfg = await readGlobalConfig();
+  const allowFallback = !!opts?.allowGeminiFallback && provider === "antigravity";
+  return buildOAuthSlots(provider, cfg, allowFallback).filter(s => !s.dead).length;
+}
+
+/**
+ * Wrap an exhausted OAuth pool back to index 0, clear its active cooldowns,
+ * reload config from disk, refresh refreshable OAuth accounts starting from the
+ * beginning of the pool list, and select the first healthy credential for reuse.
+ */
+export async function wrapAndRefreshOAuthPool(
+  provider: AuthProvider,
+  opts?: {
+    sessionKey?: string;
+    allowGeminiFallback?: boolean;
+    model?: string;
+    forceRefresh?: boolean;
+  },
+): Promise<WrapPoolResult> {
+  clearConfigReadCache();
+  let cfg = await readGlobalConfig();
+  const allowFallback = !!opts?.allowGeminiFallback && provider === "antigravity";
+  const initialSlots = buildOAuthSlots(provider, cfg, allowFallback);
+  if (initialSlots.length === 0) {
+    return {
+      wrapped: false,
+      credential: { kind: "none", provider },
+      total: 0,
+      refreshedCount: 0,
+      removedDeadCount: 0,
+      changedTokenCount: 0,
+      toIndex: 0,
+      reason: "empty_pool",
+    };
+  }
+
+  const dirMap = await getDirPools();
+  const runtime = getPoolRuntimeEntry(dirMap, `${provider}:oauth`);
+  runtime.cursor = 0;
+  if (opts?.sessionKey) {
+    runtime.sessionPinned.delete(opts.sessionKey);
+  }
+
+  const normalizedModel = opts?.model?.trim().toLowerCase();
+  const ownerProviders = new Set<OAuthProvider>();
+  for (const slot of initialSlots) {
+    runtime.blockedUntil.delete(slot.identityKey);
+    runtime.blockedReason.delete(slot.identityKey);
+    if (normalizedModel) {
+      const modelKey = `${slot.identityKey}\0model:${normalizedModel}`;
+      runtime.blockedUntil.delete(modelKey);
+      runtime.blockedReason.delete(modelKey);
+    }
+    if (isOAuthProvider(slot.ownerProvider)) {
+      ownerProviders.add(slot.ownerProvider);
+    }
+  }
+  if (shouldUseSharedPool(resolveConfigDir())) {
+    for (const owner of ownerProviders) {
+      clearSharedCooldown(owner);
+    }
+  }
+
+  let refreshedCount = 0;
+  let removedDeadCount = 0;
+  let changedTokenCount = 0;
+  const shouldForce = opts?.forceRefresh !== false;
+  const now = Date.now();
+
+  for (const slot of initialSlots) {
+    if (!isOAuthProvider(slot.ownerProvider)) continue;
+    const entry = slot.entry;
+    if (!entry || typeof entry === "string" || !entry.refresh) continue;
+    const isExpiring = !!entry.expires && entry.expires <= now + OAUTH_REFRESH_SKEW_MS;
+    if (!shouldForce && !isExpiring) continue;
+
+    const previousToken = entry.access;
+    try {
+      const res = await refreshSlotSingleFlight(
+        slot.ownerProvider,
+        slot.identityKey,
+        slot.ownerIndex,
+        shouldForce,
+      );
+      if (res.reason === "refreshed") {
+        refreshedCount++;
+        if (res.credential.kind === "oauth" && res.credential.token !== previousToken) {
+          changedTokenCount++;
+        }
+      } else if (res.reason === "already_refreshed") {
+        if (res.credential.kind === "oauth" && res.credential.token !== previousToken) {
+          changedTokenCount++;
+        }
+      } else if (res.reason === "refresh_token_invalid") {
+        removedDeadCount++;
+      }
+    } catch {
+      // Preserve slot on unexpected transient failure; caller may still use valid tokens or rotate past it.
+    }
+  }
+
+  cfg = await readGlobalConfig();
+  const finalSlots = buildOAuthSlots(provider, cfg, allowFallback);
+  const chosenIdx = finalSlots.findIndex(slot => !slot.dead && !!oauthEntryAccess(slot.entry));
+  if (chosenIdx === -1) {
+    await persistDirPools();
+    return {
+      wrapped: false,
+      credential: { kind: "none", provider },
+      total: finalSlots.length,
+      refreshedCount,
+      removedDeadCount,
+      changedTokenCount,
+      toIndex: 0,
+      reason: "all_dead",
+    };
+  }
+
+  const chosen = finalSlots[chosenIdx]!;
+  runtime.cursor = chosenIdx;
+  setSessionPin(runtime, opts?.sessionKey, chosen.identityKey);
+  await persistDirPools();
+
+  return {
+    wrapped: true,
+    credential: buildOAuthCredentialFromSlot(chosen),
+    total: finalSlots.length,
+    refreshedCount,
+    removedDeadCount,
+    changedTokenCount,
+    toIndex: chosenIdx,
+    toLabel: formatSlotLabel(chosen),
+    reason: "pool_wrapped_and_refreshed",
+  };
+}
 export async function snapshotProvider(provider: AuthProvider): Promise<AuthSnapshot> {
   const cfg = await readGlobalConfig();
   const oauthSlots = buildOAuthSlots(provider, cfg, false);

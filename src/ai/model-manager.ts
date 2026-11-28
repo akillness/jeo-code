@@ -5,6 +5,8 @@ import {
   resolveCredential,
   rotateCredential,
   hasUnblockedPoolSibling,
+  getOAuthPoolSize,
+  wrapAndRefreshOAuthPool,
   refreshOAuthToken,
   hasOAuthConfigured,
   normalizeOAuthPool,
@@ -13,6 +15,7 @@ import {
   type AuthProvider,
   type Credential,
   type RotateCredentialResult,
+  type WrapPoolResult,
 } from "../auth";
 import "./register-providers"; // side-effect: registers built-in adapters into providerRegistry
 import type { CallOptions, Message, ProviderAdapter, ProviderName } from "./types";
@@ -1068,6 +1071,127 @@ function buildPoolRetryOptions(baseRetry: RetryOptions, canRotateNow: boolean): 
   };
 }
 
+
+const MAX_OAUTH_POOL_WRAP_CYCLES = 1;
+
+interface PoolLoopState {
+  activeCredential: Credential;
+  triedTokens: Set<string>;
+  refreshedCurrent: boolean;
+  wrapCycles: number;
+}
+
+function formatWrapNotice(provider: ProviderName, wrap: WrapPoolResult): string {
+  const toWho = wrap.toLabel ? ` (${wrap.toLabel})` : "";
+  const refreshDetail =
+    wrap.refreshedCount > 0 ? `refreshed ${wrap.refreshedCount}` : "reloaded pool from start";
+  return `[auth-pool] ${provider} pool exhausted — wrapped to #${wrap.toIndex + 1}/${wrap.total}${toWho} (${refreshDetail})`;
+}
+
+async function canRotateOrWrapPool(
+  authProvider: AuthProvider,
+  state: PoolLoopState,
+  opts: { allowGeminiFallback: boolean; model?: string },
+): Promise<boolean> {
+  if (state.activeCredential.kind === "none") return false;
+  if (await hasUnblockedPoolSibling(authProvider, state.activeCredential, opts)) {
+    return true;
+  }
+  if (state.activeCredential.kind === "oauth" && state.wrapCycles < MAX_OAUTH_POOL_WRAP_CYCLES) {
+    const poolSize = await getOAuthPoolSize(authProvider, {
+      allowGeminiFallback: opts.allowGeminiFallback,
+    });
+    if (poolSize >= 2) return true;
+  }
+  return false;
+}
+
+async function advanceCredentialOnError(
+  provider: ProviderName,
+  authProvider: AuthProvider,
+  state: PoolLoopState,
+  err: unknown,
+  opts: {
+    sessionKey?: string;
+    allowGeminiFallback: boolean;
+    model?: string;
+    onNotice?: (message: string) => void;
+  },
+): Promise<boolean> {
+  if (state.activeCredential.kind === "none") return false;
+
+  if (
+    isAuthRejectionError(err) &&
+    state.activeCredential.kind === "oauth" &&
+    !state.refreshedCurrent &&
+    isOAuthProvider(state.activeCredential.provider)
+  ) {
+    state.refreshedCurrent = true;
+    const refreshed = await refreshOAuthToken(state.activeCredential.provider, {
+      token: state.activeCredential.token,
+      force: true,
+    }).catch(() => undefined);
+    if (
+      refreshed?.refreshed &&
+      refreshed.credential.kind === "oauth" &&
+      refreshed.credential.token !== state.activeCredential.token
+    ) {
+      state.activeCredential = normalizeRotatedCredential(provider, refreshed.credential);
+      if (state.activeCredential.kind !== "none") {
+        state.triedTokens.add(state.activeCredential.token);
+      }
+      return true;
+    }
+  }
+
+  const rotation = await rotateCredential(authProvider, state.activeCredential, err, {
+    sessionKey: opts.sessionKey,
+    allowGeminiFallback: opts.allowGeminiFallback,
+    model: opts.model,
+  });
+  if (
+    rotation.rotated &&
+    rotation.credential.kind !== "none" &&
+    !state.triedTokens.has(rotation.credential.token)
+  ) {
+    state.triedTokens.add(rotation.credential.token);
+    state.refreshedCurrent = false;
+    state.activeCredential = normalizeRotatedCredential(provider, rotation.credential);
+    if (provider === "kimi") {
+      setKimiAccountScope(await kimiOauthAccountScope(state.activeCredential));
+    }
+    opts.onNotice?.(formatRotationNotice(provider, rotation));
+    return true;
+  }
+
+  if (state.activeCredential.kind === "oauth" && state.wrapCycles < MAX_OAUTH_POOL_WRAP_CYCLES) {
+    const poolSize = await getOAuthPoolSize(authProvider, {
+      allowGeminiFallback: opts.allowGeminiFallback,
+    });
+    if (poolSize >= 2) {
+      const wrap = await wrapAndRefreshOAuthPool(authProvider, {
+        sessionKey: opts.sessionKey,
+        allowGeminiFallback: opts.allowGeminiFallback,
+        model: opts.model,
+        forceRefresh: true,
+      });
+      if (wrap.wrapped && wrap.credential.kind !== "none") {
+        state.wrapCycles++;
+        state.triedTokens.clear();
+        state.triedTokens.add(wrap.credential.token);
+        state.refreshedCurrent = false;
+        state.activeCredential = normalizeRotatedCredential(provider, wrap.credential);
+        if (provider === "kimi") {
+          setKimiAccountScope(await kimiOauthAccountScope(state.activeCredential));
+        }
+        opts.onNotice?.(formatWrapNotice(provider, wrap));
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
 export function createModelManager(resolve = resolveCall): ModelManager {
   return {
     resolveProvider,
@@ -1090,12 +1214,18 @@ export function createModelManager(resolve = resolveCall): ModelManager {
 
       const authProvider = provider as AuthProvider;
       const allowGeminiFallback = provider === "antigravity" && credential.provider === "gemini";
-      let activeCredential: Credential = credential;
-      const triedTokens = new Set<string>([credential.token]);
-      let refreshedCurrent = false;
+      const poolState: PoolLoopState = {
+        activeCredential: credential,
+        triedTokens: new Set<string>([credential.token]),
+        refreshedCurrent: false,
+        wrapCycles: 0,
+      };
 
       while (true) {
-        const canRotate = await hasUnblockedPoolSibling(authProvider, activeCredential, { allowGeminiFallback, model: callOptions.model });
+        const canRotate = await canRotateOrWrapPool(authProvider, poolState, {
+          allowGeminiFallback,
+          model: callOptions.model,
+        });
         const attemptRetry = buildPoolRetryOptions(retry, canRotate);
         const callAttempt = async () => {
           const scope = currentUsageScope();
@@ -1113,7 +1243,7 @@ export function createModelManager(resolve = resolveCall): ModelManager {
                 },
                 signal: timeout.signal,
               },
-              activeCredential,
+              poolState.activeCredential,
             );
           } finally {
             timeout.cleanup();
@@ -1124,35 +1254,13 @@ export function createModelManager(resolve = resolveCall): ModelManager {
           return await withConnectionContext(() => withRetry(callAttempt, attemptRetry), provider, baseUrl);
         } catch (err) {
           if (callOptions.signal?.aborted || !isPoolRotatableError(err)) throw err;
-
-          if (isAuthRejectionError(err) && activeCredential.kind === "oauth" && !refreshedCurrent && isOAuthProvider(activeCredential.provider)) {
-            refreshedCurrent = true;
-            const refreshed = await refreshOAuthToken(activeCredential.provider, {
-              token: activeCredential.token,
-              force: true,
-            }).catch(() => undefined);
-            if (refreshed?.refreshed && refreshed.credential.kind === "oauth" && refreshed.credential.token !== activeCredential.token) {
-              activeCredential = normalizeRotatedCredential(provider, refreshed.credential);
-              if (activeCredential.kind !== "none") triedTokens.add(activeCredential.token);
-              continue;
-            }
-          }
-
-          const rotation = await rotateCredential(authProvider, activeCredential, err, {
+          const advanced = await advanceCredentialOnError(provider, authProvider, poolState, err, {
             sessionKey: callOptions.sessionKey,
             allowGeminiFallback,
             model: callOptions.model,
+            onNotice: options.onNotice,
           });
-          if (!rotation.rotated || rotation.credential.kind === "none" || triedTokens.has(rotation.credential.token)) {
-            throw err;
-          }
-          triedTokens.add(rotation.credential.token);
-          refreshedCurrent = false;
-          activeCredential = normalizeRotatedCredential(provider, rotation.credential);
-          if (provider === "kimi") {
-            setKimiAccountScope(await kimiOauthAccountScope(activeCredential));
-          }
-          options.onNotice?.(formatRotationNotice(provider, rotation));
+          if (!advanced) throw err;
         }
       }
     },
@@ -1162,13 +1270,18 @@ export function createModelManager(resolve = resolveCall): ModelManager {
         const streamFn = adapter.stream.bind(adapter);
         const authProvider = provider as AuthProvider;
         const allowGeminiFallback = provider === "antigravity" && credential.provider === "gemini";
-        let activeCredential: Credential = credential;
-        const triedTokens = new Set<string>(credential.kind !== "none" ? [credential.token] : []);
-        let refreshedCurrent = false;
+        const poolState: PoolLoopState = {
+          activeCredential: credential,
+          triedTokens: new Set<string>(credential.kind !== "none" ? [credential.token] : []),
+          refreshedCurrent: false,
+          wrapCycles: 0,
+        };
 
         while (true) {
-          const canRotate = activeCredential.kind !== "none"
-            && (await hasUnblockedPoolSibling(authProvider, activeCredential, { allowGeminiFallback, model: callOptions.model }));
+          const canRotate = await canRotateOrWrapPool(authProvider, poolState, {
+            allowGeminiFallback,
+            model: callOptions.model,
+          });
           const attemptRetry = buildPoolRetryOptions(retry, canRotate);
           const abortRef: { current: AbortController | null } = { current: null };
           let usageAttempt: UsageAttempt | undefined;
@@ -1221,7 +1334,7 @@ export function createModelManager(resolve = resolveCall): ModelManager {
             return streamFn(
               messages,
               { ...liveOptions, reasoningEffort: currentEffort, onUsageSnapshot: usage => thisAttempt?.onUsage(usage), onUsage, signal },
-              activeCredential,
+              poolState.activeCredential,
             )[Symbol.asyncIterator]();
           };
           const maxMs = streamMaxMs();
@@ -1251,42 +1364,22 @@ export function createModelManager(resolve = resolveCall): ModelManager {
             if (
               yieldedAny ||
               callOptions.signal?.aborted ||
-              activeCredential.kind === "none" ||
+              poolState.activeCredential.kind === "none" ||
               !(isPoolRotatableError(err) || isStreamIdleError(err))
             ) {
               if (isConnectionError(err)) throw new ConnectionContextError(provider, baseUrl, err);
               throw err;
             }
-
-            if (isAuthRejectionError(err) && activeCredential.kind === "oauth" && !refreshedCurrent && isOAuthProvider(activeCredential.provider)) {
-              refreshedCurrent = true;
-              const refreshed = await refreshOAuthToken(activeCredential.provider, {
-                token: activeCredential.token,
-                force: true,
-              }).catch(() => undefined);
-              if (refreshed?.refreshed && refreshed.credential.kind === "oauth" && refreshed.credential.token !== activeCredential.token) {
-                activeCredential = normalizeRotatedCredential(provider, refreshed.credential);
-                if (activeCredential.kind !== "none") triedTokens.add(activeCredential.token);
-                continue;
-              }
-            }
-
-            const rotation = await rotateCredential(authProvider, activeCredential, err, {
+            const advanced = await advanceCredentialOnError(provider, authProvider, poolState, err, {
               sessionKey: callOptions.sessionKey,
               allowGeminiFallback,
               model: callOptions.model,
+              onNotice: options.onNotice,
             });
-            if (!rotation.rotated || rotation.credential.kind === "none" || triedTokens.has(rotation.credential.token)) {
+            if (!advanced) {
               if (isConnectionError(err)) throw new ConnectionContextError(provider, baseUrl, err);
               throw err;
             }
-            triedTokens.add(rotation.credential.token);
-            refreshedCurrent = false;
-            activeCredential = normalizeRotatedCredential(provider, rotation.credential);
-            if (provider === "kimi") {
-              setKimiAccountScope(await kimiOauthAccountScope(activeCredential));
-            }
-            options.onNotice?.(formatRotationNotice(provider, rotation));
           } finally {
             abortRef.current?.abort();
             usageAttempt?.finish();
@@ -1296,13 +1389,18 @@ export function createModelManager(resolve = resolveCall): ModelManager {
         // Fallback: providers without streaming yield the full response as one chunk.
         const authProvider = provider as AuthProvider;
         const allowGeminiFallback = provider === "antigravity" && credential.provider === "gemini";
-        let activeCredential: Credential = credential;
-        const triedTokens = new Set<string>(credential.kind !== "none" ? [credential.token] : []);
-        let refreshedCurrent = false;
+        const poolState: PoolLoopState = {
+          activeCredential: credential,
+          triedTokens: new Set<string>(credential.kind !== "none" ? [credential.token] : []),
+          refreshedCurrent: false,
+          wrapCycles: 0,
+        };
 
         while (true) {
-          const canRotate = activeCredential.kind !== "none"
-            && (await hasUnblockedPoolSibling(authProvider, activeCredential, { allowGeminiFallback, model: callOptions.model }));
+          const canRotate = await canRotateOrWrapPool(authProvider, poolState, {
+            allowGeminiFallback,
+            model: callOptions.model,
+          });
           const attemptRetry = buildPoolRetryOptions(retry, canRotate);
           const callAttempt = async () => {
             const scope = currentUsageScope();
@@ -1312,7 +1410,7 @@ export function createModelManager(resolve = resolveCall): ModelManager {
               return await adapter.call(
                 messages,
                 { ...callOptions, onUsageSnapshot: usage => usageAttempt?.onUsage(usage), onUsage: usage => { usageAttempt?.onUsage(usage); callOptions.onUsage?.(usage); }, signal: timeout.signal },
-                activeCredential,
+                poolState.activeCredential,
               );
             } finally {
               timeout.cleanup();
@@ -1323,32 +1421,16 @@ export function createModelManager(resolve = resolveCall): ModelManager {
             yield await withConnectionContext(() => withRetry(callAttempt, attemptRetry), provider, baseUrl);
             return;
           } catch (err) {
-            if (callOptions.signal?.aborted || activeCredential.kind === "none" || !isPoolRotatableError(err)) throw err;
-            if (isAuthRejectionError(err) && activeCredential.kind === "oauth" && !refreshedCurrent && isOAuthProvider(activeCredential.provider)) {
-              refreshedCurrent = true;
-              const refreshed = await refreshOAuthToken(activeCredential.provider, {
-                token: activeCredential.token,
-                force: true,
-              }).catch(() => undefined);
-              if (refreshed?.refreshed && refreshed.credential.kind === "oauth" && refreshed.credential.token !== activeCredential.token) {
-                activeCredential = normalizeRotatedCredential(provider, refreshed.credential);
-                if (activeCredential.kind !== "none") triedTokens.add(activeCredential.token);
-                continue;
-              }
+            if (callOptions.signal?.aborted || poolState.activeCredential.kind === "none" || !isPoolRotatableError(err)) {
+              throw err;
             }
-            const rotation = await rotateCredential(authProvider, activeCredential, err, {
+            const advanced = await advanceCredentialOnError(provider, authProvider, poolState, err, {
               sessionKey: callOptions.sessionKey,
               allowGeminiFallback,
               model: callOptions.model,
+              onNotice: options.onNotice,
             });
-            if (!rotation.rotated || rotation.credential.kind === "none" || triedTokens.has(rotation.credential.token)) throw err;
-            triedTokens.add(rotation.credential.token);
-            refreshedCurrent = false;
-            activeCredential = normalizeRotatedCredential(provider, rotation.credential);
-            if (provider === "kimi") {
-              setKimiAccountScope(await kimiOauthAccountScope(activeCredential));
-            }
-            options.onNotice?.(formatRotationNotice(provider, rotation));
+            if (!advanced) throw err;
           }
         }
       }

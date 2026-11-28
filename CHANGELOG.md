@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.16] - 2026-11-28
+_OAuth pool wrap-around refreshes all accounts from index 0 for reuse after full pool exhaustion, with skew-aware proactive refresh and transient sibling fallback._
+
+### Fixed
+- **OAuth Pool Wrap-Around & Refresh-From-Start (`src/auth/storage.ts`, `src/auth/index.ts`, `src/ai/model-manager.ts`):** When every OAuth account in a provider pool is exhausted during a request, clear pool cooldowns/session pin, reset the cursor to index 0, proactively refresh refreshable OAuth accounts from the start of the list (`wrapAndRefreshOAuthPool`), and reuse the refreshed pool up to `MAX_OAUTH_POOL_WRAP_CYCLES = 1` before failing instead of stopping after a single pass.
+- **Proactive Refresh Skew & Transient Sibling Fallback (`src/auth/storage.ts`):** Add `OAUTH_REFRESH_SKEW_MS` (60s) to `resolveCredential()` and `rotateCredential()` so near-expiry OAuth tokens refresh before making requests, preserve `slot.ownerProvider` (including Gemini fallback slots in Antigravity), and fall back to healthy sibling accounts in `resolveCredential()` when a slot's refresh hits a transient failure.
+
 ## [1.0.15] - 2026-11-28
 _Thread orchestration distinguishes partial work from verified completion and supports dispatch-specific evidence in project checks._
 

@@ -2,6 +2,8 @@ export {
   resolveCredential,
   rotateCredential,
   hasUnblockedPoolSibling,
+  getOAuthPoolSize,
+  wrapAndRefreshOAuthPool,
   snapshotProvider,
   getStoredOAuth,
   getStoredOAuthPool,
@@ -35,6 +37,7 @@ export type {
   AuthSnapshotAccount,
   ResolveCredentialOptions,
   RotateCredentialResult,
+  WrapPoolResult,
 } from "./storage";
 export {
   OAUTH_FLOWS,

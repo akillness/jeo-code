@@ -268,7 +268,7 @@ function geminiFetchFailSafe(
 interface GeminiChunk {
   candidates?: { content?: { parts?: { text?: string; thought?: boolean; thoughtSignature?: string; thought_signature?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }[] }; finishReason?: string }[];
   promptFeedback?: { blockReason?: string };
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; cachedContentTokenCount?: number };
   /** A `google.rpc.Status`-shaped in-band error line: Google's streaming endpoints can emit
    *  this as its own SSE `data:` event on an otherwise-live 200 connection (the codebase
    *  already knows this envelope shape from `parseRetryFromBody`'s `"retryDelay"` parsing on
@@ -350,6 +350,23 @@ function throwIfGoogleStreamError(
   throw new ProviderStreamError(provider, err.message ?? "unknown error", err.status, err.code);
 }
 
+function emitGeminiUsage(usage: NonNullable<GeminiChunk["usageMetadata"]>, options: { onUsage?: (u: { inputTokens?: number; outputTokens?: number }) => void; onUsageSnapshot?: (u: { inputUncachedTokens?: number; cacheReadTokens?: number; outputTokens?: number; reasoningTokens?: number }) => void }, includeThoughtsInOnUsage = false): void {
+  const cached = usage.cachedContentTokenCount;
+  const inputUncachedTokens = usage.promptTokenCount !== undefined ? Math.max(0, usage.promptTokenCount - (cached ?? 0)) : undefined;
+  const outputTokens = usage.candidatesTokenCount;
+  const reasoningTokens = usage.thoughtsTokenCount;
+  options.onUsage?.({
+    inputTokens: usage.promptTokenCount,
+    outputTokens: includeThoughtsInOnUsage ? (outputTokens ?? 0) + (reasoningTokens ?? 0) : outputTokens,
+  });
+  options.onUsageSnapshot?.({
+    ...(inputUncachedTokens !== undefined ? { inputUncachedTokens } : {}),
+    ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  });
+}
+
 /**
  * Cloud Code Assist SSE turn for a Google OAuth credential: resolves the
  * projectId (stored → env → lazy loadCodeAssist/onboardUser discovery), POSTs
@@ -401,10 +418,7 @@ async function* ccaTurn(messages: Message[], options: CallOptions, credential: C
     throw new Error(`Gemini (Cloud Code Assist) returned no content${lastEmptyReason ? ` (${lastEmptyReason})` : ""}.`);
   }
   if (lastUsage) {
-    options.onUsage?.({
-      inputTokens: lastUsage.promptTokenCount,
-      outputTokens: (lastUsage.candidatesTokenCount ?? 0) + (lastUsage.thoughtsTokenCount ?? 0),
-    });
+    emitGeminiUsage(lastUsage, options, true);
   }
 }
 
@@ -423,7 +437,7 @@ export const geminiAdapter: ProviderAdapter = {
     const result = (await response.json()) as GeminiChunk;
     captureGeminiSignatures(result, options, new Set());
     if (result.usageMetadata) {
-      options.onUsage?.({ inputTokens: result.usageMetadata.promptTokenCount, outputTokens: result.usageMetadata.candidatesTokenCount });
+      emitGeminiUsage(result.usageMetadata, options);
     }
     const reason = blockedReason(result);
     if (reason) {
@@ -482,7 +496,7 @@ export const geminiAdapter: ProviderAdapter = {
     const envelope = serializeToolCalls(fnCalls);
     if (envelope) yield envelope;
     if (lastUsage) {
-      options.onUsage?.({ inputTokens: lastUsage.promptTokenCount, outputTokens: lastUsage.candidatesTokenCount });
+      emitGeminiUsage(lastUsage, options);
     }
   },
 };

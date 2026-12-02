@@ -85,3 +85,76 @@ test("does not mistake aggregate input tokens for known uncached input", () => {
   expect(record.incomplete).toBe(true);
   expect(record.usage).toEqual({ output: 3 });
 });
+test("persists granular usage snapshots for gemini and antigravity including output and reasoning tokens", () => {
+  const file = fixture();
+  const gemini = createUsageAttempt({ file, sessionId: "s-gem", role: "parent", provider: "gemini", model: "gemini-2.5-pro" });
+  gemini.onUsage({ inputUncachedTokens: 100, cacheReadTokens: 40, outputTokens: 25, reasoningTokens: 15 });
+  gemini.finish();
+
+  const agy = createUsageAttempt({ file, sessionId: "s-agy", role: "parent", provider: "antigravity", model: "gemini-2.5-flash" });
+  agy.onUsage({ inputUncachedTokens: 60, cacheReadTokens: 20, outputTokens: 12, reasoningTokens: 8 });
+  agy.finish();
+
+  const result = records(file);
+  expect(result).toHaveLength(2);
+  expect(result[0]).toMatchObject({ provider: "gemini", usage: { input: 100, cacheRead: 40, output: 25, reasoningTokens: 15 } });
+  expect(result[1]).toMatchObject({ provider: "antigravity", usage: { input: 60, cacheRead: 20, output: 12, reasoningTokens: 8 } });
+});
+test("openai-responses parseResponsesEventWithSnapshot extracts cached and reasoning token details", async () => {
+  const { parseResponsesEvent, parseResponsesEventWithSnapshot } = await import("../src/ai/providers/openai-responses");
+  const payload = JSON.stringify({
+    type: "response.completed",
+    response: {
+      usage: {
+        input_tokens: 150,
+        input_tokens_details: { cached_tokens: 50 },
+        output_tokens: 40,
+        output_tokens_details: { reasoning_tokens: 12 },
+      },
+    },
+  });
+  expect(parseResponsesEvent(payload)).toEqual({
+    completed: true,
+    usage: { inputTokens: 150, outputTokens: 40 },
+  });
+  const { event, usageSnapshot } = parseResponsesEventWithSnapshot(payload);
+  expect(event.completed).toBe(true);
+  expect(event.usage).toEqual({
+    inputTokens: 150,
+    outputTokens: 40,
+  });
+  expect(usageSnapshot).toEqual({
+    inputUncachedTokens: 100,
+    cacheReadTokens: 50,
+    outputTokens: 40,
+    reasoningTokens: 12,
+  });
+});
+
+test("codexResponsesCall forwards both onUsage and granular onUsageSnapshot", async () => {
+  const { codexResponsesCall } = await import("../src/ai/providers/openai-responses");
+  const prevFetch = globalThis.fetch;
+  const snapshots: Array<Record<string, unknown>> = [];
+  const usages: Array<Record<string, unknown>> = [];
+  const sseBody = [
+    'data: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+    'data: {"type":"response.completed","response":{"usage":{"input_tokens":150,"input_tokens_details":{"cached_tokens":50},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":12}}}}\n\n',
+  ].join("");
+  globalThis.fetch = (async () => new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+  try {
+    const out = await codexResponsesCall(
+      [{ role: "user", content: "hi" }],
+      {
+        model: "gpt-5.4",
+        onUsage: u => usages.push(u as Record<string, unknown>),
+        onUsageSnapshot: u => snapshots.push(u as Record<string, unknown>),
+      } as any,
+      { kind: "oauth", provider: "openai", token: "a.b.c" } as any,
+    );
+    expect(out).toBe("ok");
+    expect(usages).toEqual([{ inputTokens: 150, outputTokens: 40 }]);
+    expect(snapshots).toEqual([{ inputUncachedTokens: 100, cacheReadTokens: 50, outputTokens: 40, reasoningTokens: 12 }]);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

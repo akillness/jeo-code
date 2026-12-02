@@ -591,3 +591,33 @@ test("loadProjectContext drops a deleted context file on the next call (disk sta
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+test("loadProjectContext skips guidance .md files with alwaysApply: false in frontmatter", async () => {
+  const tmpDir = await createTempDir();
+  try {
+    const rulesDir = path.join(tmpDir, ".agents", "rules");
+    await fs.mkdir(rulesDir, { recursive: true });
+    await fs.writeFile(
+      path.join(rulesDir, "opt-in.md"),
+      "---\ndescription: Opt-in rule\nalwaysApply: false\n---\n# Opt-in\nDo not auto-load.\n",
+      "utf-8",
+    );
+    await fs.writeFile(
+      path.join(rulesDir, "always.md"),
+      "---\ndescription: Always rule\nalwaysApply: true\n---\n# Always\nAuto-load me.\n",
+      "utf-8",
+    );
+    await fs.writeFile(
+      path.join(rulesDir, "default.md"),
+      "# Default\nNo frontmatter, auto-load me.\n",
+      "utf-8",
+    );
+
+    const context = await loadProjectContext(tmpDir);
+    const paths = context.map(f => f.path);
+    expect(paths).not.toContain(".agents/rules/opt-in.md");
+    expect(paths).toContain(".agents/rules/always.md");
+    expect(paths).toContain(".agents/rules/default.md");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

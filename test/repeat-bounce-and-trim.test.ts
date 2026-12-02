@@ -1,4 +1,7 @@
 import { test, expect, mock } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { trimToolResultsInPlace, historyTokens } from "../src/agent/compaction";
 import type { Message } from "../src/agent/loop";
 
@@ -251,4 +254,56 @@ test("trimToolResultsInPlace: elides OLDEST tool results down to budget, keeps r
   expect(history.filter(m => m.role === "assistant").every(m => m.content.includes('"tool"'))).toBe(true);
   // Under budget already → no-op.
   expect(trimToolResultsInPlace(history, { budgetTokens: before }).trimmed).toBe(0);
+});
+test("cross-step unchanged read deduplication: skips unchanged re-read and invalidates on write", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "jeo-read-dedup-"));
+  try {
+    const filePath = path.join(tmpDir, "note.txt");
+    await fs.writeFile(filePath, "hello world\n", "utf-8");
+
+    let readExecutions = 0;
+    let stepIdx = 0;
+    const responses = [
+      JSON.stringify({ tool: "read", arguments: { filePath } }),
+      JSON.stringify({ tool: "ls", arguments: { dirPath: tmpDir } }),
+      JSON.stringify({ tool: "read", arguments: { filePath } }),
+      JSON.stringify({ tool: "write", arguments: { filePath, content: "updated\n" } }),
+      JSON.stringify({ tool: "read", arguments: { filePath } }),
+      JSON.stringify({ tool: "bash", arguments: { command: "bun test" } }),
+      JSON.stringify({ tool: "done", arguments: { reason: "verified" } }),
+    ];
+
+    await mock.module("../src/agent/loop", () => ({
+      callLlm: async () => responses[stepIdx++] ?? JSON.stringify({ tool: "done", arguments: { reason: "fallback" } }),
+    }));
+
+    const { runAgentLoop } = await import("../src/agent/engine");
+    const history: Message[] = [{ role: "system", content: "sys" }];
+    const result = await runAgentLoop(history, {
+      cwd: tmpDir,
+      maxSteps: 10,
+      budget: { maxExtensions: 0 },
+      tools: {
+        read: async (args) => {
+          readExecutions++;
+          const content = await fs.readFile(String(args.filePath), "utf-8");
+          return { success: true, output: content };
+        },
+        ls: async () => ({ success: true, output: "note.txt" }),
+        write: async (args) => {
+          await fs.writeFile(String(args.filePath), String(args.content), "utf-8");
+          return { success: true, output: "written", mutationMayHaveOccurred: true };
+        },
+        bash: async () => ({ success: true, output: "1 pass 0 fail" }),
+      },
+    });
+
+    expect(result.done).toBe(true);
+    expect(result.doneReason).toBe("verified");
+    expect(readExecutions).toBe(2);
+    const dedupStub = history.find(m => m.role === "user" && m.content.includes("[unchanged since step 1"));
+    expect(dedupStub).toBeDefined();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

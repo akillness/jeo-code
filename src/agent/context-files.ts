@@ -117,9 +117,14 @@ const AGENT_GUIDANCE_EXTENSIONS = new Set([".md", ".json", ".jsonc", ".yaml", ".
 // loadProjectContext runs once per subagent spawn (team/ralph/autopilot); this skips
 // re-reading every unchanged AGENTS.md / guidance file. The cheap fs.stat still runs
 // each call, so an edit (new mtime/size) or deletion is caught immediately. Truncation
-// is applied per call from the raw text, so a differing budget never pollutes the cache.
 const fileContentCache = new Map<string, { sig: string; content: string }>();
 const FILE_CONTENT_CACHE_CAP = 256;
+
+function hasAlwaysApplyFalse(raw: string): boolean {
+  const match = raw.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return false;
+  return /^alwaysApply\s*:\s*(?:false|"false"|'false')\s*(?:#.*)?$/im.test(match[1]);
+}
 
 // `raw` is the untruncated file text, so copy detection (see `guidanceCopyKey`) does not depend on
 // how much budget each copy happened to be read with.
@@ -392,8 +397,10 @@ async function loadSandboxProjectContext(cwd: string): Promise<ProjectContextFil
       : null;
     const file = homeRead ? homeRead.file : guestFile;
     if (!file) continue;
+    const rawContent = homeRead ? homeRead.raw : file.content;
+    if (entry.displayPath.toLowerCase().endsWith(".md") && hasAlwaysApplyFalse(rawContent)) continue;
     // Same project/global copy rule as the unsandboxed loader.
-    const copyKey = guidanceCopyKey(entry.displayPath, homeRead ? homeRead.raw : file.content);
+    const copyKey = guidanceCopyKey(entry.displayPath, rawContent);
     if (seenGuidance.has(copyKey)) continue;
     seenGuidance.add(copyKey);
     const content = file.content.length > remaining ? `${file.content.slice(0, remaining)}\n…(truncated)` : file.content;
@@ -441,6 +448,7 @@ export async function loadProjectContext(cwd = process.cwd()): Promise<ProjectCo
   const addGuidanceFile = async (filePath: string, displayPath: string) => {
     const read = await readContextFileWithRaw(filePath, displayPath, GUIDANCE_CONTEXT_CHARS - guidanceChars);
     if (!read) return;
+    if (displayPath.toLowerCase().endsWith(".md") && hasAlwaysApplyFalse(read.raw)) return;
     const copyKey = guidanceCopyKey(displayPath, read.raw);
     if (seenGuidance.has(copyKey)) return;
     seenGuidance.add(copyKey);

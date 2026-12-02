@@ -1,4 +1,5 @@
 import { describe, it, expect } from "bun:test";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { wikiRootPromptLine, decideWikiSlash } from "../src/commands/launch/wiki-slash";
@@ -17,6 +18,32 @@ describe("wikiRootPromptLine", () => {
     // Must clarify it is the global wiki, NOT the project-scoped .jeo/memory store.
     expect(line).toContain(".jeo/memory/");
     expect(line.startsWith("\n\n")).toBe(true);
+  });
+
+  it("instructs to read index.md first when index.md is <= 32 KiB", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-wiki-small-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "index.md"), "# Small Index\n".repeat(10));
+      const line = wikiRootPromptLine(tmpDir);
+      expect(line).toContain(`read \`${tmpDir}/index.md\` first`);
+      expect(line).not.toContain("DO NOT read the entire");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("instructs NOT to read entire index.md when index.md exceeds 32 KiB", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-wiki-large-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "index.md"), "x".repeat(32_769));
+      const line = wikiRootPromptLine(tmpDir);
+      expect(line).toContain("DO NOT read the entire");
+      expect(line).toContain(`${tmpDir}/index.md`);
+      expect(line).toContain("zg query");
+      expect(line).toContain('lineRange: "1-120"');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

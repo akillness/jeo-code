@@ -10,16 +10,29 @@
  * refresh) in launch.ts; only the textual decision is extracted here.
  */
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { normalizeWikiRoot } from "../../agent/state";
+
+const WIKI_INDEX_LARGE_BYTES = 32_768;
 
 /**
  * System-prompt clause for the global llm-wiki vault, or "" when no root is set.
  * Pure so `composeSystemPrompt` can re-derive it after a mid-session `/wiki`.
  */
 export function wikiRootPromptLine(root: string | undefined): string {
-  return root
-    ? `\n\nGlobal llm-wiki vault: the single shared knowledge wiki for EVERY session lives at \`${root}\` (also exported as $JEO_WIKI_ROOT). On any knowledge/follow-up query read \`${root}/index.md\` first, then its \`wiki/\` pages; file durable findings under \`${root}/wiki/\`. This vault is global on purpose and is NOT \`.jeo/memory/\` (that store is project-scoped, not the wiki).`
-    : "";
+  if (!root) return "";
+  let isLargeIndex = false;
+  try {
+    const stat = fs.statSync(path.join(root, "index.md"));
+    if (stat.size > WIKI_INDEX_LARGE_BYTES) isLargeIndex = true;
+  } catch {
+    // Missing or unreadable index.md falls back to the standard small-index instruction.
+  }
+  const indexGuidance = isLargeIndex
+    ? `On any knowledge/follow-up query, DO NOT read the entire \`${root}/index.md\` (it exceeds 32 KiB); instead search with \`zg query "<q>" -g 'wiki/**' --preview none --limit 5\` or \`rg\`, or inspect only the top Synthesis lines (\`lineRange: "1-120"\`), then read matched \`wiki/\` pages; file durable findings under \`${root}/wiki/\`.`
+    : `On any knowledge/follow-up query read \`${root}/index.md\` first, then its \`wiki/\` pages; file durable findings under \`${root}/wiki/\`.`;
+  return `\n\nGlobal llm-wiki vault: the single shared knowledge wiki for EVERY session lives at \`${root}\` (also exported as $JEO_WIKI_ROOT). ${indexGuidance} This vault is global on purpose and is NOT \`.jeo/memory/\` (that store is project-scoped, not the wiki).`;
 }
 
 /** Outcome of parsing a `/wiki ...` command line. `lines` are printed verbatim. */

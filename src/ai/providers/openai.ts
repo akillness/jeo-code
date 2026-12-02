@@ -266,8 +266,19 @@ export const openaiAdapter: ProviderAdapter = {
     }
     if (!response.ok) throw await providerHttpError("OpenAI", response);
 
-    const result = (await response.json()) as { choices: { message: { content?: string; reasoning_content?: string; reasoning?: string; tool_calls?: { function?: { name?: string; arguments?: string } }[] }; finish_reason?: string }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
-    if (result.usage) options.onUsage?.({ inputTokens: result.usage.prompt_tokens, outputTokens: result.usage.completion_tokens });
+    const result = (await response.json()) as { choices: { message: { content?: string; reasoning_content?: string; reasoning?: string; tool_calls?: { function?: { name?: string; arguments?: string } }[] }; finish_reason?: string }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number }; completion_tokens_details?: { reasoning_tokens?: number } } };
+    if (result.usage) {
+      const cached = result.usage.prompt_tokens_details?.cached_tokens;
+      const inputUncachedTokens = result.usage.prompt_tokens !== undefined ? Math.max(0, result.usage.prompt_tokens - (cached ?? 0)) : undefined;
+      const reasoningTokens = result.usage.completion_tokens_details?.reasoning_tokens;
+      options.onUsage?.({ inputTokens: result.usage.prompt_tokens, outputTokens: result.usage.completion_tokens });
+      options.onUsageSnapshot?.({
+        ...(inputUncachedTokens !== undefined ? { inputUncachedTokens } : {}),
+        ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
+        ...(result.usage.completion_tokens !== undefined ? { outputTokens: result.usage.completion_tokens } : {}),
+        ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+      });
+    }
     const finishReason = result.choices[0]?.finish_reason;
     assertNormalFinish(finishReason);
     // Prefer a native tool call (re-serialized to canonical JSON) over any stray text.
@@ -367,7 +378,19 @@ export const openaiAdapter: ProviderAdapter = {
         }
       }
       if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
-      if (chunk.usage) options.onUsage?.({ inputTokens: chunk.usage.prompt_tokens, outputTokens: chunk.usage.completion_tokens });
+      if (chunk.usage) {
+        const u = chunk.usage as { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number }; completion_tokens_details?: { reasoning_tokens?: number } };
+        const cached = u.prompt_tokens_details?.cached_tokens;
+        const inputUncachedTokens = u.prompt_tokens !== undefined ? Math.max(0, u.prompt_tokens - (cached ?? 0)) : undefined;
+        const reasoningTokens = u.completion_tokens_details?.reasoning_tokens;
+        options.onUsage?.({ inputTokens: u.prompt_tokens, outputTokens: u.completion_tokens });
+        options.onUsageSnapshot?.({
+          ...(inputUncachedTokens !== undefined ? { inputUncachedTokens } : {}),
+          ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
+          ...(u.completion_tokens !== undefined ? { outputTokens: u.completion_tokens } : {}),
+          ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+        });
+      }
     }
     if (!finishReason && (receivedContent || reasoningBuf || toolAcc.size)) {
       throw new Error("OpenAI response incomplete (missing finish_reason).");

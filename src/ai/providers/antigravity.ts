@@ -302,7 +302,20 @@ export function antigravityRequest(messages: Message[], options: CallOptions, cr
   };
 }
 
-type CcaUsage = { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
+type CcaUsage = { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; cachedContentTokenCount?: number };
+function emitCcaUsage(usage: CcaUsage, options: { onUsage?: (u: { inputTokens?: number; outputTokens?: number }) => void; onUsageSnapshot?: (u: { inputUncachedTokens?: number; cacheReadTokens?: number; outputTokens?: number; reasoningTokens?: number }) => void }): void {
+  const cached = usage.cachedContentTokenCount;
+  const inputUncachedTokens = usage.promptTokenCount !== undefined ? Math.max(0, usage.promptTokenCount - (cached ?? 0)) : undefined;
+  const outputTokens = usage.candidatesTokenCount;
+  const reasoningTokens = usage.thoughtsTokenCount;
+  options.onUsage?.({ inputTokens: usage.promptTokenCount, outputTokens: (outputTokens ?? 0) + (reasoningTokens ?? 0) });
+  options.onUsageSnapshot?.({
+    ...(inputUncachedTokens !== undefined ? { inputUncachedTokens } : {}),
+    ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  });
+}
 interface CcaChunk {
   response?: {
     candidates?: { content?: { parts?: { text?: string; thought?: boolean; thoughtSignature?: string; thought_signature?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }[] }; finishReason?: string }[];
@@ -446,7 +459,7 @@ export const antigravityAdapter: ProviderAdapter = {
       fnCalls.push(...functionCallsOf(chunk));
       if (chunk.response?.usageMetadata) usage = chunk.response.usageMetadata;
     }
-    if (usage) options.onUsage?.({ inputTokens: usage.promptTokenCount, outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0) });
+    if (usage) emitCcaUsage(usage, options);
     if (lastEmptyReason && (out || fnCalls.length) && !hasValidToolEnvelopeText(out, fnCalls.length, lastEmptyReason)) {
       throw new Error(`Antigravity Cloud Code Assist response incomplete (${lastEmptyReason}).`);
     }
@@ -487,7 +500,7 @@ export const antigravityAdapter: ProviderAdapter = {
       fnCalls.push(...functionCallsOf(chunk));
       if (chunk.response?.usageMetadata) usage = chunk.response.usageMetadata;
     }
-    if (usage) options.onUsage?.({ inputTokens: usage.promptTokenCount, outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0) });
+    if (usage) emitCcaUsage(usage, options);
     if (lastEmptyReason && (yielded || fnCalls.length) && !hasValidToolEnvelopeText(out, fnCalls.length, lastEmptyReason)) {
       throw new Error(`Antigravity Cloud Code Assist response incomplete (${lastEmptyReason}).`);
     }

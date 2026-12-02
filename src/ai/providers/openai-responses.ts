@@ -200,15 +200,22 @@ export interface ResponsesEvent {
   reasoningItem?: { id: string; encrypted: string };
 }
 
-/** Parse one Responses SSE `data:` payload into a delta / usage / error. */
-export function parseResponsesEvent(data: string): ResponsesEvent {
+export interface ResponsesUsageSnapshot {
+  inputUncachedTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+}
+
+/** Parse one Responses SSE `data:` payload plus optional granular usage snapshot. */
+export function parseResponsesEventWithSnapshot(data: string): { event: ResponsesEvent; usageSnapshot?: ResponsesUsageSnapshot } {
   let o: {
     type?: string;
     delta?: unknown;
     item?: { type?: string; name?: string; id?: string; encrypted_content?: string };
     output_index?: number;
     response?: {
-      usage?: { input_tokens?: number; output_tokens?: number };
+      usage?: { input_tokens?: number; input_tokens_details?: { cached_tokens?: number }; output_tokens?: number; output_tokens_details?: { reasoning_tokens?: number } };
       error?: { message?: string; code?: string };
       incomplete_details?: { reason?: string };
     };
@@ -217,39 +224,63 @@ export function parseResponsesEvent(data: string): ResponsesEvent {
   try {
     o = JSON.parse(data);
   } catch {
-    return {};
+    return { event: {} };
   }
   if (o.type === "response.output_item.added" && o.item?.type === "function_call") {
-    return { toolCallName: o.item.name, toolCallIndex: o.output_index };
+    return { event: { toolCallName: o.item.name, toolCallIndex: o.output_index } };
   }
   // A completed reasoning item carries the encrypted_content we replay later (needs the
   // request's `include: ["reasoning.encrypted_content"]`). Captured on output_item.done.
   if (o.type === "response.output_item.done" && o.item?.type === "reasoning" && o.item.id && o.item.encrypted_content) {
-    return { reasoningItem: { id: o.item.id, encrypted: o.item.encrypted_content } };
+    return { event: { reasoningItem: { id: o.item.id, encrypted: o.item.encrypted_content } } };
   }
   if (o.type === "response.function_call_arguments.delta" && typeof o.delta === "string") {
-    return { toolCallArgsDelta: o.delta, toolCallIndex: o.output_index };
+    return { event: { toolCallArgsDelta: o.delta, toolCallIndex: o.output_index } };
   }
-  if (o.type === "response.output_text.delta" && typeof o.delta === "string") return { delta: o.delta };
+  if (o.type === "response.output_text.delta" && typeof o.delta === "string") return { event: { delta: o.delta } };
   // Reasoning-summary streaming: surface the model's thinking live. Accept the
   // documented `response.reasoning_summary_text.delta` and the Codex backend's
   // `response.reasoning_text.delta` (any reasoning*.delta variant) uniformly.
   if (typeof o.delta === "string" && /^response\.reasoning[a-z_]*\.delta$/.test(o.type ?? "")) {
-    return { reasoningDelta: o.delta };
+    return { event: { reasoningDelta: o.delta } };
   }
   // `response.incomplete` (max_output_tokens / content filter) also carries usage — don't drop it.
   if (o.type === "response.completed" || o.type === "response.incomplete") {
+    const raw = o.response?.usage;
+    const cached = raw?.input_tokens_details?.cached_tokens;
+    const inputUncachedTokens = raw?.input_tokens !== undefined ? Math.max(0, raw.input_tokens - (cached ?? 0)) : undefined;
+    const reasoningTokens = raw?.output_tokens_details?.reasoning_tokens;
     return {
-      ...(o.response?.usage ? { usage: { inputTokens: o.response.usage.input_tokens, outputTokens: o.response.usage.output_tokens } } : {}),
-      ...(o.type === "response.completed" ? { completed: true } : {}),
-      ...(o.type === "response.incomplete" ? { incompleteReason: o.response?.incomplete_details?.reason ?? "incomplete" } : {}),
+      event: {
+        ...(raw ? { usage: { inputTokens: raw.input_tokens, outputTokens: raw.output_tokens } } : {}),
+        ...(o.type === "response.completed" ? { completed: true } : {}),
+        ...(o.type === "response.incomplete" ? { incompleteReason: o.response?.incomplete_details?.reason ?? "incomplete" } : {}),
+      },
+      ...(raw ? {
+        usageSnapshot: {
+          ...(inputUncachedTokens !== undefined ? { inputUncachedTokens } : {}),
+          ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
+          ...(raw.output_tokens !== undefined ? { outputTokens: raw.output_tokens } : {}),
+          ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+        },
+      } : {}),
     };
   }
   if (o.type === "response.failed" || o.type === "error") {
     const e = o.response?.error ?? o.error;
-    return { error: e?.message ?? "Codex response failed", errorCode: e?.code };
+    return { event: { error: e?.message ?? "Codex response failed", errorCode: e?.code } };
   }
-  return {};
+  return { event: {} };
+}
+
+/** Parse one Responses SSE `data:` payload into a delta / usage / error. */
+export function parseResponsesEvent(data: string): ResponsesEvent {
+  return parseResponsesEventWithSnapshot(data).event;
+}
+
+/** Extract granular usage snapshot (uncached input, cache read, reasoning) from a Responses SSE event. */
+export function parseResponsesUsageSnapshot(data: string): ResponsesUsageSnapshot | undefined {
+  return parseResponsesEventWithSnapshot(data).usageSnapshot;
 }
 
 /** Accumulate Responses function_call name + streamed argument fragments by output index. */
@@ -306,12 +337,13 @@ export async function codexResponsesCall(messages: Message[], options: CallOptio
   let completed = false;
   const toolAcc = new Map<number, { name: string; args: string }>();
   for await (const data of readSse(response.body)) {
-    const ev = parseResponsesEvent(data);
+    const { event: ev, usageSnapshot } = parseResponsesEventWithSnapshot(data);
     if (ev.delta) out += ev.delta;
     if (ev.reasoningDelta) options.onReasoning?.(ev.reasoningDelta);
     if (ev.reasoningItem) options.onReasoningArtifact?.({ provider: "openai", model: options.model, itemId: ev.reasoningItem.id, encrypted: ev.reasoningItem.encrypted });
     accumulateResponsesToolCall(toolAcc, ev);
     if (ev.usage) options.onUsage?.(ev.usage);
+    if (usageSnapshot) options.onUsageSnapshot?.(usageSnapshot);
     if (ev.incompleteReason) incompleteReason = ev.incompleteReason;
     if (ev.completed) completed = true;
     if (ev.error) throw new ProviderStreamError("OpenAI Codex", ev.error, ev.errorCode);
@@ -339,7 +371,7 @@ export async function* codexResponsesStream(
   let completed = false;
   const toolAcc = new Map<number, { name: string; args: string }>();
   for await (const data of readSse(response.body, options.onStreamActivity)) {
-    const ev = parseResponsesEvent(data);
+    const { event: ev, usageSnapshot } = parseResponsesEventWithSnapshot(data);
     if (ev.reasoningDelta) options.onReasoning?.(ev.reasoningDelta);
     if (ev.reasoningItem) options.onReasoningArtifact?.({ provider: "openai", model: options.model, itemId: ev.reasoningItem.id, encrypted: ev.reasoningItem.encrypted });
     if (ev.delta) {
@@ -348,6 +380,7 @@ export async function* codexResponsesStream(
     }
     accumulateResponsesToolCall(toolAcc, ev);
     if (ev.usage) options.onUsage?.(ev.usage);
+    if (usageSnapshot) options.onUsageSnapshot?.(usageSnapshot);
     if (ev.incompleteReason) incompleteReason = ev.incompleteReason;
     if (ev.completed) completed = true;
     if (ev.error) throw new ProviderStreamError("OpenAI Codex", ev.error, ev.errorCode);

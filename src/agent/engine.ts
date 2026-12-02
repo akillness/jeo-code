@@ -8,6 +8,7 @@
  * or the step budget is exhausted.
  */
 import * as fs from "node:fs/promises";
+import { statSync } from "node:fs";
 import * as path from "node:path";
 import type { Message } from "./loop";
 import { extractJsonObjectWithSpan, tryExtractJsonObject } from "./json";
@@ -904,6 +905,21 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   // only an identical all-read-only batch can bypass the normal repeat correction once.
   let elidedReadReplaySig: string | null = null;
   let repeatCount = 0;
+  // Cross-step unchanged-file read deduplication: keyed by resolvedPath + lineRange + raw + summary.
+  interface RecentReadEntry {
+    resolvedPath: string;
+    mtimeMs: number;
+    size: number;
+    step: number;
+    msgRef: Message;
+  }
+  const recentReadCache = new Map<string, RecentReadEntry>();
+  const readCacheKey = (resolvedPath: string, args: Record<string, any> | undefined): string => {
+    const lineRange = args?.lineRange != null ? String(args.lineRange) : "";
+    const raw = args?.raw === true ? "1" : "0";
+    const summary = args?.summary === true ? "1" : "0";
+    return `${resolvedPath}\0${lineRange}\0${raw}\0${summary}`;
+  };
   // Cycle guard (the A↔B ping-pong the exact-repeat guard cannot see): the recent
   // executed step signatures, as fixed-size digests. When a full window cycles
   // through ≤2 distinct calls, bounce ONCE with an explicit correction; a spin that
@@ -1578,12 +1594,13 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     // Helper to execute a single tool call
     const executeTool = async (call: { tool: string; arguments?: Record<string, any> }) => {
       const { tool, arguments: args } = call;
-      let success: boolean;
-      let output: string;
+      let success = false;
+      let output = "";
       let images: import("../ai/types").ImageAttachment[] | undefined;
       let mutationMayHaveOccurred: boolean | undefined;
       let workspace: import("../ai/types").ToolResultRecord["workspace"];
       let bracketed = false;
+      let deduped = false;
       if (tool === "done") {
         success = false;
         output = "Error: 'done' can only be called as the single tool invocation, not in a batch. Please send 'done' alone.";
@@ -1595,6 +1612,35 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
           const hint = suggestion ? ` Did you mean "${suggestion}"?` : "";
           output = `Unknown tool: ${tool}.${hint} Available: ${Object.keys(tools).join(", ")}, done.`;
         } else {
+          let readDedupHit = false;
+          if (tool === "read" && !replayingElidedReadOnlyBatch && typeof args?.filePath === "string" && args.filePath.length > 0) {
+            const resolvedPath = path.resolve(cwd, args.filePath);
+            const cacheKey = readCacheKey(resolvedPath, args);
+            const cached = recentReadCache.get(cacheKey);
+            if (cached) {
+              const msgContent = cached.msgRef.content;
+              const intact =
+                history.includes(cached.msgRef) &&
+                typeof msgContent === "string" &&
+                !msgContent.includes("[elided mid-turn") &&
+                !msgContent.includes("older tool outputs were elided");
+              if (intact) {
+                try {
+                  const st = statSync(resolvedPath);
+                  if (st.mtimeMs === cached.mtimeMs && st.size === cached.size) {
+                    success = true;
+                    output = `[unchanged since step ${cached.step} (${cached.size} bytes) — reuse prior read result in context or pass a different lineRange]`;
+                    deduped = true;
+                    readDedupHit = true;
+                  }
+                } catch {
+                  // File unreadable/missing now; fall through to normal read.
+                }
+              }
+              if (!readDedupHit) recentReadCache.delete(cacheKey);
+            }
+          }
+          if (!readDedupHit) {
           const preHookResult = await runPreToolHooks(
             cwd,
             tool,
@@ -1722,12 +1768,13 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
             // so the model sees it next to the output it concerns.
             if (preHookResult.context) output = `${output}\n\n[pre-tool hook context]\n${preHookResult.context}`;
           }
+          }
         }
       }
       if (mutationMayHaveOccurred || (success && MUTATING_TOOL_NAMES[tool] === true)) {
         markJeoxDirty(cwd);
       }
-      return { success, output, images, mutationMayHaveOccurred, bracketed, workspace };
+      return { success, output, images, mutationMayHaveOccurred, bracketed, workspace, deduped };
     };
 
     const WRITE_TOOLS = new Set(["write", "edit"]);
@@ -1769,8 +1816,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         groups.push({ kind: "exclusive", calls: [entry] });
       }
     }
-
-    const results: { success: boolean; output: string; executed: boolean; images?: import("../ai/types").ImageAttachment[]; mutationMayHaveOccurred?: boolean; bracketed?: boolean; workspace?: import("../ai/types").ToolResultRecord["workspace"] }[] = Array.from(
+    const results: { success: boolean; output: string; executed: boolean; images?: import("../ai/types").ImageAttachment[]; mutationMayHaveOccurred?: boolean; bracketed?: boolean; workspace?: import("../ai/types").ToolResultRecord["workspace"]; deduped?: boolean }[] = Array.from(
       { length: toolCalls.length },
       () => ({ success: false, output: "", executed: false })
     );
@@ -1874,6 +1920,35 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       if (images.length) resultMsg.images = images;
       if (hookExtra) resultMsg.toolResultExtra = hookExtra;
       history.push(resultMsg);
+
+      for (const idx of indices) {
+        const c = toolCalls[idx];
+        const r = results[idx];
+        if (c.tool === "read" && r.success && !r.deduped && typeof c.arguments?.filePath === "string" && c.arguments.filePath.length > 0) {
+          const resolvedPath = path.resolve(cwd, c.arguments.filePath);
+          try {
+            const st = statSync(resolvedPath);
+            recentReadCache.set(readCacheKey(resolvedPath, c.arguments), {
+              resolvedPath,
+              mtimeMs: st.mtimeMs,
+              size: st.size,
+              step,
+              msgRef: resultMsg,
+            });
+          } catch {
+            // Ignore stat failures (e.g. virtual/sandboxed paths).
+          }
+        } else if (c.tool === "write" || c.tool === "edit") {
+          if (typeof c.arguments?.filePath === "string" && c.arguments.filePath.length > 0) {
+            const targetPath = path.resolve(cwd, c.arguments.filePath);
+            for (const [k, v] of recentReadCache) {
+              if (v.resolvedPath === targetPath) recentReadCache.delete(k);
+            }
+          }
+        } else if (c.tool === "bash") {
+          recentReadCache.clear();
+        }
+      }
     };
 
     if (aborted) {

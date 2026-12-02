@@ -40,7 +40,6 @@ export function createUsageAttempt(scope: UsageScope & { provider: string; model
       if (finished) return;
       if (typeof usage.servedModel === "string" && /^[\w.\-/:]+$/.test(usage.servedModel)) snapshot.servedModel = usage.servedModel;
       for (const [key, value] of Object.entries(usage)) {
-        if (key === "outputTokens" && (scope.provider === "gemini" || scope.provider === "antigravity")) continue;
         if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
           (snapshot as Record<string, number>)[key] = value;
         }

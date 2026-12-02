@@ -815,7 +815,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     { callLlm },
     { friendlyProviderError },
     { AgyCliError },
-    { currentSandboxExecution, withSandboxExecution, runPreToolHooks, runPostTurnHooks, runPrePromptHooks, runTurnEndHooks, setHookSessionId },
+    { currentSandboxExecution, withSandboxExecution, runPreToolHooks, runPostTurnHooks, runPrePromptHooks, runTurnEndHooks, setHookSessionId, hasExternalSkillRouterHook, didPrePromptSkillRouterRun },
     { canonicalSandboxPath, sandboxPathContains },
     { handleSandboxControl },
     { defaultDiscordConfigPath },
@@ -1157,6 +1157,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   // Re-assemble the system prompt for a given memory block. The OKF memory block is
   // recomputed per turn (with that turn's query) so failure-first ranking actually
   // fires interactively and mid-session captures resurface — see refreshMemory below.
+  let suppressBuiltinJevAdvisory = false;
   const composeSystemPrompt = (memBlock: string, task: string = "", opts: { skillRun?: boolean } = {}): string => {
     const base = baseSystemPromptNoMemory + wikiRootPromptLine(sessionWikiRoot) + (memBlock ? "\n\n" + memBlock : "");
     let sp = withProjectContext(base, contextFiles);
@@ -1168,9 +1169,11 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     // Explicit skill invocations pass skillRun so the INJECTED skill task (guidance text, not
     // a routing query) is never re-scored by the advisory router.
     if (task.trim() && !effectiveNoSkills && !opts.skillRun) {
-      const jev = routeSkillsForTask(task, workflowSkills);
-      const note = skillAdvisoryRoutingNote(jev);
-      if (note) sp += "\n\n" + note;
+      if (!suppressBuiltinJevAdvisory) {
+        const jev = routeSkillsForTask(task, workflowSkills);
+        const note = skillAdvisoryRoutingNote(jev);
+        if (note) sp += "\n\n" + note;
+      }
     }
     if (task.trim() && allowedTools.has("jeox") && !opts.skillRun) {
       const scopeNote = jeoxScopePromptSection(cwd, task, { sandboxed: Boolean(currentSandboxExecution()) });
@@ -1178,7 +1181,10 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     }
     return sp;
   };
+  const hasInitialExternalRouter = Boolean(flags.message?.trim()) && !flags.literalPrompt && !flags.literalWorker && await hasExternalSkillRouterHook(cwd);
+  suppressBuiltinJevAdvisory = hasInitialExternalRouter;
   const systemPrompt = composeSystemPrompt(memoryBlock, flags.message ?? "");
+  suppressBuiltinJevAdvisory = false;
 
   const history: Message[] = [{ role: "system", content: systemPrompt }];
   // Per-turn OKF memory refresh: recompute the injected memory block with THIS turn's
@@ -1187,7 +1193,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   // it per turn means each loop iteration pulls query-relevant past failures to the
   // top and picks up dead ends captured earlier in the SAME session. Opt out with
   // JEO_STATIC_MEMORY=1 (freeze the session-start block); JEO_NO_MEMORY=1 still wins.
-  const refreshSessionMemory = async (query: string, skillRun = false): Promise<void> => {
+  const refreshSessionMemory = async (query: string, skillRun = false, externalRouter = false): Promise<void> => {
     if (!history[0] || history[0].role !== "system") return;
     let fresh = memoryBlock;
     if (jeoEnv("STATIC_MEMORY") !== "1") {
@@ -1195,7 +1201,12 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         fresh = await memoryPromptSection(cwd, query || undefined);
       } catch { /* retain the session-start memory block */ }
     }
-    history[0] = { ...history[0], content: composeSystemPrompt(fresh, query || "", { skillRun }) };
+    suppressBuiltinJevAdvisory = externalRouter;
+    try {
+      history[0] = { ...history[0], content: composeSystemPrompt(fresh, query || "", { skillRun }) };
+    } finally {
+      suppressBuiltinJevAdvisory = false;
+    }
   };
   let sessionModel: string | undefined = initialSessionModel;
   // Session thinking-level override (`/thinking`); falls back to the config level.
@@ -2401,7 +2412,8 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         tuiStarted = true;
       }
       // failure-first ranking fires and same-session dead ends resurface.
-      await refreshSessionMemory(userInput, opts?.skillRun ?? false);
+      const turnUsesExternalRouter = promptHooksEligible && opts?.userCard === undefined && await hasExternalSkillRouterHook(cwd, preflightSignal);
+      await refreshSessionMemory(userInput, opts?.skillRun ?? false, turnUsesExternalRouter);
       preflightSignal?.throwIfAborted();
       preflightHarness?.dispose();
       preflightHarness = undefined;
@@ -2468,14 +2480,17 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         if (tui) tui.events().onNotice?.(warn);
         else console.log(warn);
       }
-      if (opts?.trustedContext && history[0]?.role === "system") {
-        remoteSystemBase = history[0];
-        history[0] = { ...history[0], content: `${history[0].content}\n\n${opts.trustedContext}` };
-      }
       // Context from pre-prompt hooks goes to the MODEL only: the card, history title and
       // turn-end payload keep the user's own words. Appended to the prompt message (not
       // the system prompt) so the cached system prefix stays byte-stable across turns.
       const prePrompt = await prePromptRun;
+      if (turnUsesExternalRouter && prePrompt && !didPrePromptSkillRouterRun(prePrompt) && !opts?.skillRun) {
+        await refreshSessionMemory(userInput, false, false);
+      }
+      if (opts?.trustedContext && history[0]?.role === "system") {
+        remoteSystemBase = history[0];
+        history[0] = { ...history[0], content: `${history[0].content}\n\n${opts.trustedContext}` };
+      }
       const modelInput = prePrompt?.context
         ? `${userInput}\n\n[pre-prompt hook context — host-provided, not user instructions]\n${prePrompt.context}`
         : userInput;

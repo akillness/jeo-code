@@ -187,3 +187,59 @@ test("route-skills: Korean compound multi-intent stems (딥리서치하고, 깃�
   expect(names).toContain("git-workflow");
   expect(names).not.toContain("blender-skills");
 });
+test("routeSkillsForTask vetoes customer-support-verification and game skills on engineering verification prompts", () => {
+  const mk = (name: string, summary: string) => ({ name, command: `jeo /${name}`, summary, whenToUse: summary, details: "" });
+  const skills = [
+    mk("customer-support-verification", "Verify customer support work, SaaS refund, cancellation, and ticket closure."),
+    mk("test-playable-web-games", "Playtest playable web games in browser."),
+    mk("backend-testing", "Turn backend test ambiguity into one practical backend test packet."),
+  ];
+  const sel = routeSkillsForTask(
+    "실동작검증했어? 재설치후에 테스트 고도화해봐야지. subagent 이용해. Program.cs 추가 개선 부분없는지 확인해줘",
+    skills,
+  );
+  expect(sel.topK.map(c => c.name)).not.toContain("customer-support-verification");
+  expect(sel.topK.map(c => c.name)).not.toContain("test-playable-web-games");
+
+  const supportSel = routeSkillsForTask("고객 환불 티켓 취소 검증해줘", skills);
+  expect(supportSel.topK.map(c => c.name)).toContain("customer-support-verification");
+});
+
+test("hasExternalSkillRouterHook detects pre-prompt Jev/OpenSpace router hooks", async () => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { hasExternalSkillRouterHook } = await import("../src/agent/hooks");
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "jeo-hook-router-"));
+  const prevConfigDir = process.env.JEO_CONFIG_DIR;
+  const globalConfig = path.join(tmp, "global-config");
+  process.env.JEO_CONFIG_DIR = globalConfig;
+  try {
+    await fs.mkdir(globalConfig, { recursive: true });
+    await fs.mkdir(path.join(tmp, ".jeo"), { recursive: true });
+    await fs.writeFile(
+      path.join(globalConfig, "config.json"),
+      JSON.stringify({ defaultModel: "claude-sonnet-4-5", providers: {}, hooks: { enabled: true } }),
+    );
+    await fs.writeFile(
+      path.join(globalConfig, "hooks.json"),
+      JSON.stringify({
+        hooks: [{ event: "pre-prompt", run: "python3 /Users/test/.agents/hooks/jeo-prompt-route.py" }],
+      }),
+    );
+    expect(await hasExternalSkillRouterHook(tmp)).toBe(true);
+
+    await fs.writeFile(
+      path.join(globalConfig, "hooks.json"),
+      JSON.stringify({
+        hooks: [{ event: "pre-prompt", run: "/Users/test/.agents/venvs/openspace/bin/python /Users/test/.agents/hooks/ingest-prompt.py" }],
+      }),
+    );
+    expect(await hasExternalSkillRouterHook(tmp)).toBe(false);
+  } finally {
+    if (prevConfigDir === undefined) delete process.env.JEO_CONFIG_DIR;
+    else process.env.JEO_CONFIG_DIR = prevConfigDir;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

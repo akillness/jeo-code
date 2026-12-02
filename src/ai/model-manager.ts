@@ -556,6 +556,7 @@ export async function resolveCall(options: Partial<CallOptions>, kind: "request"
     baseUrl,
     numCtx: options.numCtx ?? (provider === "ollama" ? (config as { ollamaNumCtx?: number }).ollamaNumCtx : undefined),
     onUsage: options.onUsage,
+    onUsageSnapshot: options.onUsageSnapshot,
     signal: options.signal,
     reasoningEffort: options.reasoningEffort === "none"
       ? undefined

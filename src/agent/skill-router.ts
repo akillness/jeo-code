@@ -108,9 +108,15 @@ const CHOICE_ENUM_RE = /(?:^|[\s,])\d+\s*[.)]\s*[a-e](?=$|[\s,.)])/i;
 const CHOICE_OPT_RE = /\b(?:option\s*[a-e1-9]|choice\s*[a-e1-9])\b|(?:[1-9]\s*번\s*(?:옵션|으로|로|선택|가자)?|첫\s*번째|두\s*번째)/i;
 const META_KO_RE = /(?:방금\s*(?:말한|설명한)|다시\s*설명|그거\s*말고|그렇게\s*(?:진행|해줘|하자)|계속\s*진행)/i;
 const DOMAIN_ANCHOR_RE = /\b(?:react|next\.?js|three\.?js|webgl|blender|unity|unreal|godot|mixamo|hwp|hwpx|rhwp|sql|postgres|postgresql|bigquery|looker|supabase|firebase|genkit|vercel|docker|kubernetes|playwright|cdp|chrome|browser|mcp|fastmcp|langgraph|langsmith|langfuse|pydantic|a2a|rdf|owl|shacl|ontology|git|github|subagent|push|commit|tdd|e2e|wcag|aria|csrf|oauth|jwt|api|prd|gtm|tts|vfx|glb|obsidian|zvec|semble|graphify|mex|hyperfine|kipris)\b|(?:블렌더|리깅|한글|리액트|코드\s*리뷰|리뷰|스키마|유튜브|쇼츠|크롬|브라우저|로그|머지\s*충돌|기획서|보안|특허|옵시디언|셰이더|경쟁사|리팩토링|아키텍처|배포|모니터링|접근성|반응형|도커|환경변수|인터뷰|리서치|딥리서치|온톨로지|벤치마크|실측|실동작\s*검증|검증|서브에이전트|깃푸시|깃허브|커밋|푸시|개선|보고서|설치)/i;
+const SUPPORT_VERTICAL_SKILL_RE = /^(?:customer-support|handle-saas|trustpilot)/i;
+const SUPPORT_INTENT_RE = /\b(?:customer|support|saas|refund|cancellation|cancel|renewal|billing|ticket|trustpilot|account[- ]access)\b|고객|환불|취소|구독|결제|고객지원|티켓/i;
+const GAME_VERTICAL_SKILL_RE = /^game-|playable-web-games?$/i;
+const GAME_INTENT_RE = /\b(?:game|games|gaming|unity|godot|unreal|bevy|babylon|three\.?js|webgl|blender|mixamo|rigging|vfx|phaser|pygame|rpg|gameplay|shader|shaders|sprite|voxel|playable|2d|3d)\b|게임|유니티|고도\s*엔진|언리얼|플레이어|셰이더|블렌더|리깅/i;
 
 interface OfflineIndexEntry {
   name: string;
+  category?: string;
+  subcategory?: string;
   positiveText?: string;
   koAliases?: string;
   tags?: string[];
@@ -300,6 +306,18 @@ export function routeSkillsForTask(
     }
     if (isExplicitlyNegated(s.name, negatedPhrases)) {
       return { name: s.name, score: 0, reasons: ["explicitly negated"] };
+    }
+    if (
+      ((off?.category === "business" && off?.subcategory === "support") || SUPPORT_VERTICAL_SKILL_RE.test(s.name)) &&
+      !SUPPORT_INTENT_RE.test(trimmed)
+    ) {
+      return { name: s.name, score: 0, reasons: ["domain polarity veto (support)"] };
+    }
+    if (
+      (off?.category === "game-development" || off?.category === "game" || GAME_VERTICAL_SKILL_RE.test(s.name)) &&
+      !GAME_INTENT_RE.test(trimmed)
+    ) {
+      return { name: s.name, score: 0, reasons: ["domain polarity veto (game)"] };
     }
 
     let matchedIdf = 0;

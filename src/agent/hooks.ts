@@ -165,6 +165,18 @@ export async function loadHooks(cwd: string, signal?: AbortSignal): Promise<Hook
   return userHooks.length ? [...userHooks, ...configured] : configured;
 }
 
+const EXTERNAL_SKILL_ROUTER_HOOK_RE = /(?:jeo-prompt-route\.py\b|jev-plugin\.mjs\s+jeo-preprompt|route_prompt\.py\b|openspace-route\.sh\b)/i;
+
+/** True when a configured `pre-prompt` hook already performs skill routing (Jev/OpenSpace),
+ *  so `launch.ts` skips duplicate in-process `Jev advisory routing:` injection. */
+export async function hasExternalSkillRouterHook(cwd: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const hooks = await loadHooks(cwd, signal);
+    return hooks.some(h => h.event === "pre-prompt" && EXTERNAL_SKILL_ROUTER_HOOK_RE.test(h.run));
+  } catch {
+    return false;
+  }
+}
 /** One hook file as `describeHooks` sees it, read fresh (never from the loader cache). */
 export interface HookFileReport {
   path: string;
@@ -607,6 +619,12 @@ export interface PrePromptHookResult {
   ran: number;
 }
 
+const externalRouterRanResults = new WeakSet<PrePromptHookResult>();
+
+export function didPrePromptSkillRouterRun(result: PrePromptHookResult | undefined): boolean {
+  return Boolean(result && externalRouterRanResults.has(result));
+}
+
 /**
  * Run `pre-prompt` hooks once for a real user prompt, before the model sees it
  * (Claude `UserPromptSubmit`). Payload: `{event, hook_event_name:"UserPromptSubmit",
@@ -623,6 +641,7 @@ export async function runPrePromptHooks(
 ): Promise<PrePromptHookResult> {
   const contexts: string[] = [];
   let ran = 0;
+  let routerRan = false;
   try {
     const hooks = (await loadHooks(cwd, signal)).filter(h => h.event === "pre-prompt");
     if (hooks.length === 0 || !prompt.trim()) return { context: "", ran: 0 };
@@ -645,6 +664,7 @@ export async function runPrePromptHooks(
       else if (result.exitCode !== 0) onNotice?.(`Pre-prompt hook "${hook.run}" exited with non-zero code ${result.exitCode} (advisory).`);
       else {
         ran++;
+        if (EXTERNAL_SKILL_ROUTER_HOOK_RE.test(hook.run)) routerRan = true;
         const json = parseHookJson(result.stdout);
         const context = json ? jsonHookContext(json) : clampContext(result.stdout.trim());
         if (context) contexts.push(context);
@@ -653,7 +673,9 @@ export async function runPrePromptHooks(
   } catch (err: unknown) {
     onNotice?.(`Error executing pre-prompt hooks (advisory): ${err instanceof Error ? err.message : String(err)}`);
   }
-  return { context: contexts.join("\n\n"), ran };
+  const out: PrePromptHookResult = { context: contexts.join("\n\n"), ran };
+  if (routerRan) externalRouterRanResults.add(out);
+  return out;
 }
 
 export interface TurnEndInfo {

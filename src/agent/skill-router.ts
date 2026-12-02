@@ -28,8 +28,8 @@ export const SKILL_ROUTE_GATE = 0.3;
 export const SKILL_ROUTE_FIT = 0.3;
 /** Max skills compared in one scoring shard (Jev `choiceCap` analogue). */
 export const SKILL_ROUTE_CHOICE_CAP = 6;
-/** Max skills returned (dynamic 0..8 deferred list; overridable per caller). */
-export const SKILL_ROUTE_TOP_K = 8;
+/** Max skills returned (dynamic 0..3 deferred list; overridable per caller). Each candidate adds a path+reason line to the per-turn system prompt, so a tight cap keeps the advisory small. */
+export const SKILL_ROUTE_TOP_K = 3;
 
 export interface SkillRouteCandidate {
   name: string;

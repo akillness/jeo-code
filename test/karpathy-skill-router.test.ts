@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { SKILLS, getSkill } from "../src/skills/catalog";
 import { KARPATHY_DISCIPLINE, OUTPUT_DISCIPLINE, executorSystemPrompt } from "../src/agent/engine";
 import { SUBAGENT_ROLES, getSubagentRole, subagentSystemPrompt } from "../src/agent/subagents";
-import { routeSkillsForTask, inventorySkillConflicts, skillAdvisoryRoutingNote, SKILL_ROUTE_GATE } from "../src/agent/skill-router";
+import { routeSkillsForTask, inventorySkillConflicts, skillAdvisoryRoutingNote, SKILL_ROUTE_GATE, SKILL_ROUTE_TOP_K } from "../src/agent/skill-router";
 
 test("subagentSystemPrompt injects KARPATHY_DISCIPLINE across bundled and custom roles without duplication", () => {
   for (const role of SUBAGENT_ROLES) {
@@ -54,6 +54,16 @@ test("route-skills: explicit workflow mention routes to that skill", () => {
   expect(sel.reason).toBe("ok");
   expect(sel.topK[0]!.name).toBe("ralplan");
   expect(sel.topK[0]!.score).toBeGreaterThanOrEqual(SKILL_ROUTE_GATE);
+});
+
+test("route-skills: default advisory is capped at SKILL_ROUTE_TOP_K and an explicit topK still overrides", () => {
+  const many = Array.from({ length: 6 }, (_, i) => ({ ...SKILLS[0]!, name: `ralplan-${i}` }));
+  const task = "run ralplan to plan the auth refactor";
+  const capped = routeSkillsForTask(task, many);
+  expect(SKILL_ROUTE_TOP_K).toBe(3);
+  expect(capped.topK.length).toBeLessThanOrEqual(SKILL_ROUTE_TOP_K);
+  const wide = routeSkillsForTask(task, many, 6);
+  expect(wide.topK.length).toBeGreaterThanOrEqual(capped.topK.length);
 });
 
 test("route-skills: empty task is explicit none (gate), never throws", () => {

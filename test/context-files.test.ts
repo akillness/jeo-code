@@ -335,6 +335,33 @@ test("loadProjectContext recursively scans down for nested AGENTS.md up to depth
   }
 });
 
+test("loadProjectContext skips nested AGENTS.md beside a SKILL.md and under .mex but keeps the root and sibling directories", async () => {
+  const tmpDir = await createTempDir();
+  const skill = path.join(tmpDir, ".agent-skills", "vendored-skill");
+  const plain = path.join(tmpDir, "packages", "app");
+  await fs.mkdir(skill, { recursive: true });
+  await fs.mkdir(plain, { recursive: true });
+
+  try {
+    await fs.writeFile(path.join(tmpDir, "AGENTS.md"), "root content", "utf-8");
+    await fs.writeFile(path.join(tmpDir, "SKILL.md"), "root is itself a skill", "utf-8");
+    await fs.writeFile(path.join(skill, "SKILL.md"), "skill body", "utf-8");
+    await fs.writeFile(path.join(skill, "AGENTS.md"), "vendored skill rulebook", "utf-8");
+    await fs.writeFile(path.join(plain, "AGENTS.md"), "app rules", "utf-8");
+    await fs.mkdir(path.join(tmpDir, ".mex"), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, ".mex", "AGENTS.md"), "mex template copy", "utf-8");
+
+    const paths = (await loadProjectContext(tmpDir)).map(c => c.path);
+
+    expect(paths).toContain("AGENTS.md");
+    expect(paths).toContain("packages/app/AGENTS.md");
+    expect(paths).not.toContain(".agent-skills/vendored-skill/AGENTS.md");
+    expect(paths).not.toContain(".mex/AGENTS.md");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("loadProjectContext prioritizes closer and deeper files when budget is exceeded", async () => {
   const tmpDir = await createTempDir();
   

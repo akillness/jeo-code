@@ -185,6 +185,10 @@ const GUIDANCE_ROOTS = AGENT_GUIDANCE_DIRS.map((dir) => ({
   prefix: dir,
 }));
 
+// mex scaffold directory: its AGENTS.md is a template copy of the root anchor, so loading it
+// would only duplicate the root file in every request.
+const NESTED_GUIDANCE_SKIP_DIRS = [".mex"];
+
 const EXPLICIT_GUIDANCE_FILES = [".agents/oma-config.yaml", ".agents/oma-config.yml", ".agents/hooks/core/triggers.json"];
 
 // Module-level cache of the downward scan, keyed by resolved cwd. The scan is
@@ -225,6 +229,10 @@ async function scanWorkspaceDownwards(resolvedCwd: string): Promise<WorkspaceSca
     let entries: import("node:fs").Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
+    // An AGENTS.md beside a SKILL.md documents that skill package (often vendored upstream,
+    // e.g. a 69 KB react-best-practices rulebook), not this project. Auto-loading every one
+    // re-sends them on each model request, so skill packages are skipped (never the root).
+    const isSkillPackage = depth > 0 && entries.some((e) => e.name === "SKILL.md" && !e.isDirectory());
 
     for (const entry of entries) {
       const name = entry.name;
@@ -238,7 +246,7 @@ async function scanWorkspaceDownwards(resolvedCwd: string): Promise<WorkspaceSca
         } else if (guidance && guidance.remaining >= 1) {
           childGuidance = { bucket: guidance.bucket, prefix: `${guidance.prefix}/${name}`, remaining: guidance.remaining - 1 };
         }
-        const childNestedActive = nestedActive && !IGNORED_DIRS.includes(name);
+        const childNestedActive = nestedActive && !IGNORED_DIRS.includes(name) && !NESTED_GUIDANCE_SKIP_DIRS.includes(name);
         const childDepth = depth + 1;
         const nestedWantsDescend = childNestedActive && childDepth <= 3;
         const guidanceWantsDescend = childGuidance !== null;
@@ -247,7 +255,7 @@ async function scanWorkspaceDownwards(resolvedCwd: string): Promise<WorkspaceSca
           await walk(childPath, childDepth, childSegs, childNestedActive, childGuidance);
         }
       } else if (entry.isFile()) {
-        if (nestedActive && depth <= 3 && name === "AGENTS.md") {
+        if (nestedActive && !isSkillPackage && depth <= 3 && name === "AGENTS.md") {
           const displayPath = path.relative(resolvedCwd, childPath).replace(/\\/g, "/");
           nested.push({ filePath: childPath, displayPath, depth });
         }

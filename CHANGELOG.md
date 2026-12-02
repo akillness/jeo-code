@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.18] - 2026-12-02
+_Deliver verified Discord images and multi-source media (attachments, embeds, stickers, replies, forwards) to models over `/discord control on`, and skip nested skill/mex `AGENTS.md` files during context discovery._
+
+### Fixed
+- **Discord Remote-Control Multimodal Media & Image Delivery (`src/agent/notify/discord-attachments.ts`, `src/agent/notify/discord-artifacts.ts`, `src/agent/notify/discord-daemon.ts`, `src/agent/notify/session-endpoint.ts`, `src/commands/launch.ts`):** Extract and stage direct attachments, embeds (`image`/`thumbnail`/`video` + summaries), stickers, forwarded `message_snapshots`, and same-channel `referenced_message` replies (including image-only messages and bodyless `/send <session>` with media), restricting downloads to Discord CDN and `images-ext-*` proxy URLs (SSRF-safe metadata-only fallback for arbitrary external URLs) with per-item partial-failure preservation, strict WS `media` schema validation, `O_NOFOLLOW` + stat-verified session reads, and magic-byte verified `ImageAttachment[]` delivery (up to 10 inline images) into `runTurn`.
+
+### Changed
+- **Context Discovery & Skill Advisory Cap (`src/agent/context-files.ts`, `src/agent/skill-router.ts`):** Skip nested skill-package and `.mex` `AGENTS.md` files during project context discovery and cap skill advisory top-k recommendations at 3.
+
 ## [1.0.17] - 2026-12-02
 _Remove multi-account OAuth/API-key login pooling in favor of one login per provider, and allow Discord `usageFallbackModel` fallback at any turn step with readable provider-limit replies._
 

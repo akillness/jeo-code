@@ -44,7 +44,9 @@ import type { Server, ServerWebSocket } from "bun";
 import { readGlobalConfig } from "../state";
 import { notifySessionEndpointPath, notifySessionsDir } from "./paths";
 import { resolveDiscordArtifactStage, type DiscordArtifactPaths } from "./discord-artifacts";
+import { parseDiscordMediaContext, type DiscordMediaContext } from "./discord-attachments";
 import type { SubagentRecord, SubagentRegistry } from "../subagent-registry";
+
 import type { SandboxActor } from "../sandbox/authority";
 import type { ImageAttachment } from "../../ai/types";
 import { attachmentFromImageBytes, MAX_ATTACH_IMAGE_BYTES } from "../../util/file-attachment";
@@ -119,7 +121,8 @@ export class SessionNotifyEndpoint {
 
   /** Registered by launch.ts; absent or rejected handlers return a failed ACK. */
   onUserMessage: ((msg: RemoteUserMessage) => void | boolean | "queue_full" | Promise<void | boolean | "queue_full">) | undefined;
-  onRemoteRequest: ((text: string, finish: (text?: string, artifactsAllowed?: boolean) => void, signal: AbortSignal, stage?: DiscordArtifactPaths, actor?: SandboxActor) => boolean) | undefined;
+  onRemoteRequest: ((text: string, finish: (text?: string, artifactsAllowed?: boolean) => void, signal: AbortSignal, stage?: DiscordArtifactPaths, actor?: SandboxActor, media?: DiscordMediaContext) => boolean) | undefined;
+
   onSandboxControl: ((text: string, actor: SandboxActor) => Promise<{ handled: boolean; output: string }>) | undefined;
   onRegistryMutation: (() => void) | undefined;
   onConfigCommand: ((cmd: RemoteConfigCommand) => void) | undefined;
@@ -312,8 +315,9 @@ export class SessionNotifyEndpoint {
     if (msg.type === "remote_request") {
       const reqId = msg.reqId;
       let ok = false;
-      const onlyExpectedFields = Object.keys(msg).every(key => ["type", "sessionId", "reqId", "text", "staged", "controlGeneration", "actor"].includes(key));
-      if (onlyExpectedFields && actor && this.discordControlEnabled && msg.controlGeneration === this.discordControlGeneration && msg.sessionId === this.sessionId && typeof reqId === "string" && reqId.length > 0 && reqId.length <= 256 &&
+      const onlyExpectedFields = Object.keys(msg).every(key => ["type", "sessionId", "reqId", "text", "staged", "controlGeneration", "actor", "media"].includes(key));
+      const parsedMedia = msg.media === undefined ? { valid: true as const, value: undefined } : parseDiscordMediaContext(msg.media);
+      if (onlyExpectedFields && parsedMedia.valid && actor && this.discordControlEnabled && msg.controlGeneration === this.discordControlGeneration && msg.sessionId === this.sessionId && typeof reqId === "string" && reqId.length > 0 && reqId.length <= 256 &&
           typeof msg.text === "string" && !!msg.text.trim() && !msg.text.includes("\u0003") && !/^[\/!$]/.test(msg.text.trimStart()) && (msg.staged === undefined || msg.staged === true) && this.onRemoteRequest && !this.remoteControllers.has(ws)) {
         let finished = false;
         const controlGeneration = this.discordControlGeneration;
@@ -332,9 +336,10 @@ export class SessionNotifyEndpoint {
         try {
           if (msg.staged === true) stage = await resolveDiscordArtifactStage(this.sessionId, reqId);
           if (this.discordControlEnabled && controlGeneration === this.discordControlGeneration && !controller.signal.aborted && this.sockets.has(ws)) {
-            ok = this.onRemoteRequest(msg.text, finish, controller.signal, stage, actor);
+            ok = this.onRemoteRequest(msg.text, finish, controller.signal, stage, actor, parsedMedia.value);
           }
         } catch {}
+
         if (!ok && this.remoteControllers.get(ws)?.controller === controller) this.remoteControllers.delete(ws);
       }
       try { ws.send(JSON.stringify({ type: "ack", reqId, ok })); } catch {}

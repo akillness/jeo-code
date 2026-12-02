@@ -5,7 +5,15 @@ import { notifySessionsDir } from "./paths";
 import { isPidAlive } from "./daemon-control";
 import { parseSessionEndpoint } from "./session-discovery";
 import { createDiscordArtifactStage, type DiscordArtifactStage } from "./discord-artifacts";
-import { stageDiscordAttachments, type DiscordAttachmentStage } from "./discord-attachments";
+import {
+  extractDiscordMessageMedia,
+  fitDiscordMediaContextToBytes,
+  stageDiscordAttachments,
+  stageDiscordMedia,
+  type DiscordAttachmentStage,
+  type DiscordExtractedMedia,
+  type DiscordMediaContext,
+} from "./discord-attachments";
 import {
   DISCORD_SILENT_MESSAGE_FLAGS,
   DISCORD_THINKING_DEBOUNCE_MS,
@@ -30,8 +38,11 @@ export interface DiscordDaemonDependencies {
   readdir?: (dir: string) => Promise<string[]>;
   readFile?: (file: string) => Promise<string>;
   stageAttachments?: typeof stageDiscordAttachments;
+  stageMedia?: typeof stageDiscordMedia;
+  mediaFetchImpl?: typeof fetch;
   isPidAlive?: (pid: number) => boolean;
   now?: () => number;
+
   random?: () => number;
   setTimeout?: (callback: () => void, ms: number) => Timer;
   clearTimeout?: (timer: Timer) => void;
@@ -774,7 +785,14 @@ export class DiscordDaemon {
     return promise;
   }
 
-  private remoteRequest(session: DiscordSession, text: string, reqId: string, controlGeneration: number, userId: string): Promise<RemoteResult> {
+  private remoteRequest(
+    session: DiscordSession,
+    text: string,
+    reqId: string,
+    controlGeneration: number,
+    userId: string,
+    media?: DiscordMediaContext,
+  ): Promise<RemoteResult> {
     if (this.remote.size >= 128 || this.pending.size >= 128) return Promise.resolve({ ok: false });
     const { promise, resolve } = Promise.withResolvers<RemoteResult>();
     const cancel = () => {
@@ -792,7 +810,17 @@ export class DiscordDaemon {
     const remote = { sessionId: session.sessionId, acknowledged: false, finish };
     this.remote.set(reqId, remote);
     this.pending.set(reqId, { sessionId: session.sessionId, finish: ok => { this.clear(ackTimer); this.pending.delete(reqId); if (ok) remote.acknowledged = true; else finish({ ok: false }); } });
-    if (!this.send(session, { type: "remote_request", sessionId: session.sessionId, reqId, text, staged: true, controlGeneration, actor: { origin: "discord", sessionKey: session.sessionId, userId } })) finish({ ok: false });
+    const frame: Record<string, unknown> = {
+      type: "remote_request",
+      sessionId: session.sessionId,
+      reqId,
+      text,
+      staged: true,
+      controlGeneration,
+      actor: { origin: "discord", sessionKey: session.sessionId, userId },
+      ...(media ? { media } : {}),
+    };
+    if (!this.send(session, frame)) finish({ ok: false });
     return promise;
   }
 
@@ -803,12 +831,15 @@ export class DiscordDaemon {
         message.author.bot === true || (message.author.bot !== undefined && message.author.bot !== false) ||
         "webhook_id" in message || ![0, 19].includes(message.type as number) ||
         (this.channelType === 1 && message.guild_id !== undefined) ||
-        typeof message.content !== "string" || (!message.content.trim() && !(Array.isArray(message.attachments) && message.attachments.length)) || message.content.length > 4_000 || this.seen.has(message.id)) return;
+        typeof message.content !== "string" || message.content.length > 4_000 || this.seen.has(message.id)) return;
     const channelId = message.channel_id;
+    const extracted = extractDiscordMessageMedia(message, channelId);
+    if (!message.content.trim() && !extracted.hasInboundPayload) return;
     const messageId = message.id;
     const content = message.content;
     const reaction = async (emoji: string, remove = false) => {
       if (this.stopped) return;
+
       try { await (remove ? this.api.removeReaction(channelId, messageId, emoji) : this.api.addReaction(channelId, messageId, emoji)); }
       catch (error) {
         if (error instanceof DiscordApiError && error.status === 401) this.fail("Discord authentication denied");
@@ -868,7 +899,7 @@ export class DiscordDaemon {
           break;
         }
       }
-      if (!text && !(Array.isArray(message.attachments) && message.attachments.length)) return;
+      if (!text && !extracted.hasInboundPayload) return;
       let destination = channelId;
       try {
         if (channelId === this.config.channelId && [0, 5].includes(this.channelType)) {
@@ -891,7 +922,7 @@ export class DiscordDaemon {
       progress = reaction("⏳");
       // handleCommand installs a normal prompt's canonical session tail before its
       // first await. Release admission now so sandbox controls can bypass that tail.
-      command = this.handleCommand(message, text, destination);
+      command = this.handleCommand(message, text, destination, extracted);
     } finally {
       release();
     }
@@ -904,8 +935,14 @@ export class DiscordDaemon {
     }
   }
 
-  private async handleCommand(message: Record<string, unknown>, text: string, destination: string): Promise<boolean> {
+  private async handleCommand(
+    message: Record<string, unknown>,
+    text: string,
+    destination: string,
+    extracted: DiscordExtractedMedia,
+  ): Promise<boolean> {
     const emit = (content: string, sessionId?: string) => this.emit(content, sessionId, destination);
+
     const sendPrompt = async (session: DiscordSession, body: string): Promise<boolean> => {
       if (/^\/sandbox(?:\s|$)/.test(body)) {
         const author = object(message.author) && typeof message.author.id === "string" ? message.author.id : "";
@@ -944,13 +981,31 @@ export class DiscordDaemon {
       this.staging.set(controller, session.sessionId);
       let output: DiscordArtifactStage | undefined;
       let input: DiscordAttachmentStage | undefined;
+      let media: DiscordMediaContext | undefined;
       try {
         const reqId = crypto.randomUUID();
         output = await createDiscordArtifactStage(session.sessionId, reqId);
-        if (Array.isArray(message.attachments) && message.attachments.length) input = await (this.deps.stageAttachments ?? stageDiscordAttachments)(message.attachments, { directory: path.join(output.requestDirectory, "input"), signal: controller.signal });
+        if (this.deps.stageAttachments) {
+          if (Array.isArray(message.attachments) && message.attachments.length) {
+            input = await this.deps.stageAttachments(message.attachments, { directory: path.join(output.requestDirectory, "input"), signal: controller.signal });
+          }
+        } else if (extracted.hasInboundPayload || extracted.replyText) {
+          const stagedMedia = await (this.deps.stageMedia ?? stageDiscordMedia)(extracted, {
+            directory: path.join(output.requestDirectory, "input"),
+            signal: controller.signal,
+            fetchImpl: this.deps.mediaFetchImpl,
+          });
+          input = stagedMedia.stage;
+          media = fitDiscordMediaContextToBytes(stagedMedia.context, 48 * 1024);
+        }
         if (controller.signal.aborted || this.sessions.get(session.sessionId) !== session || !session.controlEnabled || session.controlGeneration !== controlGeneration) return false;
         const author = object(message.author) && typeof message.author.id === "string" ? message.author.id : "";
-        const result = await this.remoteRequest(session, body || "Please inspect the attached files.", reqId, controlGeneration, author);
+        const defaultPrompt = extracted.hasDirectAttachments
+          ? "Please inspect the attached files."
+          : extracted.forwardTexts.length && !extracted.candidates.length && !extracted.embeds.length
+            ? "Please inspect the forwarded message."
+            : "Please inspect the attached media.";
+        const result = await this.remoteRequest(session, body || defaultPrompt, reqId, controlGeneration, author, media);
         if (!result.ok || result.text === undefined) {
           await emit("Session request failed, was rejected, interrupted, or timed out.", session.sessionId);
           return false;
@@ -971,6 +1026,7 @@ export class DiscordDaemon {
         }
         return true;
       } catch (error) {
+        if (controller.signal.aborted) return false;
         if (error instanceof DiscordApiError && error.status === 401) this.fail("Discord authentication denied");
         this.deps.onError?.("Discord attachment processing or delivery failed");
         await emit("Attachment processing or delivery failed; check file size, type, and bot permissions.", session.sessionId);
@@ -1006,7 +1062,14 @@ export class DiscordDaemon {
       const delivered = await emit(ok ? "Session acknowledged command." : "Command not acknowledged (unavailable, rejected or timed out).", session.sessionId);
       return ok && delivered;
     }
+    const mediaSend = extracted.hasInboundPayload ? /^\/send\s+(\S+)$/.exec(text) : null;
+    if (mediaSend) {
+      const session = this.findSession(mediaSend[1]!);
+      if (!session) { await emit("Session not found or prefix ambiguous. Use /sessions and a unique ID."); return false; }
+      return sendPrompt(session, "");
+    }
     if ((text.startsWith("/") && !/^\/sandbox(?:\s|$)/.test(text)) || text.startsWith("!")) { await emit(HELP); return false; }
+
 
     const reference = object(message.message_reference) ? message.message_reference : undefined;
     const reply = reference && typeof reference.message_id === "string" && (reference.channel_id === undefined || reference.channel_id === message.channel_id)

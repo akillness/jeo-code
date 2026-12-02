@@ -122,13 +122,9 @@ jeo --tmux               # 独立した tmux セッションで実行
      1. `Perplexity email address:` プロンプトに Perplexity アカウントのメールアドレスを入力します。
      2. 受信トレイに届いた 6 桁のワンタイムコードを `One-time login code sent to your email:` に入力します（複数回送信した場合は最新のメールのコードを使用）。
      3. `jeo` が OTP を検証し、セッショントークンを `~/.jeo/config.json` に保存します。
-2. **`jeopi` から既存認証を取り込む:**
-   ```bash
-   jeo auth sync
-   ```
-3. **API キー / トークン環境変数（ヘッドレス / CI）:**
+2. **API キー / トークン環境変数（ヘッドレス / CI）:**
    - `PERPLEXITY_API_KEY` または `PPLX_API_KEY`（あるいは `PERPLEXITY_OAUTH_TOKEN`）を設定するか、`jeo auth login perplexity --token <session-token>` でセッショントークンを直接登録します。
-4. **確認と検索エンジンの明示指定:**
+3. **確認と検索エンジンの明示指定:**
    - `jeo auth status` を実行し、`perplexity` に `set (refreshable) <メールアドレス>` が表示されれば完了です。
    - `JEO_SEARCH_PROVIDER=perplexity|anthropic|openai|gemini|duckduckgo|auto` で検索バックエンドをいつでも切り替えられます。
 
@@ -463,7 +459,7 @@ jeo ultragoal
 }
 ```
 
-両方のモデルがライブカタログに存在し、ローカル認証が利用可能である必要があります。`usageFallbackModel` には `model` が必須で、ツール実行前の最初のステップで継続的なクォータエラーが発生した場合だけ試行されます。認証エラー、一時的な rate limit、後続ステップの失敗には適用されません。既存のトークンと許可リストを保持してください。[モデルとプロバイダー設定](docs/usage-guide.md)および[Messenger のモデル説明](docs/integrations/messenger.md#discord-model)を参照してください。
+両方のモデルがライブカタログに存在し、ローカル認証が利用可能である必要があります。`usageFallbackModel` には `model` が必須で、ターンのどのステップで継続的な使用量/クォータエラーが発生した場合でも、既存の会話履歴を引き継いで試行されます（実行済みのツール呼び出しは再実行されません）。認証エラーや一時的な rate limit には適用されず、フォールバックなしでプロバイダ制限に達した場合は汎用エラーではなく制限案内を返します。既存のトークンと許可リストを保持してください。[モデルとプロバイダー設定](docs/usage-guide.md)および[Messenger のモデル説明](docs/integrations/messenger.md#discord-model)を参照してください。
 
 
 ### Discord & Slack (Webhook & ボットアプリ)
@@ -604,11 +600,11 @@ CI は `.github/workflows/npm-publish.yml` で公開します — GitHub リリ�
 ## 変更履歴 (Changelog)
 
 <!-- CHANGELOG:START (auto-generated from CHANGELOG.md — run `bun run changelog:sync`) -->
+- **[1.0.17]** (2026-12-02) — Remove multi-account OAuth/API-key login pooling in favor of one login per provider, and allow Discord `usageFallbackModel` fallback at any turn step with readable provider-limit replies.
 - **[1.0.16]** (2026-11-28) — OAuth pool wrap-around refreshes all accounts from index 0 for reuse after full pool exhaustion, with skew-aware proactive refresh and transient sibling fallback.
 - **[1.0.15]** (2026-11-28) — Thread orchestration distinguishes partial work from verified completion and supports dispatch-specific evidence in project checks.
 - **[1.0.14]** (2026-11-24) — Role-split dynamic subagent scaling (default concurrency 6), Discord live thinking/completion cards, pluggable tmux/headless orchestrator backends, bilingual skill-router abstention, and Harness² CI mapping fix.
 - **[1.0.13]** (2026-11-23) — Discord orchestrator emoji lifecycle reactions, live in-place Thinking status cards, and live-verified Orca/tilde/launchd fixes.
-- **[1.0.12]** (2026-11-23) — Multi-project Discord Thread Orchestrator & Recursive Orca Loop (`jeo orch` / `/orch`) with repo-local `.jeo/orch.json` live configs and fully configurable routes, gates, and worker pools.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 <!-- CHANGELOG:END -->

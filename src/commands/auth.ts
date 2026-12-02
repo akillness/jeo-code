@@ -6,7 +6,6 @@ import { readGlobalConfig, type StoredOAuth } from "../agent/state";
 import { jeoEnv } from "../util/env";
 import { listProviderModels } from "../ai/model-discovery";
 import { writeModelCache } from "../ai/model-cache";
-import { syncOAuthFromJeopi } from "../auth/shared-pool-bridge";
 import { isPerplexityJweToken, verifyPerplexitySessionToken } from "../auth/flows/perplexity";
 import {
   OAUTH_FLOWS,
@@ -18,17 +17,12 @@ import {
   refreshOAuthToken,
   snapshotProvider,
   setApiKey,
-  addApiKeyToPool,
   setOauthCredential,
-  removeApiKeyFromPool,
-  selectAuthAccount,
-  clearAuthCooldown,
   isOAuthProvider,
   OAUTH_PROVIDERS,
   API_KEY_ONLY_PROVIDERS,
   type AuthProvider,
   type OAuthController,
-  type AuthSnapshotAccount,
 } from "../auth";
 
 export async function runAuthCommand(args: string[]): Promise<void> {
@@ -36,30 +30,10 @@ export async function runAuthCommand(args: string[]): Promise<void> {
   if (!sub || sub === "status") return runAuthStatus();
   if (sub === "login") return runAuthLogin(args.slice(1));
   if (sub === "import") return runAuthImport(args.slice(1));
-  if (sub === "logout") return runAuthLogout(args.slice(1));
+  if (sub === "logout") return runAuthLogout(args[1] as AuthProvider | undefined);
   if (sub === "refresh") return runAuthRefresh(args[1] as AuthProvider | undefined);
-  if (sub === "pool") return runAuthPool(args.slice(1));
-  if (sub === "use") return runAuthUse(args.slice(1));
-  if (sub === "rotate") return runAuthRotate(args.slice(1));
-  if (sub === "reset-cooldown") return runAuthResetCooldown(args[1] as AuthProvider | undefined);
-  if (sub === "sync") return runAuthSync(args.slice(1));
-  console.log(
-    `Unknown auth subcommand: ${sub}\nUsage: jeo auth [status|login|logout|refresh|import|pool|use|rotate|reset-cooldown|sync] [provider] ...`,
-  );
+  console.log(`Unknown auth subcommand: ${sub}\nUsage: jeo auth [login|logout|refresh|status|import] [provider] [--token <bearer>] [--import]`);
   process.exitCode = 1;
-}
-
-async function runAuthSync(args: string[]): Promise<void> {
-  const dryRun = args.includes("--dry-run");
-  const res = await syncOAuthFromJeopi({ dryRun });
-  if (res.imported === 0) {
-    console.log("Auth pools already synchronized with ~/.jeopi/agent/agent.db (0 new accounts).");
-    return;
-  }
-  const summary = Object.entries(res.byProvider)
-    .map(([p, n]) => `${p}:${n}`)
-    .join(", ");
-  console.log(`${dryRun ? "[DRY-RUN] " : ""}Synced ${res.imported} active OAuth account(s) from jeopi (${summary}); skipped ${res.skipped}.`);
 }
 
 // Every loginable provider: OAuth-capable ∪ API-key-only (keyless ollama/lmstudio excluded).
@@ -84,55 +58,27 @@ function fmtExpiry(expires?: number): string {
   return ` (expires in ${Math.round(mins / 60)}h)`;
 }
 
-function fmtCooldown(blockedUntil?: number, reason?: string): string {
-  if (!blockedUntil || blockedUntil <= Date.now()) return "";
-  const secs = Math.max(1, Math.ceil((blockedUntil - Date.now()) / 1000));
-  const dur = secs < 60 ? `${secs}s` : `${Math.ceil(secs / 60)}m`;
-  return ` [cooldown ${dur}${reason ? `: ${reason}` : ""}]`;
-}
-
-function formatAccountLine(acc: AuthSnapshotAccount): string {
-  const marker = acc.active ? "*" : " ";
-  const who = acc.email || acc.accountId || acc.projectId || acc.maskedToken;
-  if (acc.kind === "api_key") {
-    return `  ${marker} [${acc.index + 1}] api_key ${who}${fmtCooldown(acc.blockedUntil, acc.blockedReason)}`;
-  }
-  const mode = acc.dead ? "expired (no refresh)" : acc.hasRefresh ? "refreshable" : "manual";
-  return `  ${marker} [${acc.index + 1}] ${who} (${mode}${fmtExpiry(acc.expires)})${fmtCooldown(acc.blockedUntil, acc.blockedReason)}`;
-}
-
 async function runAuthStatus(): Promise<void> {
   const cfg = await readGlobalConfig();
   console.log("\n=== jeo auth status ===");
   console.log("Provider     API key   OAuth");
   for (const p of CLOUD_PROVIDERS) {
     const snap = await snapshotProvider(p);
-    const keyCount = snap.apiKeyPoolSize ?? (snap.apiKey ? 1 : 0);
-    const key = p === "antigravity" ? "—" : keyCount > 1 ? `pool(${keyCount})` : snap.apiKey ? "set" : "—";
+    const key = p === "antigravity" ? "—" : (snap.apiKey ? "set" : "—");
     let oauth = "—";
     if (p === "antigravity") {
       const fallback = snap.oauth ? snap : await snapshotProvider("gemini");
       if (fallback.oauth) {
-        const count = snap.oauth ? (snap.poolSize ?? 1) : (fallback.poolSize ?? 1);
         oauth = snap.oauth
-          ? `set (${count > 1 ? `pool:${count}, ` : ""}refreshable)${fmtExpiry(snap.oauthExpires)}${snap.oauthEmail ? ` <${snap.oauthEmail}>` : ""}`
-          : `via gemini fallback${count > 1 ? ` (pool:${count})` : ""}`;
+          ? `set (refreshable)${fmtExpiry(snap.oauthExpires)}${snap.oauthEmail ? ` <${snap.oauthEmail}>` : ""}`
+          : "via gemini fallback";
       }
     } else if (snap.oauth) {
-      const count = snap.poolSize ?? 1;
-      oauth = snap.oauthHasRefresh
-        ? `set (${count > 1 ? `pool:${count}, ` : ""}refreshable)`
-        : `set (${count > 1 ? `pool:${count}, ` : ""}manual)`;
+      oauth = snap.oauthHasRefresh ? "set (refreshable)" : "set (manual)";
       oauth += fmtExpiry(snap.oauthExpires);
       if (snap.oauthEmail) oauth += ` <${snap.oauthEmail}>`;
     }
     console.log(`  ${p.padEnd(11)} ${key.padEnd(9)} ${oauth}`);
-    const multiAccounts = (snap.accounts ?? []).filter(
-      a => (a.kind === "oauth" && (snap.poolSize ?? 0) > 1) || (a.kind === "api_key" && keyCount > 1) || (a.blockedUntil && a.blockedUntil > Date.now()),
-    );
-    for (const acc of multiAccounts) {
-      console.log(`             ${formatAccountLine(acc)}`);
-    }
   }
   console.log(`\nDefault model: ${cfg.defaultModel}`);
   console.log(`Ollama base:   ${cfg.ollamaBaseUrl ?? "—"}`);
@@ -143,7 +89,8 @@ async function runAuthLogin(rest: string[]): Promise<void> {
   const tokenIdx = rest.indexOf("--token");
   const manualToken = tokenIdx >= 0 ? rest[tokenIdx + 1] : undefined;
   const isImport = rest.includes("--import");
-  const replaceAll = rest.includes("--replace");
+  // `--replace` was the login-pool opt-out. A login always replaces the stored one now, so the
+  // flag is still skipped here (never mistaken for the provider name) but has no effect.
   const provider = rest.find(
     (a, i) => a !== "--token" && rest[i - 1] !== "--token" && a !== "--import" && a !== "--replace",
   ) as AuthProvider | undefined;
@@ -165,23 +112,12 @@ async function runAuthLogin(rest: string[]): Promise<void> {
     rl.close();
     return;
   }
-  // API-key-only providers: store primary key, or append to pool when one already exists unless --replace.
+  // API-key-only providers: `--token <key>` stores the key; there is no OAuth flow to run.
   if ((API_KEY_ONLY_PROVIDERS as readonly string[]).includes(chosen)) {
     rl.close();
     if (manualToken) {
-      const trimmed = manualToken.trim();
-      if (replaceAll) {
-        await removeApiKeyFromPool(chosen);
-        await setApiKey(chosen, trimmed);
-        console.log(`[SUCCESS] Replaced ${chosen.toUpperCase()}_API_KEY in ~/.jeo/config.json.`);
-      } else {
-        const res = await addApiKeyToPool(chosen, trimmed);
-        console.log(
-          res.poolSize > 1
-            ? `[SUCCESS] ${res.added ? "Added" : "Kept"} ${chosen} API key in pool (${res.poolSize} keys, circular failover enabled).`
-            : `[SUCCESS] Stored ${chosen.toUpperCase()}_API_KEY in ~/.jeo/config.json.`,
-        );
-      }
+      await setApiKey(chosen, manualToken.trim());
+      console.log(`[SUCCESS] Stored ${chosen.toUpperCase()}_API_KEY in ~/.jeo/config.json.`);
     } else {
       console.log(
         `Provider '${chosen}' is API-key only (no OAuth flow). Set ${chosen.toUpperCase()}_API_KEY, or run 'jeo auth login ${chosen} --token <key>'.`,
@@ -190,7 +126,7 @@ async function runAuthLogin(rest: string[]): Promise<void> {
     return;
   }
 
-  // Non-interactive paste path (`--token`): store as a manual bearer in the pool.
+  // Non-interactive paste path (`--token`): store as a manual bearer (no refresh metadata).
   if (manualToken) {
     rl.close();
     const trimmed = manualToken.trim();
@@ -204,21 +140,17 @@ async function runAuthLogin(rest: string[]): Promise<void> {
       }
       verifiedEmail = verified.email;
     }
-    const res = verifiedEmail
-      ? await setOauthCredential(chosen, { access: trimmed, email: verifiedEmail }, { replaceAll })
-      : await loginOAuth(chosen, trimmed, { replaceAll });
-    console.log(
-      `[SUCCESS] Stored manual OAuth bearer for ${chosen}${verifiedEmail ? ` (${verifiedEmail})` : ""} (no auto-refresh${res.poolSize > 1 ? `; pool: ${res.poolSize} accounts` : ""}).`,
-    );
+    if (verifiedEmail) await setOauthCredential(chosen, { access: trimmed, email: verifiedEmail });
+    else await loginOAuth(chosen, trimmed);
+    console.log(`[SUCCESS] Stored manual OAuth bearer for ${chosen}${verifiedEmail ? ` (${verifiedEmail})` : ""} (no auto-refresh).`);
     if (LIVE_MODEL_REPORT_PROVIDERS.has(chosen)) await reportLiveModels(chosen);
     return;
   }
 
   try {
-    const { email, poolSize, added } = await interactiveOAuthLogin(chosen, rl, console.log, { replaceAll });
-    const actionWord = replaceAll ? "replaced pool" : added ? "added to pool" : "updated in pool";
-    console.log(`\n[SUCCESS] OAuth login complete for ${chosen}${email ? ` (${email})` : ""} (${actionWord}; pool: ${poolSize} account${poolSize === 1 ? "" : "s"}).`);
-    console.log("Stored access + refresh tokens in ~/.jeo/config.json; jeo will auto-refresh and rotate on limits.");
+    const { email } = await interactiveOAuthLogin(chosen, rl, console.log);
+    console.log(`\n[SUCCESS] OAuth login complete for ${chosen}${email ? ` (${email})` : ""}.`);
+    console.log("Stored access + refresh tokens in ~/.jeo/config.json; jeo will auto-refresh on expiry.");
     if (LIVE_MODEL_REPORT_PROVIDERS.has(chosen)) await reportLiveModels(chosen);
   } catch (err) {
     console.log(`\n[FAILED] ${(err as Error).message}`);
@@ -321,11 +253,9 @@ async function runAuthImport(rest: string[]): Promise<void> {
       email,
     };
 
-    const res = await setOauthCredential("gemini", imported);
+    await setOauthCredential("gemini", imported);
 
-    console.log(
-      `[SUCCESS] Imported OAuth credentials for gemini (pool: ${res.poolSize} account${res.poolSize === 1 ? "" : "s"}; also usable as Antigravity fallback).`,
-    );
+    console.log("[SUCCESS] Imported OAuth credentials for gemini (also usable as Antigravity fallback).");
     if (email) {
       console.log(`Account email: ${email}`);
     }
@@ -351,8 +281,7 @@ export async function interactiveOAuthLogin(
   provider: AuthProvider,
   prompt: OAuthPrompt,
   log: (s: string) => void = console.log,
-  opts?: { replaceAll?: boolean },
-): Promise<{ email?: string; poolSize: number; added: boolean }> {
+): Promise<{ email?: string }> {
   if (!isOAuthProvider(provider)) {
     throw new Error(
       `Provider '${provider}' is API-key only (no OAuth flow) — set ${provider.toUpperCase()}_API_KEY or run 'jeo auth login ${provider} --token <key>'.`,
@@ -377,29 +306,20 @@ export async function interactiveOAuthLogin(
       (await prompt.question(label ?? "Paste redirect URL or code (or wait for the browser callback): ", { signal: ac.signal })).trim(),
   };
   try {
-    return await interactiveLogin(provider, ctrl, opts);
+    return await interactiveLogin(provider, ctrl);
   } finally {
     ac.abort();
   }
 }
 
-async function runAuthLogout(rest: string[]): Promise<void> {
-  const clearAll = rest.includes("--all");
-  const args = rest.filter(a => a !== "--all");
-  const provider = args[0] as AuthProvider | undefined;
-  const selector = clearAll ? undefined : args[1];
-
+async function runAuthLogout(provider?: AuthProvider): Promise<void> {
   if (rejectInvalidProvider(provider)) return;
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const chosen = provider ?? (await selectProvider(rl, "logout"));
   rl.close();
   if (!chosen) return;
-  const removed = await logoutOAuth(chosen, selector);
-  if (selector) {
-    console.log(removed ? `[SUCCESS] Removed OAuth account '${selector}' from ${chosen} pool.` : `No matching OAuth account '${selector}' in ${chosen} pool.`);
-  } else {
-    console.log(removed ? `[SUCCESS] Removed OAuth token(s) for ${chosen}.` : `No OAuth token stored for ${chosen}.`);
-  }
+  const removed = await logoutOAuth(chosen);
+  console.log(removed ? `[SUCCESS] Removed OAuth token for ${chosen}.` : `No OAuth token stored for ${chosen}.`);
 }
 
 async function runAuthRefresh(provider?: AuthProvider): Promise<void> {
@@ -411,134 +331,6 @@ async function runAuthRefresh(provider?: AuthProvider): Promise<void> {
   if (rejectInvalidProvider(provider)) return;
   const result = await refreshOAuthToken(provider);
   console.log(result.refreshed ? `[SUCCESS] Refreshed ${provider} OAuth token.` : `[SKIP] ${provider}: ${result.reason}.`);
-}
-
-async function runAuthPool(rest: string[]): Promise<void> {
-  const sub = rest[0]?.toLowerCase();
-  if (!sub || sub === "list" || (CLOUD_PROVIDERS as readonly string[]).includes(sub)) {
-    const target = sub && sub !== "list" ? (sub as AuthProvider) : (rest[1] as AuthProvider | undefined);
-    if (target && rejectInvalidProvider(target)) return;
-    const providers = target ? [target] : CLOUD_PROVIDERS;
-    console.log("\n=== jeo auth pool ===");
-    let any = false;
-    for (const p of providers) {
-      const snap = await snapshotProvider(p);
-      const accounts = snap.accounts ?? [];
-      if (accounts.length === 0) continue;
-      any = true;
-      console.log(`${p} (${accounts.length} credential${accounts.length === 1 ? "" : "s"}):`);
-      for (const acc of accounts) console.log(formatAccountLine(acc));
-    }
-    if (!any) console.log("  (no stored credentials in any pool)");
-    return;
-  }
-
-  if (sub === "add") {
-    const provider = rest[1] as AuthProvider | undefined;
-    const key = rest[2];
-    if (!provider || rejectInvalidProvider(provider)) {
-      if (!provider) {
-        console.log("Usage: jeo auth pool add <provider> [<api-key>]");
-        process.exitCode = 1;
-      }
-      return;
-    }
-    if (!key) {
-      if (isOAuthProvider(provider)) {
-        return runAuthLogin([provider]);
-      }
-      console.log("Usage: jeo auth pool add <provider> <api-key>");
-      process.exitCode = 1;
-      return;
-    }
-    const res = await addApiKeyToPool(provider, key);
-    console.log(
-      res.added
-        ? `[SUCCESS] Added API key to ${provider} pool (total: ${res.poolSize}).`
-        : `[SKIP] Key already present in ${provider} pool (total: ${res.poolSize}).`,
-    );
-    return;
-  }
-
-  if (sub === "remove" || sub === "rm") {
-    const provider = rest[1] as AuthProvider | undefined;
-    const selector = rest[2];
-    if (!provider || !selector) {
-      console.log("Usage: jeo auth pool remove <provider> <index|email|key>");
-      process.exitCode = 1;
-      return;
-    }
-    if (rejectInvalidProvider(provider)) return;
-    const removedOAuth = await logoutOAuth(provider, selector);
-    if (removedOAuth) {
-      console.log(`[SUCCESS] Removed OAuth account '${selector}' from ${provider} pool.`);
-      return;
-    }
-    const removedKey = await removeApiKeyFromPool(provider, selector);
-    if (removedKey.removed) {
-      console.log(`[SUCCESS] Removed API key '${selector}' from ${provider} pool (remaining: ${removedKey.remaining}).`);
-      return;
-    }
-    console.log(`[NOT FOUND] No matching credential '${selector}' in ${provider} pool.`);
-    process.exitCode = 1;
-    return;
-  }
-
-  if (sub === "next" || sub === "rotate") {
-    return runAuthRotate(rest.slice(1));
-  }
-  if (sub === "use") {
-    return runAuthUse(rest.slice(1));
-  }
-  if (sub === "reset" || sub === "reset-cooldown") {
-    return runAuthResetCooldown(rest[1] as AuthProvider | undefined);
-  }
-
-  console.log(
-    "Usage: jeo auth pool [list [provider] | add <provider> [key] | remove <provider> <index|email> | use <provider> <index|email|next> | next <provider> | reset [provider]]",
-  );
-  process.exitCode = 1;
-}
-
-async function runAuthUse(rest: string[]): Promise<void> {
-  const provider = rest[0] as AuthProvider | undefined;
-  const selector = rest[1];
-  if (!provider || !selector) {
-    console.log("Usage: jeo auth use <provider> <index|email|next>");
-    process.exitCode = 1;
-    return;
-  }
-  if (rejectInvalidProvider(provider)) return;
-  const res = await selectAuthAccount(provider, selector);
-  if (!res.selected) {
-    console.log(`[FAILED] Could not select '${selector}' in ${provider} pool (pool size: ${res.total}).`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`[SUCCESS] Active ${provider} account → [${res.index + 1}/${res.total}] ${res.label ?? ""}`);
-}
-
-async function runAuthRotate(rest: string[]): Promise<void> {
-  const provider = rest[0] as AuthProvider | undefined;
-  if (!provider) {
-    console.log("Usage: jeo auth rotate <provider>");
-    process.exitCode = 1;
-    return;
-  }
-  if (rejectInvalidProvider(provider)) return;
-  const res = await selectAuthAccount(provider, "next");
-  if (!res.selected) {
-    console.log(`[FAILED] No credentials stored for ${provider}.`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`[SUCCESS] Rotated ${provider} account → [${res.index + 1}/${res.total}] ${res.label ?? ""}`);
-}
-
-async function runAuthResetCooldown(provider?: AuthProvider): Promise<void> {
-  if (rejectInvalidProvider(provider)) return;
-  await clearAuthCooldown(provider);
-  console.log(provider ? `[SUCCESS] Cleared cooldowns for ${provider}.` : "[SUCCESS] Cleared cooldowns for all providers.");
 }
 
 async function selectProvider(

@@ -188,6 +188,36 @@ test("literal worker uses its explicit fallback only on a persistent quota failu
   } finally { server.stop(true); await fs.rm(root, { recursive: true, force: true }); }
 }, 120000);
 
+test("literal worker reports a quota stop as a limit notice and keeps serving when no fallback is configured", async () => {
+  const dirs = await layout("jeo-worker-limit-");
+  const { root, workspace, configDir } = dirs;
+  await fs.writeFile(path.join(configDir, "config.json"), JSON.stringify({ providers: {}, defaultModel: "openai/gpt-4o-mini" }));
+  let quotaLeft = true;
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    if (request.method !== "POST") return Response.json({ data: [] });
+    const body = await request.json() as { stream?: boolean };
+    if (quotaLeft) { quotaLeft = false; return Response.json({ error: { message: "quota exceeded" } }, { status: 429 }); }
+    if (!body.stream) return Response.json({ choices: [{ message: { role: "assistant", content: "after reset" }, finish_reason: "stop" }] });
+    return new Response('data: {"choices":[{"delta":{"content":"after reset"},"finish_reason":null}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } });
+  } });
+  try {
+    const child = Bun.spawn([process.execPath, cli, "launch", "--print", "--no-tui", "--no-skills", "--no-tools", "--literal-worker", "--model", "openai/gpt-4o-mini", "--", "worker"], {
+      cwd: workspace, env: launchEnv(dirs, server.port!, { ...workerEnv(), JEO_MESSENGER_FIXED_MODEL: "1" }), stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    child.stdin.write('"hello"\n"retry"\n'); child.stdin.end();
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    const protocol = stdout.split("\n").filter(line => line.startsWith("JEO_MESSENGER_"));
+    expect({ code, stderr, protocolLines: protocol.length }).toMatchObject({ code: 0, protocolLines: 2 });
+    expect(protocol[0]!.startsWith("JEO_MESSENGER_LIMIT ")).toBe(true);
+    const notice: unknown = JSON.parse(protocol[0]!.slice("JEO_MESSENGER_LIMIT ".length));
+    expect(notice).toContain("usage limit was reached");
+    expect(notice).toContain("usageFallbackModel");
+    // The same worker answered the retry: a limit no longer kills the conversation's process.
+    expect(protocol[1]).toBe(`JEO_MESSENGER_RESULT ${JSON.stringify("after reset")}`);
+    expect(stdout).not.toContain("JEO_MESSENGER_ERROR");
+  } finally { server.stop(true); await fs.rm(root, { recursive: true, force: true }); }
+}, 120000);
+
 test("literal worker can use explicitly enabled computer and file tools", async () => {
   const dirs = await layout("jeo-worker-tools-");
   const { root, workspace, configDir } = dirs;

@@ -161,8 +161,6 @@ export interface CallOptions {
    *  Returning `false` aborts the retry immediately instead of backing off and
    *  re-attempting (see util/retry.ts's RetryOptions.onRetry). */
   onRetry?: (attempt: number, err: unknown, delayMs: number) => void | false;
-  /** Optional status notice sink (e.g. account pool failover notices). NOT forwarded to adapters. */
-  onNotice?: (message: string) => void;
   /** Streaming sink for native model reasoning/thinking text deltas (separate from the
    *  answer text). Surfaced as a transient dimmed view; absent for models that emit no
    *  thought text. */

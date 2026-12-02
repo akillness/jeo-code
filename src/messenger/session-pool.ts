@@ -1,5 +1,5 @@
 import type { MessengerActivityReporter } from "./types";
-import { isRecord, MessengerUnverifiedReplyError } from "./types";
+import { isRecord, MessengerProviderLimitError, MessengerUnverifiedReplyError } from "./types";
 
 interface WorkerProcess {
 	pid?: number;
@@ -17,8 +17,9 @@ interface Pending {
 	reject(error: Error): void;
 	report?: MessengerActivityReporter;
 	result?: string;
-	/** The result is an UNVERIFIED-marked answer: the turn rejects with it while the worker keeps serving. */
-	unverified?: boolean;
+	/** The result is not a completed answer: an UNVERIFIED-marked one, or a provider-limit notice. The
+	 *  turn rejects with it while the worker keeps serving. */
+	rejectAs?: "unverified" | "limited";
 	written?: boolean;
 }
 
@@ -203,7 +204,8 @@ export function createMessengerSessionPool(spawn: typeof Bun.spawn = Bun.spawn, 
 			worker.idleTimer = setTimeout(() => retire(key, worker), idleTimeoutMs);
 			worker.idleTimer.unref();
 		}
-		if (pending.unverified) pending.reject(new MessengerUnverifiedReplyError(pending.result));
+		if (pending.rejectAs === "unverified") pending.reject(new MessengerUnverifiedReplyError(pending.result));
+		else if (pending.rejectAs === "limited") pending.reject(new MessengerProviderLimitError(pending.result));
 		else pending.resolve(pending.result);
 	}
 
@@ -296,12 +298,15 @@ export function createMessengerSessionPool(spawn: typeof Bun.spawn = Bun.spawn, 
 			const pending = worker.pending;
 			if (!pending) return;
 			if (line === "JEO_MESSENGER_ERROR") { retire(key, worker); return; }
-			if (line.startsWith("JEO_MESSENGER_UNVERIFIED ")) {
+			const rejectAs = line.startsWith("JEO_MESSENGER_UNVERIFIED ") ? "unverified" as const
+				: line.startsWith("JEO_MESSENGER_LIMIT ") ? "limited" as const
+				: undefined;
+			if (rejectAs) {
 				try {
-					const text: unknown = JSON.parse(line.slice("JEO_MESSENGER_UNVERIFIED ".length));
+					const text: unknown = JSON.parse(line.slice(line.indexOf(" ") + 1));
 					if (typeof text !== "string" || !text.trim()) throw new Error("Invalid response");
 					pending.result = text;
-					pending.unverified = true;
+					pending.rejectAs = rejectAs;
 					finishTurn(key, worker, pending);
 				} catch { retire(key, worker); }
 				return;

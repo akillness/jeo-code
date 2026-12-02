@@ -18,8 +18,30 @@ const StoredOAuthSchema = z.object({
   projectId: z.string().optional(),
 });
 
-const OAuthSingleEntry = z.union([z.string(), StoredOAuthSchema]);
-const OAuthEntry = z.union([OAuthSingleEntry, z.array(OAuthSingleEntry)]);
+/**
+ * Each provider holds exactly ONE login. Configs written while the multi-account login
+ * pool existed (v0.12.40 – v0.12.x) may still carry `oauth.<provider>` as an array; read
+ * such a value as its first usable account instead of rejecting the whole config file.
+ * "Usable" = has an access token and is not an expired entry with no refresh token.
+ */
+export function collapseLegacyOAuthPool(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  const access = (e: unknown): string => {
+    if (typeof e === "string") return e;
+    const token = (e as { access?: unknown } | null)?.access;
+    return typeof token === "string" ? token : "";
+  };
+  const dead = (e: unknown): boolean => {
+    if (!e || typeof e !== "object") return false;
+    const { expires, refresh } = e as { expires?: unknown; refresh?: unknown };
+    return typeof expires === "number" && expires <= Date.now() && !refresh;
+  };
+  const usable = value.filter(e => access(e).trim().length > 0);
+  return usable.find(e => !dead(e)) ?? usable[0];
+}
+
+// `.optional()` sits INSIDE the preprocess so an empty legacy pool (`[]` → undefined) still validates.
+const OAuthEntry = z.preprocess(collapseLegacyOAuthPool, z.union([z.string(), StoredOAuthSchema]).optional());
 // Catalog-driven OpenAI-compatible providers contribute their own apiKey + oauth-slot
 // schema keys (incl. hyphenated names like `alibaba-coding-plan`), so config-file keys
 // are validated/kept rather than stripped. Adding a provider = one catalog row.
@@ -86,8 +108,7 @@ export const ConfigSchema = z
         ...compatOAuthSchema,
       })
       .optional(),
-    /** Optional additional API keys / subscription tokens per provider for circular pool rotation. */
-    providerPools: z.record(z.string(), z.array(z.string())).optional(),
+
     /** User-registered OpenAI/Anthropic-compatible providers, keyed by routing id.
      *  Unlike `openaiBaseUrl` (which rebinds the single built-in `openai` provider),
      *  each entry here is its own provider with its own prefix, models and credential. */

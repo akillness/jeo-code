@@ -54,7 +54,7 @@ import { priceForModel } from "../ai/pricing";
 import { tryExtractJsonObject } from "./json";
 import type { Config } from "./state";
 import type { ProviderName } from "../ai/types";
-import { hasOAuthConfigured, apiKeyPoolFor, type AuthProvider } from "../auth";
+import { hasOAuthConfigured, apiKeyFor, type AuthProvider } from "../auth";
 
 export type PromptTier = "trivial" | "standard" | "high" | "complex";
 
@@ -203,7 +203,7 @@ export function resetPromptRouterWarnings(): void {
  *  `undefined`. Production callers (`readGlobalConfig()`'s real `Config`) always
  *  provide both. */
 export type RoutingConfig = Pick<Config, "defaultModel" | "roles" | "routing"> &
-  Partial<Pick<Config, "providers" | "providerPools" | "oauth" | "openaiBaseUrl">>;
+  Partial<Pick<Config, "providers" | "oauth" | "openaiBaseUrl">>;
 
 /** Cloud providers eligible for cross-provider auto-select (excludes local
  *  ollama/lmstudio, which are never a sensible "route to the cheapest/strongest"
@@ -253,7 +253,7 @@ export function credentialScopeFor(model: string, config: RoutingConfig): Creden
     return hasAntigravityOauth(config) ? { kind: "oauth-subscription", key: "antigravity" } : { kind: "no-credential", key: "antigravity" };
   }
   const auth = provider as AuthProvider;
-  const hasApiKey = apiKeyPoolFor(auth, { providers: config.providers ?? {}, providerPools: config.providerPools }).length > 0;
+  const hasApiKey = !!apiKeyFor(auth, { providers: config.providers ?? {} });
   const hasOauth = hasOAuthConfigured(config.oauth?.[auth]);
   if (!hasApiKey && !hasOauth) return { kind: "no-credential", key: provider };
   // OAuth wins over a configured API key whenever it actually serves this model

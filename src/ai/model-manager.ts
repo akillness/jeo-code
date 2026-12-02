@@ -3,19 +3,12 @@ import { OAUTH_FLOW_REGISTRY } from "../auth/flows";
 import { readGlobalConfig } from "../agent/state";
 import {
   resolveCredential,
-  rotateCredential,
-  hasUnblockedPoolSibling,
-  getOAuthPoolSize,
-  wrapAndRefreshOAuthPool,
   refreshOAuthToken,
   hasOAuthConfigured,
-  normalizeOAuthPool,
-  apiKeyPoolFor,
+  apiKeyFor,
   isOAuthProvider,
   type AuthProvider,
   type Credential,
-  type RotateCredentialResult,
-  type WrapPoolResult,
 } from "../auth";
 import "./register-providers"; // side-effect: registers built-in adapters into providerRegistry
 import type { CallOptions, Message, ProviderAdapter, ProviderName } from "./types";
@@ -391,7 +384,7 @@ export function oauthServesModel(provider: AuthProvider, model: string): boolean
 export function modelServableWithConfig(
   provider: ProviderName,
   model: string,
-  config: Partial<Pick<Config, "providers" | "providerPools" | "oauth" | "openaiBaseUrl">>,
+  config: Partial<Pick<Config, "providers" | "oauth" | "openaiBaseUrl">>,
 ): boolean {
   if (provider === "agy") return false;
   if (provider === "ollama" || provider === "lmstudio" || provider === "llama-cpp") return true;
@@ -400,7 +393,7 @@ export function modelServableWithConfig(
   if (custom) return !custom.requiresApiKey || !!resolveCustomApiKey(custom);
   if (provider === "openai" && config.openaiBaseUrl) return true;
   const auth = provider as AuthProvider;
-  if (apiKeyPoolFor(auth, { providers: config.providers ?? {}, providerPools: config.providerPools }).length > 0) return true;
+  if (apiKeyFor(auth, { providers: config.providers ?? {} })) return true;
   if (hasOAuthConfigured(config.oauth?.[auth])) return oauthServesModel(auth, model);
   return false;
 }
@@ -415,13 +408,13 @@ export function modelServableWithConfig(
 export function effectiveCredentialForProvider(
   provider: AuthProvider,
   credential: Credential,
-  config: Pick<Config, "providers" | "providerPools">,
+  config: Pick<Config, "providers">,
   model: string,
 ): Credential {
   if (credential.kind === "oauth") {
     if (oauthServesModel(provider, model)) return credential;
-    const keys = apiKeyPoolFor(provider, config);
-    if (keys[0]) return { kind: "api_key", provider, token: keys[0] };
+    const key = apiKeyFor(provider, config);
+    if (key) return { kind: "api_key", provider, token: key };
     if (isOAuthProvider(provider) && OAUTH_FLOW_REGISTRY[provider].verifiedEndToEnd === false) {
       const hint = provider === "gemini"
         ? " Or use an antigravity/* model instead — the SAME Gemini models served OAuth-only via Cloud Code Assist (run 'jeo auth login antigravity')."
@@ -600,7 +593,7 @@ export async function resolveCall(options: Partial<CallOptions>, kind: "request"
   }
 
   if (provider === "xai") {
-    const cred = await resolveCredential("xai", { sessionKey: options.sessionKey });
+    const cred = await resolveCredential("xai");
     if (cred.kind !== "api_key") throw new Error("No credential for provider 'xai'. Set XAI_API_KEY (or providers.xai in config).");
     return { adapter, callOptions, credential: xaiCredential(cred.token), retry, provider, baseUrl };
   }
@@ -608,14 +601,8 @@ export async function resolveCall(options: Partial<CallOptions>, kind: "request"
   if (provider === "antigravity") {
     // Prefer the dedicated Antigravity login (its client is what the agent
     // backend authorizes); fall back to a plain gemini OAuth token ONLY when
-    // no dedicated Antigravity login is configured, so gemini-cli tokens never
-    // mix into an active Antigravity OAuth pool during rotation.
-    const allowGeminiFallback = normalizeOAuthPool(config.oauth?.antigravity).length === 0;
-    const credential = await resolveCredential("antigravity", {
-      sessionKey: options.sessionKey,
-      allowGeminiFallback,
-      model: callOptions.model,
-    });
+    // no dedicated Antigravity login is configured.
+    const credential = await resolveCredential("antigravity", { allowGeminiFallback: true });
     if (credential.kind !== "oauth") {
       throw new Error("Antigravity models use Google OAuth. Run 'jeo auth login antigravity' (recommended) or 'jeo auth login gemini', then retry — the Google Cloud projectId is discovered automatically.");
     }
@@ -635,7 +622,7 @@ export async function resolveCall(options: Partial<CallOptions>, kind: "request"
   }
 
   const credentialProvider = provider as AuthProvider;
-  const credential = await resolveCredential(credentialProvider, { sessionKey: options.sessionKey });
+  const credential = await resolveCredential(credentialProvider);
   if (provider === "kimi") {
     const scope = await kimiOauthAccountScope(credential);
     setKimiAccountScope(scope);
@@ -687,13 +674,9 @@ export async function resolveCall(options: Partial<CallOptions>, kind: "request"
       callOptions.baseUrl = undefined;
     }
   }
-  let effective = provider === "kimi" && baseUrl && credential.kind === "oauth"
+  const effective = provider === "kimi" && baseUrl && credential.kind === "oauth"
     ? (config.providers.kimi ? { kind: "api_key" as const, provider: "kimi" as const, token: config.providers.kimi } : { kind: "none" as const, provider: "kimi" as const })
     : effectiveCredentialForProvider(credentialProvider, credential, config, model);
-  if (credential.kind === "oauth" && effective.kind === "api_key" && apiKeyPoolFor(credentialProvider, config).length > 1) {
-    const pooledKey = await resolveCredential(credentialProvider, { sessionKey: options.sessionKey, preferKind: "api_key" });
-    if (pooledKey.kind === "api_key") effective = pooledKey;
-  }
   const isLocalOpenAi = provider === "openai" && !!baseUrl;
   if (provider === "openai" && effective.kind === "oauth" && !isLocalOpenAi && !oauthServesModel("openai", model)) {
     throw new Error(
@@ -1029,260 +1012,59 @@ function errorStatusOf(err: unknown): number | undefined {
   return match ? Number(match[1] ?? match[2]) : undefined;
 }
 
-function isPoolRotatableError(err: unknown): boolean {
-  if (isUsageLimitError(err) || isRateLimitError(err)) return true;
-  const status = errorStatusOf(err);
-  if (status === 401 || status === 402 || status === 403 || status === 429 || status === 529) return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /insufficient credit|credit balance|insufficient_balance|billing (?:is )?not enabled|billing_hard_limit|free trial quota|rejected the credential|overloaded_error|too many requests|resource_exhausted/i.test(msg);
-}
-
 function isAuthRejectionError(err: unknown): boolean {
   const status = errorStatusOf(err);
   return status === 401 || status === 403;
 }
 
-function formatRotationNotice(
-  provider: ProviderName,
-  rotation: RotateCredentialResult,
-): string {
-  const fromWho = rotation.fromLabel ? ` (${rotation.fromLabel})` : "";
-  const toWho = rotation.toLabel ? ` (${rotation.toLabel})` : "";
-  const reason = rotation.reason.replace(/_/g, " ");
-  return `[auth-pool] ${provider} account #${rotation.fromIndex + 1}${fromWho} hit ${reason} — rotating to account #${rotation.toIndex + 1}/${rotation.total}${toWho}`;
+/**
+ * A 401/403 on an OAuth login usually means the access token was revoked or expired
+ * ahead of its recorded expiry. Force one refresh and return the new credential so the
+ * caller can retry once; undefined when there is nothing new to retry with.
+ */
+async function refreshAfterAuthRejection(credential: Credential, err: unknown): Promise<Credential | undefined> {
+  if (credential.kind !== "oauth" || !isOAuthProvider(credential.provider) || !isAuthRejectionError(err)) return undefined;
+  const result = await refreshOAuthToken(credential.provider, { force: true }).catch(() => undefined);
+  if (!result?.refreshed || result.credential.kind !== "oauth" || result.credential.token === credential.token) return undefined;
+  return result.credential;
 }
 
-function normalizeRotatedCredential(provider: ProviderName, cred: Credential): Credential {
-  if (provider === "xai" && cred.kind === "api_key") {
-    return xaiCredential(cred.token);
-  }
-  return cred;
-}
-
-function buildPoolRetryOptions(baseRetry: RetryOptions, canRotateNow: boolean): RetryOptions {
-  if (!canRotateNow) return baseRetry;
-  const basePred = baseRetry.isRetryable ?? defaultRetryable;
-  return {
-    ...baseRetry,
-    isRetryable: (err, attempt) => {
-      if (isPoolRotatableError(err)) return false;
-      return basePred(err, attempt);
-    },
-  };
-}
-
-
-const MAX_OAUTH_POOL_WRAP_CYCLES = 1;
-
-interface PoolLoopState {
-  activeCredential: Credential;
-  triedTokens: Set<string>;
-  refreshedCurrent: boolean;
-  wrapCycles: number;
-}
-
-function formatWrapNotice(provider: ProviderName, wrap: WrapPoolResult): string {
-  const toWho = wrap.toLabel ? ` (${wrap.toLabel})` : "";
-  const refreshDetail =
-    wrap.refreshedCount > 0 ? `refreshed ${wrap.refreshedCount}` : "reloaded pool from start";
-  return `[auth-pool] ${provider} pool exhausted — wrapped to #${wrap.toIndex + 1}/${wrap.total}${toWho} (${refreshDetail})`;
-}
-
-async function canRotateOrWrapPool(
-  authProvider: AuthProvider,
-  state: PoolLoopState,
-  opts: { allowGeminiFallback: boolean; model?: string },
-): Promise<boolean> {
-  if (state.activeCredential.kind === "none") return false;
-  if (await hasUnblockedPoolSibling(authProvider, state.activeCredential, opts)) {
-    return true;
-  }
-  if (state.activeCredential.kind === "oauth" && state.wrapCycles < MAX_OAUTH_POOL_WRAP_CYCLES) {
-    const poolSize = await getOAuthPoolSize(authProvider, {
-      allowGeminiFallback: opts.allowGeminiFallback,
-    });
-    if (poolSize >= 2) return true;
-  }
-  return false;
-}
-
-async function advanceCredentialOnError(
-  provider: ProviderName,
-  authProvider: AuthProvider,
-  state: PoolLoopState,
-  err: unknown,
-  opts: {
-    sessionKey?: string;
-    allowGeminiFallback: boolean;
-    model?: string;
-    onNotice?: (message: string) => void;
-  },
-): Promise<boolean> {
-  if (state.activeCredential.kind === "none") return false;
-
-  if (
-    isAuthRejectionError(err) &&
-    state.activeCredential.kind === "oauth" &&
-    !state.refreshedCurrent &&
-    isOAuthProvider(state.activeCredential.provider)
-  ) {
-    state.refreshedCurrent = true;
-    const refreshed = await refreshOAuthToken(state.activeCredential.provider, {
-      token: state.activeCredential.token,
-      force: true,
-    }).catch(() => undefined);
-    if (
-      refreshed?.refreshed &&
-      refreshed.credential.kind === "oauth" &&
-      refreshed.credential.token !== state.activeCredential.token
-    ) {
-      state.activeCredential = normalizeRotatedCredential(provider, refreshed.credential);
-      if (state.activeCredential.kind !== "none") {
-        state.triedTokens.add(state.activeCredential.token);
-      }
-      return true;
-    }
-  }
-
-  const rotation = await rotateCredential(authProvider, state.activeCredential, err, {
-    sessionKey: opts.sessionKey,
-    allowGeminiFallback: opts.allowGeminiFallback,
-    model: opts.model,
-  });
-  if (
-    rotation.rotated &&
-    rotation.credential.kind !== "none" &&
-    !state.triedTokens.has(rotation.credential.token)
-  ) {
-    state.triedTokens.add(rotation.credential.token);
-    state.refreshedCurrent = false;
-    state.activeCredential = normalizeRotatedCredential(provider, rotation.credential);
-    if (provider === "kimi") {
-      setKimiAccountScope(await kimiOauthAccountScope(state.activeCredential));
-    }
-    opts.onNotice?.(formatRotationNotice(provider, rotation));
-    return true;
-  }
-
-  if (state.activeCredential.kind === "oauth" && state.wrapCycles < MAX_OAUTH_POOL_WRAP_CYCLES) {
-    const poolSize = await getOAuthPoolSize(authProvider, {
-      allowGeminiFallback: opts.allowGeminiFallback,
-    });
-    if (poolSize >= 2) {
-      const wrap = await wrapAndRefreshOAuthPool(authProvider, {
-        sessionKey: opts.sessionKey,
-        allowGeminiFallback: opts.allowGeminiFallback,
-        model: opts.model,
-        forceRefresh: true,
-      });
-      if (wrap.wrapped && wrap.credential.kind !== "none") {
-        state.wrapCycles++;
-        state.triedTokens.clear();
-        state.triedTokens.add(wrap.credential.token);
-        state.refreshedCurrent = false;
-        state.activeCredential = normalizeRotatedCredential(provider, wrap.credential);
-        if (provider === "kimi") {
-          setKimiAccountScope(await kimiOauthAccountScope(state.activeCredential));
-        }
-        opts.onNotice?.(formatWrapNotice(provider, wrap));
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
 export function createModelManager(resolve = resolveCall): ModelManager {
   return {
     resolveProvider,
     async call(messages, options = {}) {
       const { adapter, callOptions, credential, retry, provider, baseUrl } = await resolve(options);
-      if (credential.kind === "none") {
-        const callAttempt = async () => {
-          const scope = currentUsageScope();
-          const attempt = scope && createUsageAttempt({ ...scope, provider, model: callOptions.model });
-          const timeout = withTimeoutScope(callOptions.signal, callTimeoutMs());
-          try {
-            return await adapter.call(messages, { ...callOptions, onUsageSnapshot: usage => attempt?.onUsage(usage), onUsage: usage => { attempt?.onUsage(usage); callOptions.onUsage?.(usage); }, signal: timeout.signal }, credential);
-          } finally {
-            timeout.cleanup();
-            attempt?.finish();
-          }
-        };
-        return withConnectionContext(() => withRetry(callAttempt, retry), provider, baseUrl);
-      }
-
-      const authProvider = provider as AuthProvider;
-      const allowGeminiFallback = provider === "antigravity" && credential.provider === "gemini";
-      const poolState: PoolLoopState = {
-        activeCredential: credential,
-        triedTokens: new Set<string>([credential.token]),
-        refreshedCurrent: false,
-        wrapCycles: 0,
-      };
-
-      while (true) {
-        const canRotate = await canRotateOrWrapPool(authProvider, poolState, {
-          allowGeminiFallback,
-          model: callOptions.model,
-        });
-        const attemptRetry = buildPoolRetryOptions(retry, canRotate);
-        const callAttempt = async () => {
-          const scope = currentUsageScope();
-          const attempt = scope && createUsageAttempt({ ...scope, provider, model: callOptions.model });
-          const timeout = withTimeoutScope(callOptions.signal, callTimeoutMs());
-          try {
-            return await adapter.call(
-              messages,
-              {
-                ...callOptions,
-                onUsageSnapshot: usage => attempt?.onUsage(usage),
-                onUsage: usage => {
-                  attempt?.onUsage(usage);
-                  callOptions.onUsage?.(usage);
-                },
-                signal: timeout.signal,
-              },
-              poolState.activeCredential,
-            );
-          } finally {
-            timeout.cleanup();
-            attempt?.finish();
-          }
-        };
+      let active = credential;
+      const callAttempt = async () => {
+        const scope = currentUsageScope();
+        const attempt = scope && createUsageAttempt({ ...scope, provider, model: callOptions.model });
+        const timeout = withTimeoutScope(callOptions.signal, callTimeoutMs());
         try {
-          return await withConnectionContext(() => withRetry(callAttempt, attemptRetry), provider, baseUrl);
-        } catch (err) {
-          if (callOptions.signal?.aborted || !isPoolRotatableError(err)) throw err;
-          const advanced = await advanceCredentialOnError(provider, authProvider, poolState, err, {
-            sessionKey: callOptions.sessionKey,
-            allowGeminiFallback,
-            model: callOptions.model,
-            onNotice: options.onNotice,
-          });
-          if (!advanced) throw err;
+          return await adapter.call(messages, { ...callOptions, onUsageSnapshot: usage => attempt?.onUsage(usage), onUsage: usage => { attempt?.onUsage(usage); callOptions.onUsage?.(usage); }, signal: timeout.signal }, active);
+        } finally {
+          timeout.cleanup();
+          attempt?.finish();
         }
+      };
+      const run = () => withConnectionContext(() => withRetry(callAttempt, retry), provider, baseUrl);
+      try {
+        return await run();
+      } catch (err) {
+        if (callOptions.signal?.aborted) throw err;
+        const refreshed = await refreshAfterAuthRejection(active, err);
+        if (!refreshed) throw err;
+        active = refreshed;
+        return run();
       }
     },
     async *stream(messages, options = {}) {
       const { adapter, callOptions, credential, retry, provider, baseUrl } = await resolve(options, "stream");
+      let active = credential;
       if (adapter.stream) {
         const streamFn = adapter.stream.bind(adapter);
-        const authProvider = provider as AuthProvider;
-        const allowGeminiFallback = provider === "antigravity" && credential.provider === "gemini";
-        const poolState: PoolLoopState = {
-          activeCredential: credential,
-          triedTokens: new Set<string>(credential.kind !== "none" ? [credential.token] : []),
-          refreshedCurrent: false,
-          wrapCycles: 0,
-        };
+        let refreshedOnce = false;
 
         while (true) {
-          const canRotate = await canRotateOrWrapPool(authProvider, poolState, {
-            allowGeminiFallback,
-            model: callOptions.model,
-          });
-          const attemptRetry = buildPoolRetryOptions(retry, canRotate);
           const abortRef: { current: AbortController | null } = { current: null };
           let usageAttempt: UsageAttempt | undefined;
           let lastActivityAt = Date.now();
@@ -1296,9 +1078,9 @@ export function createModelManager(resolve = resolveCall): ModelManager {
             onReasoningStart: () => { bump(); userOnReasoningStart?.(); },
             onStreamActivity: bump,
           };
-          const userOnRetry = attemptRetry.onRetry;
+          const userOnRetry = retry.onRetry;
           const streamRetry: RetryOptions = {
-            ...attemptRetry,
+            ...retry,
             onRetry: (attempt, err, delayMs) => {
               if (isStreamIdleError(err)) {
                 const prevEffort = currentEffort;
@@ -1334,7 +1116,7 @@ export function createModelManager(resolve = resolveCall): ModelManager {
             return streamFn(
               messages,
               { ...liveOptions, reasoningEffort: currentEffort, onUsageSnapshot: usage => thisAttempt?.onUsage(usage), onUsage, signal },
-              poolState.activeCredential,
+              active,
             )[Symbol.asyncIterator]();
           };
           const maxMs = streamMaxMs();
@@ -1358,28 +1140,19 @@ export function createModelManager(resolve = resolveCall): ModelManager {
                 category: "stream",
                 event: "stream_idle_exhausted",
                 message: err instanceof Error ? err.message : String(err),
-                data: { provider, model: callOptions.model, canRotate },
+                data: { provider, model: callOptions.model },
               });
             }
-            if (
-              yieldedAny ||
-              callOptions.signal?.aborted ||
-              poolState.activeCredential.kind === "none" ||
-              !(isPoolRotatableError(err) || isStreamIdleError(err))
-            ) {
+            // Nothing reached the caller yet: one forced token refresh may still save the turn.
+            const refreshed = yieldedAny || refreshedOnce || callOptions.signal?.aborted
+              ? undefined
+              : await refreshAfterAuthRejection(active, err);
+            if (!refreshed) {
               if (isConnectionError(err)) throw new ConnectionContextError(provider, baseUrl, err);
               throw err;
             }
-            const advanced = await advanceCredentialOnError(provider, authProvider, poolState, err, {
-              sessionKey: callOptions.sessionKey,
-              allowGeminiFallback,
-              model: callOptions.model,
-              onNotice: options.onNotice,
-            });
-            if (!advanced) {
-              if (isConnectionError(err)) throw new ConnectionContextError(provider, baseUrl, err);
-              throw err;
-            }
+            refreshedOnce = true;
+            active = refreshed;
           } finally {
             abortRef.current?.abort();
             usageAttempt?.finish();
@@ -1387,52 +1160,33 @@ export function createModelManager(resolve = resolveCall): ModelManager {
         }
       } else {
         // Fallback: providers without streaming yield the full response as one chunk.
-        const authProvider = provider as AuthProvider;
-        const allowGeminiFallback = provider === "antigravity" && credential.provider === "gemini";
-        const poolState: PoolLoopState = {
-          activeCredential: credential,
-          triedTokens: new Set<string>(credential.kind !== "none" ? [credential.token] : []),
-          refreshedCurrent: false,
-          wrapCycles: 0,
-        };
-
-        while (true) {
-          const canRotate = await canRotateOrWrapPool(authProvider, poolState, {
-            allowGeminiFallback,
-            model: callOptions.model,
-          });
-          const attemptRetry = buildPoolRetryOptions(retry, canRotate);
-          const callAttempt = async () => {
-            const scope = currentUsageScope();
-            const usageAttempt = scope && createUsageAttempt({ ...scope, provider, model: callOptions.model });
-            const timeout = withTimeoutScope(callOptions.signal, callTimeoutMs());
-            try {
-              return await adapter.call(
-                messages,
-                { ...callOptions, onUsageSnapshot: usage => usageAttempt?.onUsage(usage), onUsage: usage => { usageAttempt?.onUsage(usage); callOptions.onUsage?.(usage); }, signal: timeout.signal },
-                poolState.activeCredential,
-              );
-            } finally {
-              timeout.cleanup();
-              usageAttempt?.finish();
-            }
-          };
+        const callAttempt = async () => {
+          const scope = currentUsageScope();
+          const usageAttempt = scope && createUsageAttempt({ ...scope, provider, model: callOptions.model });
+          const timeout = withTimeoutScope(callOptions.signal, callTimeoutMs());
           try {
-            yield await withConnectionContext(() => withRetry(callAttempt, attemptRetry), provider, baseUrl);
-            return;
-          } catch (err) {
-            if (callOptions.signal?.aborted || poolState.activeCredential.kind === "none" || !isPoolRotatableError(err)) {
-              throw err;
-            }
-            const advanced = await advanceCredentialOnError(provider, authProvider, poolState, err, {
-              sessionKey: callOptions.sessionKey,
-              allowGeminiFallback,
-              model: callOptions.model,
-              onNotice: options.onNotice,
-            });
-            if (!advanced) throw err;
+            return await adapter.call(
+              messages,
+              { ...callOptions, onUsageSnapshot: usage => usageAttempt?.onUsage(usage), onUsage: usage => { usageAttempt?.onUsage(usage); callOptions.onUsage?.(usage); }, signal: timeout.signal },
+              active,
+            );
+          } finally {
+            timeout.cleanup();
+            usageAttempt?.finish();
           }
+        };
+        const run = () => withConnectionContext(() => withRetry(callAttempt, retry), provider, baseUrl);
+        let text: string;
+        try {
+          text = await run();
+        } catch (err) {
+          if (callOptions.signal?.aborted) throw err;
+          const refreshed = await refreshAfterAuthRejection(active, err);
+          if (!refreshed) throw err;
+          active = refreshed;
+          text = await run();
         }
+        yield text;
       }
     },
   };

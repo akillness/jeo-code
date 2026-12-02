@@ -25,8 +25,8 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "auth",
-    summary: "OAuth & multi-account login pool with auto-refresh and circular rate-limit rotation.",
-    usage: "auth [status|login|logout|refresh|import|pool|use|rotate|reset-cooldown] [provider] [--token <bearer>] [--replace]",
+    summary: "Real OAuth (PKCE) login + token storage with auto-refresh.",
+    usage: "auth [status|login|logout|refresh|import] [provider] [--token <bearer>] [--import]",
     loader: async () => {
       const m = await import("../commands/auth");
       return args => m.runAuthCommand(args);

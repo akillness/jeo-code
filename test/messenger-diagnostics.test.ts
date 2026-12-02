@@ -8,7 +8,7 @@ import { selectDiscordModel } from "../src/messenger/model-selection";
 import { createMessengerSessionPool, MESSENGER_WORKER_DIAGNOSTIC_LINES } from "../src/messenger/session-pool";
 import type { ProviderModelsResult } from "../src/ai/model-discovery";
 import type { MessengerAdapter, MessengerConfig, MessengerMessage } from "../src/messenger/types";
-import { MessengerUnverifiedReplyError } from "../src/messenger/types";
+import { MessengerProviderLimitError, MessengerUnverifiedReplyError } from "../src/messenger/types";
 
 const encoder = new TextEncoder();
 const signal = new AbortController().signal;
@@ -200,6 +200,70 @@ test("pool rejects an UNVERIFIED worker line with the marked answer and keeps th
 		expect(await pool.turn("conversation", ["worker"], "/tmp", {}, "follow-up", signal)).toBe("follow-up");
 		expect(workers.size).toBe(1);
 		expect(diagnostics).toEqual([]);
+	} finally { await pool.close(); }
+});
+
+const limitNotice = "The model's usage limit was reached, so this request stopped before it finished. Try again once the limit resets.";
+
+/** Turn 1 stops on a provider limit, every later turn succeeds; `workers` holds each process that served a turn. */
+function limitedThenResultSpawn() {
+	const workers = new Set<FakeWorker>();
+	let turns = 0;
+	const spawn = fakeSpawn(worker => {
+		workers.add(worker);
+		worker.stdout(++turns === 1 ? `JEO_MESSENGER_LIMIT ${JSON.stringify(limitNotice)}` : 'JEO_MESSENGER_RESULT "after reset"');
+	});
+	return { spawn, workers };
+}
+
+test("pool rejects a LIMIT worker line with the notice and keeps the worker for the next turn", async () => {
+	const { spawn, workers } = limitedThenResultSpawn();
+	const diagnostics: string[] = [];
+	const pool = createMessengerSessionPool(spawn, undefined, undefined, undefined, { onDiagnostic: (_key, line) => diagnostics.push(line) });
+	try {
+		const error = await pool.turn("conversation", ["worker"], "/tmp", {}, "long task", signal).then(() => undefined, (rejection: unknown) => rejection);
+		expect(error).toBeInstanceOf(MessengerProviderLimitError);
+		expect(error).not.toBeInstanceOf(MessengerUnverifiedReplyError);
+		expect((error as MessengerProviderLimitError).reply).toBe(limitNotice);
+		expect((error as Error).message).toBe("Messenger agent turn stopped on a provider limit");
+		// Same process serves the retry: the conversation is not restarted by a limit.
+		expect(await pool.turn("conversation", ["worker"], "/tmp", {}, "retry", signal)).toBe("after reset");
+		expect(workers.size).toBe(1);
+		expect(diagnostics).toEqual([]);
+	} finally { await pool.close(); }
+});
+
+test("pool retires the worker on a malformed LIMIT payload", async () => {
+	const workers = new Set<FakeWorker>();
+	const spawn = fakeSpawn(worker => {
+		workers.add(worker);
+		worker.stdout(workers.size === 1 ? 'JEO_MESSENGER_LIMIT ""' : 'JEO_MESSENGER_RESULT "fresh"');
+	});
+	const pool = createMessengerSessionPool(spawn);
+	try {
+		await expect(pool.turn("conversation", ["worker"], "/tmp", {}, "hello", signal)).rejects.toThrow("Messenger worker stopped");
+		expect(await pool.turn("conversation", ["worker"], "/tmp", {}, "again", signal)).toBe("fresh");
+		expect(workers.size).toBe(2);
+	} finally { await pool.close(); }
+});
+
+test("gateway tells the user about a provider limit instead of the generic failure text", async () => {
+	const { spawn } = limitedThenResultSpawn();
+	const pool = createMessengerSessionPool(spawn);
+	const { adapter, delivered, states, settled } = fakeAdapter();
+	const errors: RequestError[] = [];
+	try {
+		const gateway = createMessengerGateway(gatewayConfig, [adapter], (m, s) => pool.turn("c", ["worker"], "/tmp", {}, m.text, s), {
+			onRequestError: (...args) => { errors.push(args); },
+		});
+		await gateway.handle(gatewayMessage);
+		await settled;
+		expect(delivered).toEqual([limitNotice]);
+		expect(delivered).not.toContain("The request could not be completed. Please try again.");
+		expect(states).toEqual(["processing", "failure"]);
+		expect(errors).toHaveLength(1);
+		expect(errors[0]![1]).toBeInstanceOf(MessengerProviderLimitError);
+		expect(errors[0]![2]).toBe("reply");
 	} finally { await pool.close(); }
 });
 

@@ -18,8 +18,6 @@ export interface ChatOptions {
   onUsage?: (usage: Usage) => void;
   /** Notified before each provider auto-retry backoff wait (e.g. rate limits). */
   onRetry?: (attempt: number, err: unknown, delayMs: number) => void | false;
-  /** Optional status notice sink (e.g. account pool failover notices). */
-  onNotice?: (message: string) => void;
   /** When set, the response is consumed via the provider STREAM and each text delta is delivered here. */
   onToken?: (delta: string) => void;
   /** Streaming sink for native reasoning/thinking deltas (drives the dimmed live view). */

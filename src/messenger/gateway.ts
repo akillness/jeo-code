@@ -9,7 +9,7 @@ import type {
 	MessengerReply,
 	MessengerRequestOutcome,
 } from "./types";
-import { MessengerFatalError, MessengerUnverifiedReplyError } from "./types";
+import { MessengerFatalError, MessengerProviderLimitError, MessengerUnverifiedReplyError } from "./types";
 
 const MAX_MESSAGE_LENGTH = 32_000;
 const MAX_QUEUED_MESSAGES = 100;
@@ -442,7 +442,7 @@ export function createMessengerGateway(
 				}
 				if (signal.aborted) return;
 				reportError(message, error, "reply");
-				text = error instanceof MessengerUnverifiedReplyError
+				text = error instanceof MessengerUnverifiedReplyError || error instanceof MessengerProviderLimitError
 					? error.reply
 					: error instanceof DiscordModelSelectionError
 						? "Discord could not verify a model. Ask the operator to configure an explicit Discord model, check provider credentials and live model discovery, then restart the messenger service."

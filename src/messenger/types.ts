@@ -85,6 +85,14 @@ export class MessengerUnverifiedReplyError extends Error {
 	}
 }
 
+/** The agent turn stopped on a provider rate/usage limit; `reply` tells the user to wait for the reset. */
+export class MessengerProviderLimitError extends Error {
+	constructor(readonly reply: string) {
+		super("Messenger agent turn stopped on a provider limit");
+		this.name = "MessengerProviderLimitError";
+	}
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }

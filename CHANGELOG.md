@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.17] - 2026-12-02
+_Remove multi-account OAuth/API-key login pooling in favor of one login per provider, and allow Discord `usageFallbackModel` fallback at any turn step with readable provider-limit replies._
+
+### Changed
+- **Single-Login Auth Model (`src/auth/*`, `src/agent/config-schema.ts`, `src/agent/state.ts`, `src/commands/auth.ts`, `src/commands/setup.ts`, `src/commands/launch.ts`, `src/cli/runner.ts`, `src/tui/components/*`):** Remove the multi-account credential pool (`oauth` arrays, `providerPools`, `auth-pool-state.json`, `shared-pool-bridge.ts`, `jeo auth pool|use|rotate|reset-cooldown|sync`, and `/auth` / `/provider` pool controls) so each provider holds one credential; collapse legacy `oauth` array configs cleanly on read without crashing.
+
+### Fixed
+- **Discord Mid-Turn Usage Fallback & Limit Notices (`src/messenger/model-policy.ts`, `src/messenger/types.ts`, `src/messenger/session-pool.ts`, `src/messenger/gateway.ts`, `src/commands/launch.ts`):** Allow `messengerUsageFallback` to switch to `usageFallbackModel` on persistent usage/quota limits at any step of a turn (resuming shared history without replaying earlier tool calls), and return a dedicated `JEO_MESSENGER_LIMIT` / `MessengerProviderLimitError` notice (`messengerLimitReply`) while keeping the worker alive instead of failing generically.
+
 ## [1.0.16] - 2026-11-28
 _OAuth pool wrap-around refreshes all accounts from index 0 for reuse after full pool exhaustion, with skew-aware proactive refresh and transient sibling fallback._
 

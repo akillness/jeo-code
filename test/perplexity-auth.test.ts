@@ -2,14 +2,11 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { parseConfig } from "../src/agent/config-schema.ts";
 import { clearConfigReadCache, readGlobalConfig } from "../src/agent/state.ts";
 import {
   OAUTH_PROVIDERS,
-  clearAuthCooldown,
   isOAuthProvider,
-  resetAuthPoolState,
   resolveCredential,
   setApiKey,
   setOauthCredential,
@@ -25,7 +22,6 @@ import {
   refreshPerplexityToken,
   verifyPerplexitySessionToken,
 } from "../src/auth/flows/perplexity.ts";
-import { canonicalSharedProvider, syncOAuthFromJeopi } from "../src/auth/shared-pool-bridge.ts";
 
 function makeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
@@ -33,7 +29,7 @@ function makeJwt(payload: Record<string, unknown>): string {
   return `${header}.${body}.sig`;
 }
 
-describe("perplexity auth, config, flow & sync", () => {
+describe("perplexity auth, config & flow", () => {
   const dirs: string[] = [];
   const prevEnv = { ...process.env };
   const prevFetch = globalThis.fetch;
@@ -42,7 +38,6 @@ describe("perplexity auth, config, flow & sync", () => {
     const dir = mkdtempSync(join(tmpdir(), "jeo-perplexity-auth-"));
     dirs.push(dir);
     process.env.JEO_CONFIG_DIR = join(dir, "jeo-cfg");
-    process.env.JEO_SHARED_AUTH_POOL_PATH = join(dir, "pool", "cooldowns.json");
     mkdirSync(process.env.JEO_CONFIG_DIR, { recursive: true });
     delete process.env.PERPLEXITY_OAUTH_TOKEN;
     delete process.env.PERPLEXITY_API_KEY;
@@ -53,8 +48,6 @@ describe("perplexity auth, config, flow & sync", () => {
 
   afterEach(async () => {
     globalThis.fetch = prevFetch;
-    await clearAuthCooldown().catch(() => {});
-    await resetAuthPoolState().catch(() => {});
     for (const k of Object.keys(process.env)) {
       if (!(k in prevEnv)) delete process.env[k];
     }
@@ -267,43 +260,6 @@ describe("perplexity auth, config, flow & sync", () => {
     await expect(refreshPerplexityToken("   ")).rejects.toThrow("invalid_token");
   });
 
-  it("syncs perplexity OAuth rows from jeopi SQLite store idempotently", async () => {
-    const dir = makeIsolatedEnv();
-    expect(canonicalSharedProvider("perplexity")).toBe("perplexity");
-
-    const dbPath = join(dir, "agent.db");
-    const db = new Database(dbPath);
-    db.exec(`CREATE TABLE auth_credentials (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      provider TEXT NOT NULL,
-      credential_type TEXT NOT NULL,
-      data TEXT NOT NULL,
-      disabled_cause TEXT DEFAULT NULL,
-      identity_key TEXT DEFAULT NULL
-    );`);
-    const pplxJwt = makeJwt({ sub: "p1" });
-    db.prepare("INSERT INTO auth_credentials(provider, credential_type, data, disabled_cause) VALUES (?,?,?,?)").run(
-      "perplexity",
-      "oauth",
-      JSON.stringify({ access: pplxJwt, refresh: pplxJwt, expires: PERPLEXITY_NEVER_EXPIRES, email: "pplx@example.com" }),
-      null,
-    );
-    db.close();
-
-    const sync1 = await syncOAuthFromJeopi({ agentDbPath: dbPath });
-    expect(sync1.imported).toBe(1);
-    expect(sync1.byProvider.perplexity).toBe(1);
-
-    const sync2 = await syncOAuthFromJeopi({ agentDbPath: dbPath });
-    expect(sync2.imported).toBe(0);
-
-    expect(await resolveCredential("perplexity")).toEqual({
-      kind: "oauth",
-      provider: "perplexity",
-      token: pplxJwt,
-    });
-  });
-
   it("loginPerplexity forwards CSRF Set-Cookie headers across email OTP steps and accepts session cookie fallback", async () => {
     makeIsolatedEnv();
     process.env.JEO_AUTH_NO_BORROW = "1";
@@ -400,33 +356,5 @@ describe("perplexity auth, config, flow & sync", () => {
 
     globalThis.fetch = (async () => Response.json({})) as typeof fetch;
     await expect(refreshPerplexityToken(jwe)).rejects.toThrow("invalid_token");
-  });
-
-  it("syncOAuthFromJeopi skips logged-out 5-part Perplexity JWEs", async () => {
-    const dir = makeIsolatedEnv();
-    const dbPath = join(dir, "agent.db");
-    const db = new Database(dbPath);
-    db.exec(`CREATE TABLE auth_credentials (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      provider TEXT NOT NULL,
-      credential_type TEXT NOT NULL,
-      data TEXT NOT NULL,
-      disabled_cause TEXT DEFAULT NULL,
-      identity_key TEXT DEFAULT NULL
-    );`);
-    const deadJwe = "hdr.ekey.iv.deadcipher.tag";
-    db.prepare("INSERT INTO auth_credentials(provider, credential_type, data, disabled_cause) VALUES (?,?,?,?)").run(
-      "perplexity",
-      "oauth",
-      JSON.stringify({ access: deadJwe, refresh: deadJwe, expires: PERPLEXITY_NEVER_EXPIRES }),
-      null,
-    );
-    db.close();
-
-    globalThis.fetch = (async () => Response.json({})) as typeof fetch;
-    const syncRes = await syncOAuthFromJeopi({ agentDbPath: dbPath });
-    expect(syncRes.imported).toBe(0);
-    expect(syncRes.skipped).toBe(1);
-    expect(await resolveCredential("perplexity")).toEqual({ kind: "none", provider: "perplexity" });
   });
 });

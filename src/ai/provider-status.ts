@@ -4,14 +4,14 @@
  * each provider, how it will authenticate (API key / OAuth / keyless / none),
  * its effective base URL, and whether it is ready to serve a request.
  */
-import { readGlobalConfig, type Config, type OAuthEntry, type OAuthPoolEntry } from "../agent/state";
+import { readGlobalConfig, type Config, type OAuthEntry } from "../agent/state";
 import {
   isOAuthProvider,
   API_KEY_ONLY_PROVIDERS,
-  normalizeOAuthPool,
+  hasOAuthConfigured,
   oauthEntryAccess,
   oauthEntryDead as isEntryDead,
-  apiKeyPoolFor,
+  apiKeyFor,
   type AuthProvider,
   type Credential,
 } from "../auth";
@@ -57,10 +57,6 @@ export interface ProviderStatus {
   oauthEmail?: string;
   /** Epoch ms expiry of the stored OAuth access token, when known. */
   oauthExpires?: number;
-  /** Number of OAuth accounts in the provider's login pool (when > 0). */
-  poolSize?: number;
-  /** Number of API keys in the provider's key pool (when > 0). */
-  apiKeyPoolSize?: number;
   /** True for user-registered custom providers (`config.customProviders`). */
   custom?: boolean;
 }
@@ -99,31 +95,24 @@ export function credentialLabel(kind: CredentialKind): string {
   }
 }
 
-function pickLiveOAuthEntry(raw: OAuthPoolEntry | undefined): OAuthEntry | undefined {
-  const pool = normalizeOAuthPool(raw);
-  return pool.find(entry => !isEntryDead(entry)) ?? pool[0];
+/** Login metadata (account email / expiry) from the stored OAuth login, when present. */
+function oauthLoginInfo(entry: OAuthEntry | undefined): { loggedIn: boolean; oauthEmail?: string; oauthExpires?: number } {
+  if (!hasOAuthConfigured(entry)) return { loggedIn: false };
+  if (typeof entry !== "object") return { loggedIn: true };
+  return { loggedIn: true, oauthEmail: entry.email, oauthExpires: entry.expires };
 }
 
-/** Login metadata (account email / expiry) from a stored OAuth pool, when present. */
-function oauthLoginInfo(raw: OAuthPoolEntry | undefined): { loggedIn: boolean; oauthEmail?: string; oauthExpires?: number; poolSize: number } {
-  const pool = normalizeOAuthPool(raw);
-  if (pool.length === 0) return { loggedIn: false, poolSize: 0 };
-  const active = pickLiveOAuthEntry(raw) ?? pool[0]!;
-  if (typeof active === "string") return { loggedIn: true, poolSize: pool.length };
-  return { loggedIn: true, oauthEmail: active.email, oauthExpires: active.expires, poolSize: pool.length };
-}
-
-function oauthPoolDead(raw: OAuthPoolEntry | undefined): boolean {
-  const pool = normalizeOAuthPool(raw);
-  return pool.length > 0 && pool.every(entry => isEntryDead(entry));
+/** True when the stored login is expired and has no refresh token to renew itself. */
+function oauthLoginDead(entry: OAuthEntry | undefined): boolean {
+  return hasOAuthConfigured(entry) && isEntryDead(entry);
 }
 
 function configuredCredential(provider: AuthProvider, cfg: Config): Credential {
-  const stored = pickLiveOAuthEntry(cfg.oauth?.[provider]);
-  const oauth = oauthEntryAccess(stored);
+  const stored = cfg.oauth?.[provider];
+  const oauth = hasOAuthConfigured(stored) ? oauthEntryAccess(stored) : undefined;
   if (oauth) return { kind: "oauth", provider, token: oauth, projectId: typeof stored === "object" ? stored.projectId : undefined };
-  const keys = apiKeyPoolFor(provider, cfg);
-  if (keys[0]) return { kind: "api_key", provider, token: keys[0] };
+  const key = apiKeyFor(provider, cfg);
+  if (key) return { kind: "api_key", provider, token: key };
   return { kind: "none", provider };
 }
 
@@ -192,16 +181,14 @@ export async function describeProvider(name: ProviderName, config?: Config): Pro
   }
   if ((API_KEY_ONLY_PROVIDERS as readonly string[]).includes(name)) {
     // API-key-only providers (xai/kimi): no OAuth flow — ready when their key is set.
-    const keys = apiKeyPoolFor(name as AuthProvider, cfg);
+    const key = apiKeyFor(name as AuthProvider, cfg);
     const envVar = providerEnvVar(name);
-    const suffix = keys.length > 1 ? ` (${keys.length} keys)` : "";
     return {
       name,
-      kind: keys[0] ? "api_key" : "none",
-      label: keys[0] ? `${credentialLabel("api_key")}${suffix}` : `none (set ${envVar})`,
+      kind: key ? "api_key" : "none",
+      label: key ? credentialLabel("api_key") : `none (set ${envVar})`,
       envVar,
-      ready: !!keys[0],
-      apiKeyPoolSize: keys.length,
+      ready: !!key,
     };
   }
   const ownProvider = name as AuthProvider;
@@ -214,33 +201,29 @@ export async function describeProvider(name: ProviderName, config?: Config): Pro
   const effective = name === "antigravity" ? cred : effectiveCredential(credentialProvider, cred, cfg);
   const kind: CredentialKind = effective.kind === "api_key" ? "api_key" : effective.kind === "oauth" ? "oauth" : "none";
   const baseUrl = name === "openai" && kind !== "oauth" ? cfg.openaiBaseUrl : undefined;
-  const oauthPool = normalizeOAuthPool(cfg.oauth?.[credentialProvider]);
-  const keyPool = apiKeyPoolFor(credentialProvider, cfg);
-  let ready = kind === "api_key" || (kind === "oauth" && !oauthPoolDead(cfg.oauth?.[credentialProvider])) || (name === "openai" && !!cfg.openaiBaseUrl);
+  let ready = kind === "api_key" || (kind === "oauth" && !oauthLoginDead(cfg.oauth?.[credentialProvider])) || (name === "openai" && !!cfg.openaiBaseUrl);
   let label = ready && kind === "none" ? "keyless (local base URL)" : credentialLabel(kind);
   if (name === "antigravity") {
-    const ownPool = normalizeOAuthPool(cfg.oauth?.antigravity);
-    const hasOwnOAuth = ownCred.kind === "oauth" && !oauthPoolDead(cfg.oauth?.antigravity);
-    const geminiPool = normalizeOAuthPool(cfg.oauth?.gemini);
-    const hasGeminiFallback = !hasOwnOAuth && configuredCredential("gemini", cfg).kind === "oauth" && !oauthPoolDead(cfg.oauth?.gemini);
+    const hasOwnOAuth = ownCred.kind === "oauth" && !oauthLoginDead(cfg.oauth?.antigravity);
+    const hasGeminiFallback = !hasOwnOAuth && configuredCredential("gemini", cfg).kind === "oauth" && !oauthLoginDead(cfg.oauth?.gemini);
     const ownDead = ownCred.kind === "oauth" && !hasOwnOAuth;
     ready = hasOwnOAuth || hasGeminiFallback;
     label = hasOwnOAuth
-      ? `OAuth (Antigravity Cloud Code Assist${ownPool.length > 1 ? ` · ${ownPool.length} accounts` : ""})`
+      ? "OAuth (Antigravity Cloud Code Assist)"
       : hasGeminiFallback
-        ? `OAuth (Cloud Code Assist via gemini login fallback${geminiPool.length > 1 ? ` · ${geminiPool.length} accounts` : ""})`
+        ? "OAuth (Cloud Code Assist via gemini login fallback)"
         : ownDead
           ? "OAuth expired, no refresh token — run 'jeo auth login antigravity' to re-authenticate"
           : "none (run 'jeo auth login antigravity')";
   } else if (name === "perplexity") {
     const cookies = !!process.env.PERPLEXITY_COOKIES?.trim();
-    if (kind === "oauth" && oauthPoolDead(cfg.oauth?.perplexity)) {
+    if (kind === "oauth" && oauthLoginDead(cfg.oauth?.perplexity)) {
       ready = false;
       label = "OAuth expired, no refresh token — run 'jeo auth login perplexity' to re-authenticate";
     } else if (kind === "oauth") {
-      label = `OAuth${oauthPool.length > 1 ? ` (${oauthPool.length} accounts)` : ""} · web_search #1 priority`;
+      label = "OAuth · web_search #1 priority";
     } else if (kind === "api_key") {
-      label = `API key${keyPool.length > 1 ? ` (${keyPool.length} keys)` : ""} · web_search #1 priority`;
+      label = "API key · web_search #1 priority";
     } else if (cookies) {
       ready = true;
       label = "Cookies (PERPLEXITY_COOKIES) · web_search #1 priority";
@@ -253,12 +236,8 @@ export async function describeProvider(name: ProviderName, config?: Config): Pro
   } else if (kind === "oauth" && isOAuthProvider(credentialProvider) && OAUTH_FLOW_REGISTRY[credentialProvider].verifiedEndToEnd === false) {
     ready = false;
     label = "OAuth (API key needed)";
-  } else if (kind === "oauth" && oauthPoolDead(cfg.oauth?.[credentialProvider])) {
+  } else if (kind === "oauth" && oauthLoginDead(cfg.oauth?.[credentialProvider])) {
     label = `OAuth expired, no refresh token — run 'jeo auth login ${credentialProvider}' to re-authenticate`;
-  } else if (kind === "oauth" && oauthPool.length > 1) {
-    label = `${label} (${oauthPool.length} accounts)`;
-  } else if (kind === "api_key" && keyPool.length > 1) {
-    label = `${label} (${keyPool.length} keys)`;
   }
   const login = oauthLoginInfo(cfg.oauth?.[ownProvider]);
   return {
@@ -271,8 +250,6 @@ export async function describeProvider(name: ProviderName, config?: Config): Pro
     loggedIn: login.loggedIn,
     oauthEmail: login.oauthEmail,
     oauthExpires: login.oauthExpires,
-    poolSize: login.poolSize,
-    apiKeyPoolSize: keyPool.length,
   };
 }
 

@@ -83,7 +83,7 @@ Setup and `messenger update` register the profile in `~/.jeo/notifications/messe
 
 Without an explicit Discord `model`, automatic selection uses the live account catalog and supports Anthropic Sonnet, OpenAI Terra, and Antigravity Gemini Flash based on the default provider. Other providers require an explicit Discord `model`.
 
-Discord's platform object may specify `"model": "antigravity/gemini-3.8-flash-medium"` and `"usageFallbackModel": "gpt-6.1-terra"`. `usageFallbackModel` requires `model` and triggers only on a persistent usage/quota failure on the first step.
+Discord's platform object may specify `"model": "antigravity/gemini-3.8-flash-medium"` and `"usageFallbackModel": "gpt-6.1-terra"`. `usageFallbackModel` requires `model` and triggers on a persistent usage/quota failure at any step of the turn (continuing from shared history without replaying earlier tool calls). If a provider rate or usage limit stops a turn with no fallback available, the worker stays alive and returns a limit notice instead of a generic failure.
 
 ## Discord attachments
 

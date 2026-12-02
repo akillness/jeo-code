@@ -162,13 +162,9 @@ When `JEO_SEARCH_PROVIDER` is unset (or `auto`), `web_search` resolves in priori
      1. At `Perplexity email address:`, enter your Perplexity account email.
      2. Check your inbox for the 6-digit one-time login code and enter it at `One-time login code sent to your email:` (if multiple codes were requested, use the latest email).
      3. `jeo` verifies the OTP and stores the session token in `~/.jeo/config.json`.
-2. **Import from `jeopi` (if already signed in there):**
-   ```bash
-   jeo auth sync
-   ```
-3. **API key or token (headless / CI):**
+2. **API key or token (headless / CI):**
    - Set `PERPLEXITY_API_KEY` or `PPLX_API_KEY` (or `PERPLEXITY_OAUTH_TOKEN`), or store a manual session token with `jeo auth login perplexity --token <session-token>`.
-4. **Verify & override:**
+3. **Verify & override:**
    - Run `jeo auth status` — `perplexity` should show `set (refreshable) <email>`.
    - Override the search backend anytime with `JEO_SEARCH_PROVIDER=perplexity|anthropic|openai|gemini|duckduckgo|auto`.
 
@@ -545,7 +541,7 @@ The Discord messenger can pin a model without changing other platforms by adding
 }
 ```
 
-Both models must be present in live discovery and have usable local credentials. `usageFallbackModel` requires `model` and is tried only for a persistent quota failure on the first step, before a tool can run; it does not cover authentication errors, transient rate limits, or later failures. Preserve the existing token and allowlists when editing this fragment. See [model and provider configuration](docs/usage-guide.md) and the [messenger model notes](docs/integrations/messenger.md#discord-model).
+Both models must be present in live discovery and have usable local credentials. `usageFallbackModel` requires `model` and is tried for a persistent usage/quota failure at any step of the turn, continuing from the existing conversation history without replaying earlier tool calls; it does not cover authentication errors or transient rate limits. When no fallback absorbs a provider rate or usage limit, Discord returns a direct limit notice instead of a generic error. Preserve the existing token and allowlists when editing this fragment. See [model and provider configuration](docs/usage-guide.md) and the [messenger model notes](docs/integrations/messenger.md#discord-model).
 
 
 ### Install as an Agent Skill
@@ -673,11 +669,11 @@ Publishing uses **npm trusted publishing (OIDC)** — there is no `NPM_TOKEN` se
 ## Changelog
 
 <!-- CHANGELOG:START (auto-generated from CHANGELOG.md — run `bun run changelog:sync`) -->
+- **[1.0.17]** (2026-12-02) — Remove multi-account OAuth/API-key login pooling in favor of one login per provider, and allow Discord `usageFallbackModel` fallback at any turn step with readable provider-limit replies.
 - **[1.0.16]** (2026-11-28) — OAuth pool wrap-around refreshes all accounts from index 0 for reuse after full pool exhaustion, with skew-aware proactive refresh and transient sibling fallback.
 - **[1.0.15]** (2026-11-28) — Thread orchestration distinguishes partial work from verified completion and supports dispatch-specific evidence in project checks.
 - **[1.0.14]** (2026-11-24) — Role-split dynamic subagent scaling (default concurrency 6), Discord live thinking/completion cards, pluggable tmux/headless orchestrator backends, bilingual skill-router abstention, and Harness² CI mapping fix.
 - **[1.0.13]** (2026-11-23) — Discord orchestrator emoji lifecycle reactions, live in-place Thinking status cards, and live-verified Orca/tilde/launchd fixes.
-- **[1.0.12]** (2026-11-23) — Multi-project Discord Thread Orchestrator & Recursive Orca Loop (`jeo orch` / `/orch`) with repo-local `.jeo/orch.json` live configs and fully configurable routes, gates, and worker pools.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 <!-- CHANGELOG:END -->

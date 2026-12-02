@@ -736,8 +736,8 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     { skillsPromptSection, loadSkills, buildSkillTask, workflowSkillsForPrompt, parseSkillInvocation, parseSkillChain, skillSlashAliases, looksLikeSkillEcho, skillInvocationCard },
     { routeSkillsForTask, skillAdvisoryRoutingNote },
     { formatForgeBox, scaleForgeWidth },
-    { interactiveOAuthLogin, runAuthCommand },
-    { logoutOAuth, OAUTH_PROVIDERS, API_KEY_ONLY_PROVIDERS, setApiKey, addApiKeyToPool, removeApiKeyFromPool },
+    { interactiveOAuthLogin },
+    { logoutOAuth, OAUTH_PROVIDERS, API_KEY_ONLY_PROVIDERS, setApiKey },
     { matchSlash, isSlashAttempt, suggestSlashCommands, formatSlashCommandList, formatSlashPreview, slashPreviewMatches, activeTriggerToken, allTriggerTokens, tabCompleteSelection },
     { staticCompletionContext, readlineCompleter, formatCompletionPreview, formatMidTurnHint, tokenize },
     { normalizeBaseUrl },
@@ -770,7 +770,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     { routePrompt, deriveCacheSessionKey, warnOnce, tierModelPool, selectFromPool, PROMPT_TIERS, withRoutingTierSetting, inferTierForModel, credentialScopeFor, resolveVerifierModel },
     { RouteHistory },
     { isRateLimitError, isUsageLimitError, isConnectionError },
-    { messengerUsageFallback },
+    { messengerUsageFallback, messengerLimitReply },
     { listAliases },
     {
       applyCustomProviderPatch,
@@ -1744,7 +1744,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     // a string → show that compact label instead of the raw input.
     opts?: TurnOptions,
     orchTurn?: OrchTurnProgress,
-  ): Promise<{ done: boolean; steps: number; reply: string; rendered: boolean; usage: string; unverified: boolean }> => {
+  ): Promise<{ done: boolean; steps: number; reply: string; rendered: boolean; usage: string; unverified: boolean; limitReply?: string }> => {
     opts?.signal?.throwIfAborted();
     if (currentSandboxExecution() && sessionId !== sandboxTranscriptId) throw new Error("SESSION_MISMATCH: start a new launch for the selected transcript; sandbox grants cannot cross sessions");
     setHookSessionId(sessionId);
@@ -3303,7 +3303,9 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     }
 
     lastActiveModel = activeModel;
-    return { done: result.done, steps: result.steps, reply, rendered: !!tui, usage, unverified: result.completionRejected === true };
+    // Messenger-only: what to tell the chat user when the turn stopped on a provider limit.
+    const limitReply = messengerLimitReply(result, !!process.env.JEO_MESSENGER_USAGE_FALLBACK_MODEL);
+    return { done: result.done, steps: result.steps, reply, rendered: !!tui, usage, unverified: result.completionRejected === true, limitReply };
     } finally {
       if (tuiStarted && tui && !tuiFinished) {
         tui.finish("Cancelled.", { ok: false });
@@ -3402,9 +3404,12 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
               const frame: unknown = JSON.parse(line);
               if (typeof frame !== "string" || !frame.trim()) throw new Error("Invalid messenger request");
               const result = await runTurn(frame, false);
-              const { done, reply, unverified } = result;
+              const { done, reply, unverified, limitReply } = result;
               if (done) console.log(`JEO_MESSENGER_RESULT ${JSON.stringify(reply)}`);
               else if (unverified && reply.trim()) console.log(`JEO_MESSENGER_UNVERIFIED ${JSON.stringify(reply)}`);
+              // A provider limit is not a broken worker: say so and keep serving, so the next
+              // message after the reset continues this conversation instead of a restarted one.
+              else if (limitReply) console.log(`JEO_MESSENGER_LIMIT ${JSON.stringify(limitReply)}`);
               else throw new Error("Messenger agent turn did not complete");
             } catch {
               console.log("JEO_MESSENGER_ERROR");
@@ -3659,11 +3664,14 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         return;
       }
       try {
-        const { done, reply, rendered, usage, unverified } = await runTurn(messageContent, shouldUseOneShotTui(flags.noTui));
+        const { done, reply, rendered, usage, unverified, limitReply } = await runTurn(messageContent, shouldUseOneShotTui(flags.noTui));
         if (flags.literalPrompt) {
           if (done) console.log(`JEO_MESSENGER_RESULT ${JSON.stringify(reply)}`);
           else if (unverified && reply.trim()) {
             console.log(`JEO_MESSENGER_UNVERIFIED ${JSON.stringify(reply)}`);
+            process.exitCode = 1;
+          } else if (limitReply) {
+            console.log(`JEO_MESSENGER_LIMIT ${JSON.stringify(limitReply)}`);
             process.exitCode = 1;
           } else throw new Error("Messenger agent turn did not complete");
         } else if (!rendered) console.log(renderMarkdownBlock(reply, { color: false, unicode: supportsUnicode() }) + usage);
@@ -6777,7 +6785,6 @@ navMatches = [];
           "                         manage: /provider list   ·   /provider remove <id>",
           "                         legacy (rebinds openai/): /provider add --base-url <url>   ·   clear: /provider add clear",
           "  Logout               : /logout <provider>",
-          "  Login pool           : /provider pool [list|next|use|add|remove|reset]   (alias: /auth)",
           "  Headless OAuth        : paste the redirect URL or code when the login prompt asks.",
           "Switch the active model or provider with /model.",
         ];
@@ -6799,7 +6806,8 @@ navMatches = [];
         // `/provider key [name] [key]` → store an API key for an API-key-only provider
         // (groq/deepseek/mistral/…) or dual-auth search provider (perplexity).
         if (name === "key") {
-          const replaceAll = tokens.includes("--replace");
+          // `--replace` was the login-pool opt-out; storing always replaces now, so it is
+          // accepted as a no-op rather than being mistaken for the key itself.
           const nonFlag = tokens.slice(1).filter(t => t !== "--replace");
           // kimi & perplexity are dual-credential (OAuth OR API key) — keep both key-settable.
           const keyed = new Set<string>([...API_KEY_ONLY_PROVIDERS, "kimi", "perplexity"]);
@@ -6814,7 +6822,7 @@ navMatches = [];
               console.log("Set an API key for which provider?");
               console.log(`  ${[...API_KEY_ONLY_PROVIDERS.filter(p => !(SUBSCRIPTION_PROVIDER_NAMES as readonly string[]).includes(p)), "perplexity"].join(", ")}`);
               console.log("  Subscription / plan products use /provider login (token).");
-              console.log("  Usage: /provider key <provider> <api-key> [--replace]   (or set <PROVIDER>_API_KEY)");
+              console.log("  Usage: /provider key <provider> <api-key>   (or set <PROVIDER>_API_KEY)");
             }
             if (!target) {
               console.log("(cancelled)");
@@ -6830,17 +6838,8 @@ navMatches = [];
             console.log("(cancelled — no key entered)");
             continue;
           }
-          if (replaceAll) {
-            await removeApiKeyFromPool(target);
-            await setApiKey(target, apiKey);
-            console.log(`[SUCCESS] Replaced ${target} API key in ~/.jeo/config.json (also reads ${envVar}).`);
-          } else {
-            const keyRes = await addApiKeyToPool(target, apiKey);
-            const poolNote = keyRes.poolSize > 1
-              ? ` (pool: ${keyRes.poolSize} keys, circular failover active)`
-              : "";
-            console.log(`[SUCCESS] ${keyRes.added ? "Stored" : "Kept"} ${target} API key in ~/.jeo/config.json${poolNote} (also reads ${envVar}).`);
-          }
+          await setApiKey(target, apiKey);
+          console.log(`[SUCCESS] Stored ${target} API key in ~/.jeo/config.json (also reads ${envVar}).`);
           if (target === "perplexity") {
             const after = await describeProvider("perplexity");
             console.log(`  status → ${after.name}: ${after.ready ? `✓ ${after.label}` : after.label}`);
@@ -6864,7 +6863,7 @@ navMatches = [];
         }
         // `/provider login|auth [name]` → run OAuth login from the REPL.
         if (name === "login" || name === "auth") {
-          const replaceAll = tokens.includes("--replace");
+          // `--replace` is a no-op now (a login always replaces the stored one); see `/provider key`.
           const nonFlag = tokens.slice(1).filter(t => t !== "--replace");
           const cloud = OAUTH_PROVIDERS;
           const subs = new Set<string>(SUBSCRIPTION_PROVIDER_NAMES); // token-keyed subscription/plan products
@@ -6915,17 +6914,8 @@ navMatches = [];
               console.log("(cancelled — no token entered)");
               continue;
             }
-            if (replaceAll) {
-              await removeApiKeyFromPool(sub);
-              await setApiKey(sub, token);
-              console.log(`[SUCCESS] Replaced ${sub} subscription token in ~/.jeo/config.json (also reads ${envVar}).`);
-            } else {
-              const subRes = await addApiKeyToPool(sub, token);
-              const poolNote = subRes.poolSize > 1
-                ? ` (pool: ${subRes.poolSize} tokens, circular failover active)`
-                : "";
-              console.log(`[SUCCESS] ${subRes.added ? "Stored" : "Kept"} ${sub} subscription token in ~/.jeo/config.json${poolNote} (also reads ${envVar}).`);
-            }
+            await setApiKey(sub, token);
+            console.log(`[SUCCESS] Stored ${sub} subscription token in ~/.jeo/config.json (also reads ${envVar}).`);
             const live = await refreshLiveModelsCache();
             const after = (await describeAllProviders()).find(s => s.name === sub);
             if (after) console.log(`  status → ${after.name}: ${after.ready ? `✓ ${after.label}` : after.label}`);
@@ -6943,9 +6933,8 @@ navMatches = [];
           }
           console.log(`Starting OAuth login for ${target}…`);
           try {
-            const { email, poolSize } = await interactiveOAuthLogin(target as AuthProvider, rl, console.log, { replaceAll });
-            const poolSuffix = poolSize > 1 ? ` (pool: ${poolSize} accounts, circular failover active)` : "";
-            console.log(`[SUCCESS] OAuth login complete for ${target}${email ? ` (${email})` : ""}${poolSuffix}. Tokens saved to ~/.jeo/config.json.`);
+            const { email } = await interactiveOAuthLogin(target as AuthProvider, rl, console.log);
+            console.log(`[SUCCESS] OAuth login complete for ${target}${email ? ` (${email})` : ""}. Tokens saved to ~/.jeo/config.json.`);
             if (target === "perplexity") {
               const after = await describeProvider("perplexity");
               console.log(`  status → ${after.name}: ${after.ready ? `✓ ${after.label}` : after.label}`);
@@ -6977,11 +6966,6 @@ navMatches = [];
             rli.line = "";
             rli.cursor = 0;
           }
-          continue;
-        }
-        if (name === "pool") {
-          await runAuthCommand(["pool", ...tokens.slice(1)]);
-          await refreshLiveModelsCache();
           continue;
         }
         // `/provider presets` → the preset catalog (fixed + parameterized gateways).
@@ -7075,27 +7059,15 @@ navMatches = [];
         console.log("Run /model to pick any provider's model (or /model <id|#N>). /provider now only onboards — see /provider help.");
         continue;
       }
-      if (input === "/auth" || input.startsWith("/auth ")) {
-        const authTokens = input.slice(5).trim().split(/\s+/).filter(Boolean);
-        await runAuthCommand(authTokens.length ? authTokens : ["pool"]);
-        await refreshLiveModelsCache();
-        continue;
-      }
       if (input.startsWith("/logout") && (input === "/logout" || input[7] === " ")) {
         const cloud: readonly string[] = OAUTH_PROVIDERS;
-        const parts = input.substring(7).trim().split(/\s+/).filter(Boolean);
-        const target = parts.map(t => t.toLowerCase()).find(t => cloud.includes(t));
-        const selector = target ? parts.find(t => t.toLowerCase() !== target) : undefined;
+        const target = input.substring(7).trim().split(/\s+/).map(t => t.toLowerCase()).find(t => cloud.includes(t));
         if (!target) {
-          console.log(`Usage: /logout <${OAUTH_PROVIDERS.join("|")}> [index|email]`);
+          console.log(`Usage: /logout <${OAUTH_PROVIDERS.join("|")}>`);
           continue;
         }
-        const removed = await logoutOAuth(target as AuthProvider, selector);
-        if (selector) {
-          console.log(removed ? `[SUCCESS] Removed account '${selector}' from ${target} pool.` : `No matching account '${selector}' in ${target} pool.`);
-        } else {
-          console.log(removed ? `[SUCCESS] Removed OAuth token(s) for ${target}.` : `No OAuth token stored for ${target}.`);
-        }
+        const removed = await logoutOAuth(target as AuthProvider);
+        console.log(removed ? `[SUCCESS] Removed OAuth token for ${target}.` : `No OAuth token stored for ${target}.`);
         await refreshLiveModelsCache();
         continue;
       }

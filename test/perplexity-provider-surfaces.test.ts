@@ -12,7 +12,6 @@ const ISOLATED_ENV_KEYS = [
   "JEO_CONFIG_DIR",
   "HOME",
   "JEO_SESSION_DIR",
-  "JEO_SHARED_AUTH_POOL_PATH",
   "JEO_DEFAULT_MODEL",
   "PERPLEXITY_API_KEY",
   "PPLX_API_KEY",
@@ -80,7 +79,6 @@ beforeEach(async () => {
   process.env.HOME = homeDir;
   process.env.JEO_CONFIG_DIR = cfgDir;
   process.env.JEO_SESSION_DIR = path.join(rootDir, "sessions");
-  process.env.JEO_SHARED_AUTH_POOL_PATH = path.join(rootDir, "pool", "cooldowns.json");
   clearConfigReadCache();
 });
 

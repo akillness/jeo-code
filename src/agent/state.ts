@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash } from "node:crypto";
-import { parseConfig } from "./config-schema";
+import { collapseLegacyOAuthPool, parseConfig } from "./config-schema";
 import { parseSeedAcceptanceCriteria, parseSeedList } from "./seed";
 import type { AuthProvider } from "../auth/storage";
 import { OPENAI_COMPAT_PROVIDERS } from "../ai/providers/openai-compatible-catalog";
@@ -41,8 +41,6 @@ export interface StoredOAuth {
 }
 /** Single persisted OAuth entry (bearer string or full StoredOAuth record). */
 export type OAuthEntry = string | StoredOAuth;
-/** Single OAuth entry or a pool of OAuth accounts for circular failover. */
-export type OAuthPoolEntry = OAuthEntry | OAuthEntry[];
 
 /**
  * Hook events. `pre-tool`/`post-turn`/`post-implementation` are the original tool-loop
@@ -69,8 +67,6 @@ export interface Config {
    *  User-registered custom provider ids are published into this same map by
    *  `withEnvOverlay` so credential resolution needs no second lookup path. */
   providers: Partial<Record<AuthProvider, string>>;
-  /** Optional additional API keys / subscription tokens per provider (pooled after `providers[p]`). */
-  providerPools?: Partial<Record<AuthProvider, string[]>>;
   /** User-registered OpenAI/Anthropic-compatible providers (`/provider add`), keyed by
    *  routing id. Each is a full provider: own prefix, base URL, models and credential. */
   customProviders?: Record<string, CustomProviderConfig>;
@@ -80,7 +76,7 @@ export interface Config {
    * an API key is broader and wins whenever both key + OAuth exist. API-key-only
    * providers never populate OAuth; the key exists for index-compatibility.
    */
-  oauth?: Partial<Record<AuthProvider, OAuthPoolEntry>>;
+  oauth?: Partial<Record<AuthProvider, OAuthEntry>>;
   /** Base URL for the local Ollama server (keyless). */
   ollamaBaseUrl?: string;
   /** Ollama context window (`num_ctx`); overrides the server's small default. Env: OLLAMA_NUM_CTX. */
@@ -365,13 +361,9 @@ function envOAuth(): NonNullable<Config["oauth"]> {
  *  (e.g. GEMINI_API_KEY) resolved to "no credential" — breaking provider/model
  *  selection (including per-role subagent overrides) despite the key being present. */
 function withEnvOverlay(cfg: Config): Config {
-  const envTok = envOAuth();
   const oauth: NonNullable<Config["oauth"]> = { ...(cfg.oauth ?? {}) };
-  for (const [k, v] of Object.entries(envTok) as [AuthProvider, OAuthPoolEntry | undefined][]) {
-    if (!v) continue;
-    const cur = oauth[k];
-    const empty = cur === undefined || (Array.isArray(cur) && cur.length === 0);
-    if (empty) oauth[k] = v;
+  for (const [k, v] of Object.entries(envOAuth()) as [AuthProvider, OAuthEntry | undefined][]) {
+    if (v && oauth[k] === undefined) oauth[k] = v;
   }
   // Disk wins when it is a real key; env fills missing/blank gaps. A hand-edited
   // empty string should not mask a valid environment credential.
@@ -503,12 +495,17 @@ async function readParsedConfigFile(): Promise<ParsedFile> {
 function salvageCredentials(base: Config, parsed: ParsedFile): Config {
   if (parsed.kind !== "invalid" || !parsed.rawObject || typeof parsed.rawObject !== "object") return base;
   const ro = parsed.rawObject as Record<string, unknown>;
-  if (ro.oauth && typeof ro.oauth === "object") base.oauth = structuredClone(ro.oauth) as Config["oauth"];
+  if (ro.oauth && typeof ro.oauth === "object" && !Array.isArray(ro.oauth)) {
+    // A legacy multi-account array collapses to one login here too (see `collapseLegacyOAuthPool`).
+    const oauth: Record<string, unknown> = {};
+    for (const [provider, entry] of Object.entries(structuredClone(ro.oauth) as Record<string, unknown>)) {
+      const single = collapseLegacyOAuthPool(entry);
+      if (single !== undefined) oauth[provider] = single;
+    }
+    base.oauth = oauth as Config["oauth"];
+  }
   if (ro.providers && typeof ro.providers === "object") {
     base.providers = { ...base.providers, ...(structuredClone(ro.providers) as Config["providers"]) };
-  }
-  if (ro.providerPools && typeof ro.providerPools === "object") {
-    base.providerPools = structuredClone(ro.providerPools) as Config["providerPools"];
   }
   return base;
 }

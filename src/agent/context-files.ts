@@ -121,7 +121,9 @@ const AGENT_GUIDANCE_EXTENSIONS = new Set([".md", ".json", ".jsonc", ".yaml", ".
 const fileContentCache = new Map<string, { sig: string; content: string }>();
 const FILE_CONTENT_CACHE_CAP = 256;
 
-async function readContextFile(filePath: string, displayPath: string, remainingChars: number): Promise<ProjectContextFile | null> {
+// `raw` is the untruncated file text, so copy detection (see `guidanceCopyKey`) does not depend on
+// how much budget each copy happened to be read with.
+async function readContextFileWithRaw(filePath: string, displayPath: string, remainingChars: number): Promise<{ file: ProjectContextFile; raw: string } | null> {
   if (remainingChars <= 0) return null;
   try {
     const stat = await fs.stat(filePath);
@@ -146,10 +148,21 @@ async function readContextFile(filePath: string, displayPath: string, remainingC
     if (content.length <= 0) return null;
     const cap = Math.min(PER_CONTEXT_FILE_CHARS, remainingChars);
     const finalContent = content.length > cap ? content.slice(0, cap) + "\n…(truncated)" : content;
-    return { path: displayPath.replace(/\\/g, "/"), content: finalContent };
+    return { file: { path: displayPath.replace(/\\/g, "/"), content: finalContent }, raw: content };
   } catch {
     return null;
   }
+}
+
+async function readContextFile(filePath: string, displayPath: string, remainingChars: number): Promise<ProjectContextFile | null> {
+  return (await readContextFileWithRaw(filePath, displayPath, remainingChars))?.file ?? null;
+}
+
+// Identity used to load the installer's project + global double copy (`.agents/rules/X` and
+// `~/.agents/rules/X`) once: the path without the `~/` home prefix plus the untruncated text.
+// Distinct paths with equal text are different files and both stay.
+function guidanceCopyKey(displayPath: string, raw: string): string {
+  return `${displayPath.replace(/^~\//, "").toLowerCase()}\0${raw}`;
 }
 
 async function collectTextFiles(rootDir: string, displayPrefix: string, maxDepth: number, out: Array<{ filePath: string; displayPath: string }>): Promise<void> {
@@ -369,18 +382,25 @@ async function loadSandboxProjectContext(cwd: string): Promise<ProjectContextFil
     baseChars += content.length;
   }
   let guidanceChars = 0;
+  const seenGuidance = new Set<string>();
   for (const entry of entries) {
     const remaining = GUIDANCE_CONTEXT_CHARS - guidanceChars;
     if (remaining <= 0) break;
     const guestFile = guestGuidance.get(entry.displayPath.toLowerCase());
-    const file = entry.displayPath.startsWith("~/")
-      ? await readContextFile(entry.filePath, entry.displayPath, remaining)
-      : guestFile;
+    const homeRead = entry.displayPath.startsWith("~/")
+      ? await readContextFileWithRaw(entry.filePath, entry.displayPath, remaining)
+      : null;
+    const file = homeRead ? homeRead.file : guestFile;
     if (!file) continue;
+    // Same project/global copy rule as the unsandboxed loader.
+    const copyKey = guidanceCopyKey(entry.displayPath, homeRead ? homeRead.raw : file.content);
+    if (seenGuidance.has(copyKey)) continue;
+    seenGuidance.add(copyKey);
     const content = file.content.length > remaining ? `${file.content.slice(0, remaining)}\n…(truncated)` : file.content;
     result.push({ path: file.path, content });
     guidanceChars += content.length;
   }
+
   return result;
 }
 
@@ -416,12 +436,18 @@ export async function loadProjectContext(cwd = process.cwd()): Promise<ProjectCo
   const result: ProjectContextFile[] = [];
   let baseChars = 0;
   let guidanceChars = 0;
+  // Local guidance is discovered before `~/` guidance, so a project rule wins over an identical global copy.
+  const seenGuidance = new Set<string>();
   const addGuidanceFile = async (filePath: string, displayPath: string) => {
-    const file = await readContextFile(filePath, displayPath, GUIDANCE_CONTEXT_CHARS - guidanceChars);
-    if (!file) return;
-    result.push(file);
-    guidanceChars += file.content.length;
+    const read = await readContextFileWithRaw(filePath, displayPath, GUIDANCE_CONTEXT_CHARS - guidanceChars);
+    if (!read) return;
+    const copyKey = guidanceCopyKey(displayPath, read.raw);
+    if (seenGuidance.has(copyKey)) return;
+    seenGuidance.add(copyKey);
+    result.push(read.file);
+    guidanceChars += read.file.content.length;
   };
+
 
   const resolvedCwd = path.resolve(cwd);
   const home = resolveHomeDir() ?? null;

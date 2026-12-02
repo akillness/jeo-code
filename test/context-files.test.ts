@@ -217,6 +217,62 @@ test("loadProjectContext also scans global ~/.agents guidance files", async () =
   }
 });
 
+test("loadProjectContext loads a project rule and its identical ~/.agents copy once, keeping the project copy", async () => {
+  const tmpDir = await createTempDir();
+  const fakeHome = await createTempDir();
+  process.env.HOME = fakeHome;
+  try {
+    await fs.mkdir(path.join(tmpDir, ".agents", "rules"), { recursive: true });
+    await fs.mkdir(path.join(fakeHome, ".agents", "rules"), { recursive: true });
+    // The installer writes the same rule to both places.
+    await fs.writeFile(path.join(tmpDir, ".agents", "rules", "workflow.md"), "shared workflow rule", "utf-8");
+    await fs.writeFile(path.join(fakeHome, ".agents", "rules", "workflow.md"), "shared workflow rule", "utf-8");
+    // A different global rule, and a customised global copy of another project rule, must both survive.
+    await fs.writeFile(path.join(fakeHome, ".agents", "rules", "other.md"), "other global rule", "utf-8");
+    await fs.writeFile(path.join(tmpDir, ".agents", "rules", "custom.md"), "project custom", "utf-8");
+    await fs.writeFile(path.join(fakeHome, ".agents", "rules", "custom.md"), "global custom", "utf-8");
+    // Different files that merely hold the same text are not copies of each other.
+    await fs.writeFile(path.join(tmpDir, ".agents", "rules", "twin-a.md"), "same text", "utf-8");
+    await fs.writeFile(path.join(tmpDir, ".agents", "rules", "twin-b.md"), "same text", "utf-8");
+
+    const paths = (await loadProjectContext(tmpDir)).map(c => c.path);
+
+    expect(paths).toContain(".agents/rules/workflow.md");
+    expect(paths).not.toContain("~/.agents/rules/workflow.md");
+    expect(paths).toContain("~/.agents/rules/other.md");
+    expect(paths).toContain(".agents/rules/custom.md");
+    expect(paths).toContain("~/.agents/rules/custom.md");
+    expect(paths).toContain(".agents/rules/twin-a.md");
+    expect(paths).toContain(".agents/rules/twin-b.md");
+  } finally {
+    await fs.rm(fakeHome, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("loadProjectContext dedupes identical rule copies even when the second copy would be budget-truncated", async () => {
+  const tmpDir = await createTempDir();
+  const fakeHome = await createTempDir();
+  process.env.HOME = fakeHome;
+  try {
+    await fs.mkdir(path.join(tmpDir, ".agents", "rules"), { recursive: true });
+    await fs.mkdir(path.join(fakeHome, ".agents", "rules"), { recursive: true });
+    // 9k chars: the project copy fits whole, leaving < 9k of the 16k guidance budget for the global copy,
+    // so a content comparison on the truncated text would see two different files.
+    const big = "rule line\n".repeat(900);
+    await fs.writeFile(path.join(tmpDir, ".agents", "rules", "workflow.md"), big, "utf-8");
+    await fs.writeFile(path.join(fakeHome, ".agents", "rules", "workflow.md"), big, "utf-8");
+
+    const context = await loadProjectContext(tmpDir);
+
+    expect(context.filter(c => c.content.startsWith("rule line")).map(c => c.path)).toEqual([".agents/rules/workflow.md"]);
+  } finally {
+    await fs.rm(fakeHome, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 test("loadProjectContext walks up to parent to find AGENTS.md, JEO.md, CLAUDE.md", async () => {
   const tmpDir = await createTempDir();
   const subDir = path.join(tmpDir, "level1", "level2");

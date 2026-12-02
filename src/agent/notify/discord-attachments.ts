@@ -69,7 +69,7 @@ export function validateDiscordMediaUrl(value: string): URL {
   return validateDiscordUrl(value, true);
 }
 
-async function fetchTrustedUrl(
+export async function fetchTrustedUrl(
   initialUrl: string,
   fetchImpl: typeof fetch,
   signal: AbortSignal,

@@ -6,7 +6,7 @@ import { loadMessengerConfig, validateMessengerEnvironment } from "../messenger/
 import { createDiscordAdapter } from "../messenger/discord";
 import { defaultDiscordConfigPath, setupDiscordMessenger } from "../messenger/discord-setup";
 import { refreshMessengerProfiles } from "../messenger/runtime";
-import { messengerArtifactPrompt } from "../messenger/artifacts";
+import { messengerArtifactPrompt, prepareMessengerDiscordInput } from "../messenger/artifacts";
 import { createMessengerGateway, messengerSessionRoute } from "../messenger/gateway";
 import { createMessengerSessionPool } from "../messenger/session-pool";
 import { createSlackAdapter } from "../messenger/slack";
@@ -157,7 +157,14 @@ export function createMessengerCliReply(
 			catch (createError) { if (!(createError instanceof Error && "code" in createError && createError.code === "EEXIST")) throw createError; }
 		}
 		signal.throwIfAborted();
-		const artifactPrompt = await messengerArtifactPrompt(config.platforms[message.platform]?.artifactDir, message, signal);
+		const prepared =
+			message.platform === "discord"
+				? await prepareMessengerDiscordInput(config.platforms.discord?.artifactDir, message, signal)
+				: {
+						promptText: message.text,
+						artifactContext: await messengerArtifactPrompt(config.platforms[message.platform]?.artifactDir, message, signal),
+						images: undefined,
+					};
 		const platformConfig = config.platforms[message.platform];
 		const model = message.platform === "discord" ? await selectModel(platformConfig?.model, { signal }) : platformConfig?.model;
 		const modelFlags = model ? ["--model", model] : [];
@@ -182,7 +189,9 @@ export function createMessengerCliReply(
 		if (model) env.JEO_MESSENGER_FIXED_MODEL = "1";
 		const policyKey = message.platform === "discord" ? JSON.stringify([model, env.JEO_MESSENGER_USAGE_FALLBACK_MODEL]) : undefined;
 		signal.throwIfAborted();
-		return await pool.turn(id, command, cwd, env, [message.text, artifactPrompt].filter(Boolean).join("\n\n"), signal, onActivity, policyKey);
+		const turnText = [prepared.promptText, prepared.artifactContext].filter(Boolean).join("\n\n");
+		const turnInput = prepared.images?.length ? { text: turnText, images: prepared.images } : turnText;
+		return await pool.turn(id, command, cwd, env, turnInput, signal, onActivity, policyKey);
 	};
 
 	const reply: MessengerReply = (message, signal, onActivity) => {

@@ -242,7 +242,8 @@ export function isMessengerMessageAllowed(message: MessengerMessage, config: Mes
 			!(message.direct && message.guildId) &&
 			!message.text.includes("\u0003") &&
 			(message.text.trim() ||
-				(message.platform === "discord" && config.platforms.discord?.artifactDir && message.attachments?.length)) &&
+				(message.platform === "discord" &&
+					(message.attachments?.length || message.media?.hasInboundPayload))) &&
 			message.text.length <= MAX_MESSAGE_LENGTH &&
 			platform.allowedUserIds.includes(message.senderId) &&
 			(!platform.allowedChannelIds ||

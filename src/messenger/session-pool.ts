@@ -1,4 +1,4 @@
-import type { MessengerActivityReporter } from "./types";
+import type { MessengerActivityReporter, MessengerTurnInput } from "./types";
 import { isRecord, MessengerProviderLimitError, MessengerUnverifiedReplyError } from "./types";
 
 interface WorkerProcess {
@@ -54,7 +54,7 @@ const MAX_QUARANTINED_KEYS = 1024;
 const QUARANTINE_TTL_MS = 15 * 60_000;
 
 export interface MessengerSessionPool {
-	turn(key: string, command: string[], cwd: string, env: Record<string, string>, text: string, signal: AbortSignal, report?: MessengerActivityReporter, policyKey?: string): Promise<string>;
+	turn(key: string, command: string[], cwd: string, env: Record<string, string>, input: MessengerTurnInput, signal: AbortSignal, report?: MessengerActivityReporter, policyKey?: string): Promise<string>;
 	stop(key: string): Promise<void>;
 	close(): Promise<void>;
 }
@@ -357,14 +357,14 @@ export function createMessengerSessionPool(spawn: typeof Bun.spawn = Bun.spawn, 
 		return worker;
 	}
 
-	function turn(key: string, command: string[], cwd: string, env: Record<string, string>, text: string, signal: AbortSignal, report?: MessengerActivityReporter, policyKey?: string): Promise<string> {
+	function turn(key: string, command: string[], cwd: string, env: Record<string, string>, input: MessengerTurnInput, signal: AbortSignal, report?: MessengerActivityReporter, policyKey?: string): Promise<string> {
 		const blocked = getQuarantined(key);
 		if (blocked) return Promise.reject(blocked);
 		if (closed || signal.aborted || stops.has(key)) return Promise.reject(new Error("Messenger request aborted"));
 		let keySignal = keySignals.get(key);
 		if (!keySignal) { keySignal = new AbortController(); keySignals.set(key, keySignal); }
 		signal = AbortSignal.any([signal, keySignal.signal]);
-		const run = () => runTurn(key, command, cwd, env, text, signal, report, policyKey).finally(release);
+		const run = () => runTurn(key, command, cwd, env, input, signal, report, policyKey).finally(release);
 		const admitRun = () => {
 			if (closed || signal.aborted) return Promise.reject(new Error("Messenger request aborted"));
 			if (admitted < limit && waiting.length === 0) {
@@ -393,7 +393,7 @@ export function createMessengerSessionPool(spawn: typeof Bun.spawn = Bun.spawn, 
 		});
 	}
 
-	async function runTurn(key: string, command: string[], cwd: string, env: Record<string, string>, text: string, signal: AbortSignal, report?: MessengerActivityReporter, policyKey?: string): Promise<string> {
+	async function runTurn(key: string, command: string[], cwd: string, env: Record<string, string>, input: MessengerTurnInput, signal: AbortSignal, report?: MessengerActivityReporter, policyKey?: string): Promise<string> {
 		if (closed || signal.aborted) throw new Error("Messenger request aborted");
 		const blocked = getQuarantined(key);
 		if (blocked) throw blocked;
@@ -427,7 +427,8 @@ export function createMessengerSessionPool(spawn: typeof Bun.spawn = Bun.spawn, 
 			signal.addEventListener("abort", abort, { once: true });
 			if (signal.aborted) { abort(); return; }
 			void (async () => {
-				await worker.child.stdin.write(`${JSON.stringify(text)}\n`);
+				const payload = typeof input === "string" ? input : input.images?.length ? { text: input.text, images: input.images } : input.text;
+				await worker.child.stdin.write(`${JSON.stringify(payload)}\n`);
 				if (!worker.dead) await worker.child.stdin.flush();
 				pending.written = true;
 				finishTurn(key, worker, pending);

@@ -127,6 +127,62 @@ import { prepareDiscordRemoteTurnInput } from "../agent/notify/discord-artifacts
 import type { DiscordMediaContext } from "../agent/notify/discord-attachments";
 import { writeWorkerStatusSnapshot, type OrchWorkerStatusSnapshot } from "../orch/backend";
 
+const LITERAL_WORKER_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/bmp",
+]);
+const LITERAL_WORKER_MAX_IMAGES = 10;
+const LITERAL_WORKER_MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+const LITERAL_WORKER_MAX_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024;
+
+/** Parse and validate one JSON-line request sent to `--literal-worker` stdin. */
+export function parseLiteralWorkerFrame(line: string): { text: string; images?: ImageAttachment[] } {
+  const frame: unknown = JSON.parse(line);
+  if (typeof frame === "string") {
+    if (!frame.trim()) throw new Error("Invalid messenger request");
+    return { text: frame };
+  }
+  if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
+    throw new Error("Invalid messenger request");
+  }
+  const obj = frame as Record<string, unknown>;
+  if (typeof obj.text !== "string" || !obj.text.trim()) {
+    throw new Error("Invalid messenger request");
+  }
+  if (obj.images === undefined) return { text: obj.text };
+  if (!Array.isArray(obj.images) || obj.images.length > LITERAL_WORKER_MAX_IMAGES) {
+    throw new Error("Invalid messenger image list");
+  }
+  let totalBytes = 0;
+  const images: ImageAttachment[] = [];
+  for (const item of obj.images) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Invalid messenger image");
+    }
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.mediaType !== "string" ||
+      !LITERAL_WORKER_IMAGE_TYPES.has(rec.mediaType) ||
+      typeof rec.data !== "string" ||
+      !rec.data.length
+    ) {
+      throw new Error("Invalid messenger image");
+    }
+    const bytes = Buffer.byteLength(rec.data, "base64");
+    if (bytes === 0 || bytes > LITERAL_WORKER_MAX_IMAGE_BYTES) {
+      throw new Error("Messenger image exceeds size limit");
+    }
+    totalBytes += bytes;
+    if (totalBytes > LITERAL_WORKER_MAX_TOTAL_IMAGE_BYTES) {
+      throw new Error("Messenger images exceed total size limit");
+    }
+    images.push({ mediaType: rec.mediaType, data: rec.data });
+  }
+  return images.length ? { text: obj.text, images } : { text: obj.text };
+}
 
 export const WORKFLOW_NAMES = ["deep-interview", "ralplan", "team", "ultragoal"] as const;
 export function isWorkflowSkill(name: string): boolean {
@@ -3404,9 +3460,8 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         try {
           for await (const line of input) {
             try {
-              const frame: unknown = JSON.parse(line);
-              if (typeof frame !== "string" || !frame.trim()) throw new Error("Invalid messenger request");
-              const result = await runTurn(frame, false);
+              const parsed = parseLiteralWorkerFrame(line);
+              const result = await runTurn(parsed.text, false, parsed.images);
               const { done, reply, unverified, limitReply } = result;
               if (done) console.log(`JEO_MESSENGER_RESULT ${JSON.stringify(reply)}`);
               else if (unverified && reply.trim()) console.log(`JEO_MESSENGER_UNVERIFIED ${JSON.stringify(reply)}`);
@@ -5972,7 +6027,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     if (pendingRemoteInject(request.text)) pendingRemote = undefined;
     else exclusiveRemote = undefined;
   };
-  const enqueueLiveDiscordTurn = (promptText: string, signal: AbortSignal, trustedContext?: string): Promise<{ ok: boolean; text?: string }> => {
+  const enqueueLiveDiscordTurn = (promptText: string, signal: AbortSignal, trustedContext?: string, images?: ImageAttachment[]): Promise<{ ok: boolean; text?: string }> => {
     if (!sessionStillActive() || pendingRemote || exclusiveRemote || interactiveTurnActive || signal.aborted || promptText.includes("\u0003")) {
       return Promise.resolve({ ok: false });
     }
@@ -5991,6 +6046,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
       epoch: 0,
       origin: "discord",
       ...(trustedContext ? { trustedContext } : {}),
+      ...(images?.length ? { images } : {}),
     };
     const onAbort = (): void => {
       if (pendingRemote === request) pendingRemote = undefined;
@@ -6314,7 +6370,7 @@ navMatches = [];
                   cwd,
                   isAlive: () => sessionStillActive(),
                   isBusy: () => interactiveTurnActive || !!pendingRemote || !!exclusiveRemote || pendingImages.length > 0 || pendingStdinLines.length > 0 || draftHasPaste || promptPasteActive || pasteInFlight || queuedPromptInput.inPaste || !!queuedPromptInput.compactFilter?.inPaste || !!queuedPromptInput.partial || queuedPromptInput.pastedLines.length > 0 || Reflect.get(rl, "line") !== "",
-                  runTurn: (promptText, signal, trustedContext) => enqueueLiveDiscordTurn(promptText, signal, trustedContext),
+                  runTurn: (promptText, signal, trustedContext, images) => enqueueLiveDiscordTurn(promptText, signal, trustedContext, images),
                   abortTurn: async reason => { activeTurnAbort?.(reason); },
                   onStatus: msg => { if (activeTui) activeTui.events().onNotice?.(msg); else console.log(msg); },
                   onWarning: msg => { if (activeTui) activeTui.events().onNotice?.(msg); else console.log(msg); },

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.19] - 2026-12-03
+_Deliver verified Discord images and multi-source media to models over `jeo messenger` (`--literal-worker`) and `/discord live` without requiring `artifactDir`, and deduplicate identical project/`~/.agents` rule files._
+
+### Fixed
+- **Discord Messenger & Live-Session Multimodal Image Delivery (`src/messenger/artifacts.ts`, `src/messenger/discord.ts`, `src/messenger/gateway.ts`, `src/messenger/types.ts`, `src/messenger/session-pool.ts`, `src/messenger/live-session.ts`, `src/commands/messenger.ts`, `src/commands/launch.ts`, `src/agent/notify/discord-attachments.ts`):** Extract direct attachments, embeds, stickers, forwarded snapshots, and reply media on `jeo messenger` and `/discord live` (including captionless image-only turns), download only from trusted Discord CDN/media hosts with magic-byte verification (PNG/JPEG/GIF/WebP/BMP), deliver verified `ImageAttachment[]` in memory when `artifactDir` is unset (zero disk writes) or alongside staged files when configured, and accept validated `{ text, images }` JSON-line frames in `--literal-worker` (`parseLiteralWorkerFrame`) and `enqueueLiveDiscordTurn`.
+
+### Changed
+- **Context Rule Deduplication (`src/agent/context-files.ts`):** Load identical project rules and their `~/.agents` copies once (project copy wins) in both normal and sandbox loaders.
+
 ## [1.0.18] - 2026-12-02
 _Deliver verified Discord images and multi-source media (attachments, embeds, stickers, replies, forwards) to models over `/discord control on`, and skip nested skill/mex `AGENTS.md` files during context discovery._
 

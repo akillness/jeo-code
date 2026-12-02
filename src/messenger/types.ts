@@ -1,3 +1,6 @@
+import type { ImageAttachment } from "../ai/types";
+import type { DiscordExtractedMedia } from "../agent/notify/discord-attachments";
+
 export type MessengerPlatform = "discord" | "telegram" | "slack";
 
 export interface MessengerMessage {
@@ -16,7 +19,11 @@ export interface MessengerMessage {
 	direct: boolean;
 	mentioned: boolean;
 	attachments?: { url: string; filename: string; size: number }[];
+	/** Rich Discord media extracted from attachments, embeds, stickers, replies, and forwards. */
+	media?: DiscordExtractedMedia;
 }
+
+export type MessengerTurnInput = string | { text: string; images?: ImageAttachment[] };
 
 /** Report a short, human-readable description of the work in progress. */
 export type MessengerActivityReporter = (text: string) => void;

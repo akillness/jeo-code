@@ -1,3 +1,4 @@
+import { extractDiscordMessageMedia } from "../agent/notify/discord-attachments";
 import { readMessengerArtifacts } from "./artifacts";
 import { resolveMessengerToken } from "./config";
 import { MessengerHttpError, messengerFetchJson } from "./http";
@@ -136,7 +137,6 @@ function normalizeMessage(value: unknown, accountId: string): MessengerMessage |
 		typeof value.author.id !== "string" ||
 		!value.author.id ||
 		typeof value.content !== "string" ||
-		(!value.content.trim() && !(Array.isArray(value.attachments) && value.attachments.length > 0)) ||
 		(value.type !== undefined && value.type !== 0 && value.type !== 19)
 	)
 		return;
@@ -153,7 +153,8 @@ function normalizeMessage(value: unknown, accountId: string): MessengerMessage |
 					: { url: "", filename: "", size: -1 },
 			)
 		: [];
-	if (!text && attachments.length === 0) return;
+	const media = extractDiscordMessageMedia(value, value.channel_id);
+	if (!text && attachments.length === 0 && !media.hasInboundPayload) return;
 	return {
 		platform: "discord",
 		accountId,
@@ -164,6 +165,7 @@ function normalizeMessage(value: unknown, accountId: string): MessengerMessage |
 		...(typeof value.guild_id === "string" && value.guild_id ? { guildId: value.guild_id } : {}),
 		direct: value.guild_id === undefined,
 		attachments,
+		...(media.hasInboundPayload ? { media } : {}),
 		mentioned,
 	};
 }

@@ -3034,7 +3034,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             })
             .some(model => !images?.length || catalogMetadata(model)?.images !== false);
         };
-        const runLoopWithModel = async (model: string, thinking: ThinkLevel | undefined, cacheKey: string | undefined, maxSteps = flags.maxSteps, budget?: { maxExtensions: number }) => {
+        const runLoopWithModel = (model: string, thinking: ThinkLevel | undefined, cacheKey: string | undefined, maxSteps = flags.maxSteps, budget?: { maxExtensions: number }) => {
           const baseEvents = wrapEvents(withStepPersistence({ ...withLiveTurnTelemetry(withToolDetailCapture(tui ? tui.events() : streamEvents)), onBeforeDone, onEvidence, onBeforeTools }, persistTurnTail), opik);
           const collectTrace =
             process.env.JEO_TRACE_DISABLE !== "1" &&
@@ -3042,7 +3042,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
           const collector = collectTrace
             ? new TraceCollector({ cwd, model, domain: "launch", prompt: userInput })
             : null;
-          const result = await runAgentLoop(history, {
+          const loopPromise = runAgentLoop(history, {
             cwd,
             tools,
             maxSteps,
@@ -3060,9 +3060,16 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             events: collector ? collector.attachToEvents(baseEvents) : baseEvents,
           });
           if (collector) {
-            await collector.finalize(result, { persist: true }).catch(() => {});
+            void loopPromise.then(
+              (result) => {
+                void collector.finalize(result, { persist: !ac.signal.aborted }).catch(() => {});
+              },
+              () => {
+                void collector.finalize({ done: false, steps: 0 }, { persist: false }).catch(() => {});
+              },
+            );
           }
-          return result;
+          return loopPromise;
         };
         const routeFailureReason = (doneReason: unknown): string | null => {
           const message = String(doneReason ?? "");

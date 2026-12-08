@@ -550,8 +550,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     if (!process.env.TMUX && jeoEnv("TMUX_LAUNCHED") !== "1") {
       // Outer `--tmux` wrapper: validate explicit --provider mismatch before touching tmux,
       // while avoiding live model catalog rehydration, default-model probing, or heavy session modules.
-      const tmuxBin = Bun.which("tmux");
-      if (flags.provider && tmuxBin) {
+      if (flags.provider) {
         if (flags.provider === "agy" && !flags.model && !flags.modelRole) {
           // Dynamic import avoids loading model-discovery on non-agy outer --tmux launches.
           const { listProviderModels } = await import("../ai/model-discovery");
@@ -572,6 +571,9 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             return;
           }
         }
+      }
+      const tmuxBin = Bun.which("tmux");
+      if (flags.provider && tmuxBin) {
         providerChecked = true;
       }
       if (tmuxBin) {

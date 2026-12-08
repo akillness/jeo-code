@@ -182,23 +182,30 @@ function thinkingRank(meta?: CatalogModel): number {
 }
 
 function compareCapabilityAscending(a: CandidateEntry, b: CandidateEntry): number {
-  const tDiff = thinkingRank(a.meta) - thinkingRank(b.meta);
-  if (tDiff !== 0) return tDiff;
   if (a.paramBillions !== undefined && b.paramBillions !== undefined && a.paramBillions !== b.paramBillions) {
     return a.paramBillions - b.paramBillions;
   }
-  const outA = a.meta?.maxOutputTokens ?? 0;
-  const outB = b.meta?.maxOutputTokens ?? 0;
-  if (outA !== outB) return outA - outB;
-  const ctxA = a.meta?.contextTokens ?? 0;
-  const ctxB = b.meta?.contextTokens ?? 0;
-  if (ctxA !== ctxB) return ctxA - ctxB;
+  if (a.meta && b.meta) {
+    const rA = a.meta.thinking.length > 0 ? 1 : 0;
+    const rB = b.meta.thinking.length > 0 ? 1 : 0;
+    if (rA !== rB) return rA - rB;
+  }
   if (a.meta?.releaseDate && b.meta?.releaseDate) {
     const recency = compareReleaseDate(a.meta.releaseDate, b.meta.releaseDate);
     if (recency !== 0) return recency;
   }
   const ver = compareVersionsAscending(a.version, b.version);
   if (ver !== 0) return ver;
+  if (a.meta && b.meta) {
+    const tDiff = thinkingRank(a.meta) - thinkingRank(b.meta);
+    if (tDiff !== 0) return tDiff;
+    if (a.meta.maxOutputTokens !== b.meta.maxOutputTokens) {
+      return a.meta.maxOutputTokens - b.meta.maxOutputTokens;
+    }
+    if (a.meta.contextTokens !== b.meta.contextTokens) {
+      return a.meta.contextTokens - b.meta.contextTokens;
+    }
+  }
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 

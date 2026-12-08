@@ -14,7 +14,10 @@ import {
 import {
   recordLiveCodexModels,
   recordLiveProviderModels,
+  registerLiveModelMetadata,
   resetLiveCodexModels,
+  resetLiveKimiCodeModels,
+  resetLiveModelMetadata,
   resetLiveProviderModels,
   setAntigravityAccountScope,
 } from "../src/ai/model-catalog";
@@ -59,6 +62,8 @@ beforeEach(() => {
   process.env.JEO_CONFIG_DIR = tmpDir;
   clearConfigReadCache();
   resetLiveCodexModels();
+  resetLiveKimiCodeModels();
+  resetLiveModelMetadata();
   resetLiveProviderModels();
   clearCustomProviders();
 });
@@ -66,6 +71,8 @@ beforeEach(() => {
 afterEach(() => {
   clearConfigReadCache();
   resetLiveCodexModels();
+  resetLiveKimiCodeModels();
+  resetLiveModelMetadata();
   resetLiveProviderModels();
   clearCustomProviders();
   for (const k of ENV_KEYS) {
@@ -213,6 +220,28 @@ describe("Dynamic mid-tier model selection from authenticated lists", () => {
     // Explicit model ID tier wins over descriptive displayName words; opaque IDs still honor (Medium)
     expect(classifyModelSize("claude-opus-4-6", undefined, "Claude Opus 4.6 (Standard)")).toBe("large");
     expect(classifyModelSize("antigravity/opaque-1", undefined, "Vertex (Medium)")).toBe("mid");
+
+    // models.dev live metadata overlays on older models must not invert generation precedence
+    registerLiveModelMetadata(
+      {
+        "gemini-2.5-pro": {
+          thinking: ["low", "medium", "high", "max"],
+          contextTokens: 1_048_576,
+          maxOutputTokens: 65_536,
+          source: "models.dev",
+        },
+        "gpt-4o-2024-08-06": {
+          contextTokens: 128_000,
+          maxOutputTokens: 16_384,
+          source: "models.dev",
+        },
+      },
+      "models.dev",
+    );
+    expect(pickMidTierModelFromList(["gemini-2.5-pro", "gemini-3.1-pro-high"])).toBe("gemini-3.1-pro-high");
+    expect(
+      pickMidTierModelFromList(["gpt-4o-mini", "gpt-4o-2024-08-06", "gpt-4.5"], { provider: "openai" }),
+    ).toBe("gpt-4.5");
   });
 
   test("selectAuthenticatedMidTierModels and resolveStartupDefaultModel respect auth, live lists, unregistered custom providers, Kimi/OpenAI OAuth, and expired OAuth", async () => {

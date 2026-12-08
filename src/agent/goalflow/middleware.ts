@@ -4,6 +4,8 @@
  */
 
 import type { ToolHandler, AgentLoopResult } from "../engine";
+import { recordFailedAttempt } from "../memory";
+import { recordSkillLesson } from "../skill-lessons";
 
 export type MiddlewarePhase = "control" | "enhancement";
 
@@ -352,6 +354,51 @@ export function createTraceCallbackMiddleware(
         usage: result.usage,
       };
       onTrace(trace);
+    },
+  };
+}
+
+/**
+ * Enhancement-tier middleware: captures mid-session loop stalls (`repeat`/`cycle`/`consecutive_failure`)
+ * into OKF memory (`FailedAttempt`) and matching skill lessons when learning is enabled.
+ */
+export function createStallLearningMiddleware(opts?: {
+  enableLearning?: boolean;
+}): AgentMiddleware {
+  return {
+    name: "stall-learning",
+    phase: "enhancement",
+    async afterTurn(ctx, result) {
+      if (!result.stopClass) return;
+      const force = opts?.enableLearning === true || ctx.metadata._forceLearning === true;
+      if (!force && (process.env.NODE_ENV === "test" || process.env.JEO_LEARNING_DISABLE === "1")) {
+        return;
+      }
+      const task = ctx.prompt.replace(/\s+/g, " ").trim();
+      if (!task) return;
+      const excerpt = task.length > 70 ? task.slice(0, 70) + "…" : task;
+      const why =
+        result.stopClass === "consecutive_failure"
+          ? "consecutive failing tool calls"
+          : result.stopClass === "cycle"
+            ? "cycling through the same tool calls"
+            : "repeating the same tool call";
+      const tags = Array.from(
+        new Set(task.toLowerCase().match(/[a-z0-9][a-z0-9_-]{3,}/g) ?? []),
+      ).slice(0, 8);
+      const title = `Stalled on: ${excerpt}`;
+      const description = `A prior API/GoalFlow turn stalled (${why}) on this task — change approach before retrying.`;
+      const body =
+        `Task: ${task.slice(0, 240)}\n\nThe agent gave up after ${why} (${result.steps} steps) and could not recover. ` +
+        `Do NOT repeat the same line of attack; try a different decomposition, tool, or verification path.`;
+      await Promise.all([
+        recordFailedAttempt(ctx.cwd, { title, description, body, tags }).catch(() => {}),
+        recordSkillLesson(ctx.cwd, `${title} ${description}`, {
+          kind: "failure-mode",
+          title,
+          detail: body.slice(0, 300),
+        }).catch(() => {}),
+      ]);
     },
   };
 }

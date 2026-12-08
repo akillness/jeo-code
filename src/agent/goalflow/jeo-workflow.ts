@@ -11,11 +11,29 @@
 import * as crypto from "node:crypto";
 import {
   runAgentLoop,
-  KARPATHY_DISCIPLINE,
+  executorSystemPrompt,
   type AgentLoopOptions,
   type AgentLoopResult,
   type ToolHandler,
 } from "../engine";
+import { loadProjectContext, withProjectContext } from "../context-files";
+import { memoryPromptSection } from "../memory";
+import { routeSkillsForTask, skillAdvisoryRoutingNote } from "../skill-router";
+import { loadSkills, workflowSkillsForPrompt } from "../../skills/catalog";
+import { hasExternalSkillRouterHook } from "../hooks";
+import {
+  archiveBrief,
+  lintBrief,
+  renderBriefPrompt,
+  type StructuredBrief,
+} from "../self-improve/brief";
+import {
+  recordDecisionEvent,
+  runTwoStageTasteGate,
+  tastePromptSection,
+  type TasteReviewResult,
+} from "../self-improve/taste";
+import type { EvalLlmCall } from "../self-improve/eval";
 import type { Message } from "../loop";
 import { readWorkflowState } from "../state";
 import { runDeepInterviewEngine } from "../../commands/deep-interview";
@@ -41,6 +59,7 @@ import {
   createEntryGuardMiddleware,
   createJevRuntimeGuardMiddleware,
   createMetricsMiddleware,
+  createStallLearningMiddleware,
   createTraceCallbackMiddleware,
   type AgentMiddleware,
   type TracePayload,
@@ -61,6 +80,11 @@ export interface JeoWorkflowState extends Record<string, unknown> {
   workflow: JeoWorkflowMode;
   autoApprove: boolean;
   interviewAnswers: string[];
+  brief?: StructuredBrief;
+  briefAnswers?: string[];
+  briefGate?: boolean;
+  tasteReview?: boolean;
+  tasteVerdict?: TasteReviewResult;
   seedPath?: string;
   planPath?: string;
   planApproved?: boolean;
@@ -77,6 +101,10 @@ export function createInitialJeoWorkflowState(opts: {
   workflow?: JeoWorkflowMode;
   autoApprove?: boolean;
   interviewAnswers?: string[];
+  brief?: StructuredBrief;
+  briefAnswers?: string[];
+  briefGate?: boolean;
+  tasteReview?: boolean;
 }): JeoWorkflowState {
   return {
     prompt: opts.prompt,
@@ -85,6 +113,10 @@ export function createInitialJeoWorkflowState(opts: {
     workflow: opts.workflow ?? "spec-first",
     autoApprove: opts.autoApprove ?? false,
     interviewAnswers: opts.interviewAnswers ?? [],
+    ...(opts.brief ? { brief: opts.brief } : {}),
+    ...(opts.briefAnswers ? { briefAnswers: opts.briefAnswers } : {}),
+    ...(opts.briefGate !== undefined ? { briefGate: opts.briefGate } : {}),
+    ...(opts.tasteReview !== undefined ? { tasteReview: opts.tasteReview } : {}),
     stageResults: {},
   };
 }
@@ -137,6 +169,12 @@ export interface JeoWorkflowRunners {
   codingLoop?: (history: Message[], opts: AgentLoopOptions) => Promise<AgentLoopResult>;
 }
 
+export interface SelfImproveWorkflowDeps {
+  llmCall?: EvalLlmCall;
+  fetchImpl?: typeof fetch;
+  qevUrl?: string;
+}
+
 export interface CreateJeoWorkflowOptions {
   runners?: JeoWorkflowRunners;
   middlewares?: AgentMiddleware[];
@@ -146,6 +184,27 @@ export interface CreateJeoWorkflowOptions {
   contextWindow?: number;
   maxSteps?: number;
   onTrace?: (trace: TracePayload) => void;
+  traceEnabled?: boolean;
+  briefGate?: boolean;
+  tasteReview?: boolean;
+  enableLearning?: boolean;
+  selfImproveDeps?: SelfImproveWorkflowDeps;
+}
+
+/**
+ * Virtual workflow aliases (`jeo-coding`, `jeo-spec-first`) select execution modes at the
+ * HTTP API layer; internally `runAgentLoop` must fall back to the user's configured default
+ * model rather than forwarding a virtual alias as a provider model ID.
+ */
+export function resolveRuntimeModel(model?: string): string | undefined {
+  if (!model) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === "jeo-coding" || lower === "jeo-spec-first") {
+    return undefined;
+  }
+  return trimmed;
 }
 
 function defaultRunners(): Required<Omit<JeoWorkflowRunners, "codingLoop">> & {
@@ -239,25 +298,84 @@ function defaultRunners(): Required<Omit<JeoWorkflowRunners, "codingLoop">> & {
 }
 
 class JeoCodingAgentNode extends AgentBaseNode<JeoWorkflowState, string> {
+  private readonly defaultTasteReview?: boolean;
+  private readonly qevUrl?: string;
+  private readonly selfImproveDeps?: SelfImproveWorkflowDeps;
+
+  constructor(
+    opts: ConstructorParameters<typeof AgentBaseNode<JeoWorkflowState, string>>[0] & {
+      tasteReview?: boolean;
+      qevUrl?: string;
+      selfImproveDeps?: SelfImproveWorkflowDeps;
+    },
+  ) {
+    super(opts);
+    this.defaultTasteReview = opts.tasteReview;
+    this.qevUrl = opts.qevUrl;
+    this.selfImproveDeps = opts.selfImproveDeps;
+  }
+
   buildPrompt(state: JeoWorkflowState): string {
     return state.prompt;
   }
 
-  buildSystemPrompt(): string {
-    return (
-      `You are jeo-code executing a local GoalFlow coding run.\n\n` +
-      `${KARPATHY_DISCIPLINE}`
-    );
+  async buildSystemPrompt(state: JeoWorkflowState): Promise<string> {
+    let prompt = executorSystemPrompt("jeo-code GoalFlow Coding Agent");
+
+    const contextFiles = await loadProjectContext(state.cwd).catch(() => []);
+    if (contextFiles.length > 0) {
+      prompt = withProjectContext(prompt, contextFiles);
+    }
+
+    const memSection = await memoryPromptSection(state.cwd, state.prompt).catch(() => "");
+    if (memSection.trim()) {
+      prompt += `\n\n${memSection.trim()}`;
+    }
+
+    const tasteSection = await tastePromptSection(state.cwd).catch(() => "");
+    if (tasteSection.trim()) {
+      prompt += `\n\n${tasteSection.trim()}`;
+    }
+
+    const externalSkillHook = await hasExternalSkillRouterHook(state.cwd).catch(() => false);
+    if (!externalSkillHook) {
+      const resolvedSkills = await loadSkills(state.cwd).catch(() => []);
+      const workflowSkills = workflowSkillsForPrompt(resolvedSkills);
+      if (workflowSkills.length > 0) {
+        const routing = routeSkillsForTask(state.prompt, workflowSkills);
+        const note = skillAdvisoryRoutingNote(routing);
+        if (note) {
+          prompt += `\n\n${note}`;
+        }
+      }
+    }
+
+    return prompt;
   }
 
-  buildCommand(
+  async buildCommand(
     state: JeoWorkflowState,
     output: string,
     loopResult: AgentLoopResult,
-  ): NodeOutput<JeoWorkflowState> {
+  ): Promise<NodeOutput<JeoWorkflowState>> {
+    let tasteVerdict: TasteReviewResult | undefined;
+    const shouldReview = state.tasteReview === true || (state.tasteReview !== false && this.defaultTasteReview === true);
+    if (shouldReview && output.trim()) {
+      tasteVerdict = await runTwoStageTasteGate({
+        cwd: state.cwd,
+        output,
+        task: state.prompt,
+        workerModel: resolveRuntimeModel(state.model),
+        qevUrl: this.selfImproveDeps?.qevUrl ?? this.qevUrl,
+        fetchImpl: this.selfImproveDeps?.fetchImpl,
+        llmCall: this.selfImproveDeps?.llmCall,
+      }).catch(() => undefined);
+    }
+
     return command<JeoWorkflowState>({
       update: {
         finalOutput: output,
+        ...(tasteVerdict ? { tasteVerdict } : {}),
         stageResults: {
           ...state.stageResults,
           coding_agent: { ok: loopResult.done, reason: output },
@@ -296,6 +414,7 @@ export function createJeoWorkflow(
       ? [createDynamicContextMiddleware({ contextWindow: opts.contextWindow })]
       : []),
     createMetricsMiddleware(),
+    createStallLearningMiddleware({ enableLearning: opts?.enableLearning }),
     ...(opts?.onTrace ? [createTraceCallbackMiddleware(opts.onTrace)] : []),
     ...(opts?.middlewares ?? []),
   ];
@@ -307,17 +426,85 @@ export function createJeoWorkflow(
     new FunctionNode<JeoWorkflowState>({
       id: "intake",
       title: "Workflow Intake & Router",
-      handler: (state) => {
+      handler: async (state, ctx) => {
         if (!state.prompt || !state.prompt.trim()) {
-          return command<JeoWorkflowState>({
-            update: {
-              error: "Prompt cannot be empty",
-              finalOutput: "[ERROR] Prompt cannot be empty",
-            },
-            goto: END,
-          });
+          if (state.brief?.goal?.trim()) {
+            state = { ...state, prompt: state.brief.goal.trim() };
+          } else {
+            return command<JeoWorkflowState>({
+              update: {
+                error: "Prompt cannot be empty",
+                finalOutput: "[ERROR] Prompt cannot be empty",
+              },
+              goto: END,
+            });
+          }
         }
+
+        const resumeReview = ctx.resumeValue as ReviewRecord | undefined;
+        let briefAnswers = [...(state.briefAnswers ?? [])];
+        const gateEnabled =
+          state.briefGate === true || (state.briefGate !== false && opts?.briefGate === true);
+
+        if (gateEnabled && !state.autoApprove && briefAnswers.length === 0) {
+          if (!resumeReview) {
+            const lint = lintBrief(state.brief ?? state.prompt);
+            if (lint.missingSlots.length > 0) {
+              throw new InterruptError({
+                interruptId: `int-br-${crypto.randomUUID().slice(0, 8)}`,
+                nodeId: "intake",
+                kind: "brief_clarification",
+                prompt: "Clarify missing brief items before execution",
+                data: {
+                  missingSlots: lint.missingSlots,
+                  questions: lint.suggestedQuestions,
+                  score: lint.score,
+                },
+                allowedDecisions: ["approve", "modify", "reject"],
+              });
+            }
+          } else {
+            if (resumeReview.decision === "reject") {
+              await recordDecisionEvent(state.cwd, {
+                decision: "reject",
+                source: "api",
+                reason: resumeReview.feedback ?? resumeReview.input ?? "Brief rejected",
+                runId: ctx.runId,
+                taskPreview: state.prompt,
+                dedupeKey: `${ctx.runId}:intake:reject`,
+              }).catch(() => {});
+              return command<JeoWorkflowState>({
+                update: {
+                  finalOutput: "Brief rejected by user.",
+                  stageResults: {
+                    ...state.stageResults,
+                    intake: { ok: false, reason: "Brief rejected by user" },
+                  },
+                },
+                goto: END,
+              });
+            }
+            const extra = (resumeReview.input ?? resumeReview.feedback ?? "").trim();
+            if (extra) {
+              briefAnswers.push(extra);
+            }
+          }
+        }
+
+        let effectivePrompt = state.prompt;
+        if (state.brief) {
+          effectivePrompt = renderBriefPrompt(state.brief, briefAnswers);
+          await archiveBrief(state.cwd, state.brief, {
+            runId: ctx.runId,
+            prompt: effectivePrompt,
+          }).catch(() => {});
+        } else if (briefAnswers.length > 0) {
+          effectivePrompt = `${state.prompt}\n\n[Brief Clarifications]\n${briefAnswers.map((a, i) => `${i + 1}. ${a}`).join("\n")}`;
+        }
+
         return {
+          prompt: effectivePrompt,
+          briefAnswers,
           stageResults: {
             ...state.stageResults,
             intake: { ok: true, reason: `Routed to ${state.workflow}` },
@@ -346,6 +533,18 @@ export function createJeoWorkflow(
         let answers = [...(state.interviewAnswers ?? [])];
 
         if (resumeReview) {
+          await recordDecisionEvent(state.cwd, {
+            decision: resumeReview.decision,
+            source: "api",
+            reason:
+              resumeReview.feedback ??
+              resumeReview.input ??
+              `Plan ${resumeReview.decision}d`,
+            runId: ctx.runId,
+            taskPreview: state.prompt,
+            dedupeKey: `${ctx.runId}:approve_gate:${resumeReview.decision}`,
+          }).catch(() => {});
+
           if (resumeReview.decision === "reject") {
             return command<JeoWorkflowState>({
               update: {
@@ -487,6 +686,18 @@ export function createJeoWorkflow(
         }
 
         if (resumeReview) {
+          await recordDecisionEvent(state.cwd, {
+            decision: resumeReview.decision,
+            source: "api",
+            reason:
+              resumeReview.feedback ??
+              resumeReview.input ??
+              `Plan ${resumeReview.decision}d`,
+            runId: ctx.runId,
+            taskPreview: state.prompt,
+            dedupeKey: `${ctx.runId}:approve_gate:${resumeReview.decision}`,
+          }).catch(() => {});
+
           if (resumeReview.decision === "reject") {
             return command<JeoWorkflowState>({
               update: {
@@ -645,12 +856,17 @@ export function createJeoWorkflow(
       middlewares: defaultMiddlewares,
       loopRunner: runners.codingLoop,
       cwd: (s) => s.cwd,
-      model: (s) => s.model,
+      model: (s) => resolveRuntimeModel(s.model),
       maxSteps: opts?.maxSteps,
       maxHistoryTokens: opts?.contextWindow
         ? Math.max(1024, Math.floor(opts.contextWindow * 0.7))
         : undefined,
       tools: opts?.tools,
+      traceEnabled: opts?.traceEnabled,
+      traceDomain: "goalflow-coding",
+      tasteReview: opts?.tasteReview,
+      qevUrl: opts?.qevUrl,
+      selfImproveDeps: opts?.selfImproveDeps,
     }),
   );
 

@@ -16,8 +16,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
   checkDisciplinePromptBudget,
+  DEFAULT_TOOLS,
+  executorSystemPrompt,
+  runAgentLoop,
   type PromptBudgetReport,
 } from "../engine";
+import { readGlobalConfig } from "../state";
 import {
   classifyProbeRegression,
   type ProbeRegressionVerdict,
@@ -581,6 +585,31 @@ export interface OfflineEvolutionDeps extends ProposeProbeComposeDeps {
     worktreeCwd: string,
     candidate: HarnessEvolutionCandidate,
   ) => Promise<void>;
+  defaultPropose?: (
+    worktreeCwd: string,
+    candidate: HarnessEvolutionCandidate,
+  ) => Promise<void>;
+}
+
+/**
+ * Default LLM proposer for offline Harness² evolution when callers do not inject
+ * a custom proposer (`jeo evolve-core --offline`). Runs `runAgentLoop` inside the
+ * isolated git worktree against the candidate's information-barrier proposal prompt.
+ */
+export async function defaultOfflineProposeInWorktree(
+  worktreeCwd: string,
+  candidate: HarnessEvolutionCandidate,
+  maxSteps = 25,
+): Promise<void> {
+  const config = await readGlobalConfig();
+  const model = config.defaultModel || "fast";
+  await runAgentLoop([{ role: "user", content: candidate.proposalPrompt }], {
+    cwd: worktreeCwd,
+    systemPrompt: executorSystemPrompt(),
+    model,
+    tools: DEFAULT_TOOLS,
+    maxSteps,
+  });
 }
 
 export interface OfflineEvolutionResult {
@@ -691,6 +720,8 @@ export async function runHarness2OfflineEvolution(
       }
     });
 
+  const defaultPropose = deps.defaultPropose ?? defaultOfflineProposeInWorktree;
+
   const runCandidateInWorktree = async (
     cand: HarnessEvolutionCandidate,
   ): Promise<EvaluatedCandidateItem> => {
@@ -700,6 +731,8 @@ export async function runHarness2OfflineEvolution(
         await deps.proposeCandidate(wtCwd, cand);
       } else if (deps.propose) {
         await deps.propose(wtCwd, cand.proposalPrompt);
+      } else {
+        await defaultPropose(wtCwd, cand);
       }
       const { patch, diffStat } = await captureDiff(wtCwd);
       const spec: EvolutionProbeSpec = {

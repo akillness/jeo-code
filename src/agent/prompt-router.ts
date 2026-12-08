@@ -684,7 +684,7 @@ async function escalateToQev(prompt: string, signal: AbortSignal | undefined): P
           tier: {
             type: "choice",
             instructions: "Classify task complexity tier for LLM routing.",
-            options: ["trivial", "standard", "complex", "architectural"],
+            options: ["trivial", "standard", "high", "complex"],
           },
         },
       }),

@@ -65,7 +65,7 @@ export type ReviewDecision = "approve" | "modify" | "reject";
 export interface InterruptPayload {
   interruptId: string;
   nodeId: string;
-  kind: "interview_question" | "plan_approval" | "tool_approval" | "custom";
+  kind: "interview_question" | "brief_clarification" | "plan_approval" | "tool_approval" | "custom";
   prompt: string;
   data?: Record<string, unknown>;
   allowedDecisions: ReviewDecision[];

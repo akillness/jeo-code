@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.20] - 2026-12-08
+_Add compounding API agent self-improvement: full GoalFlow/API harness parity, structured 5-slot briefs, `.jeo/taste.md` with two-stage Jev/cross-lab editor critique, binary PASS/FAIL eval ratchets with holdout/cost gates, and nightly `jeo dream` proposals with 10-streak trust promotion._
+
+### Added
+- **Compounding Self-Improvement Engine (`src/agent/self-improve/{brief,eval,taste,dream,index}.ts`, `src/commands/{taste,eval-suite,dream}.ts`, `src/cli/runner.ts`, `src/server/agent-api.ts`):** Introduce 5-slot structured briefs (`lintBrief`, `archiveBrief`, `detectRecurringBriefs`, and GoalFlow `brief_clarification` HITL interrupts), `.jeo/taste.md` + append-only `.jeo/memory/rejections.jsonl` decision logging, `extractHiddenRules`, no-rewrite two-stage Jev/cross-lab editor review (`runTwoStageTasteGate`), strict binary PASS/FAIL eval suites with immutable lock hashes, 3x variance tracking, cost/latency gates, holdout checks, blind A/B, rule ablation (`runSkillEvalRatchet`, `runRuleAblation`), and nightly `jeo dream` proposal queues (`.jeo/proposed/YYYY-MM-DD.{md,json}`) that promote categories from `"draft"` to `"auto"` after 10 consecutive unedited approvals, exposed via CLI (`jeo taste|eval-suite|dream`) and REST endpoints (`/v1/self-improve/*`).
+- **Offline Harness² Default Proposer & Custom Skill Lessons (`src/agent/dev/harness2-offline.ts`, `src/agent/skill-lessons.ts`, `src/agent/goal-verifier.ts`):** Wire `defaultOfflineProposeInWorktree` so `jeo evolve-core --offline` invokes an LLM proposer by default, extend `matchLessonToSkill` to project `.jeo/skills/*.md` and `.agents/skills/*/SKILL.md` with dated lesson bullets, and add cross-lab judge resolution helpers.
+
+### Fixed
+- **API Parity, Trace Persistence & Qev Tier Alignment (`src/agent/goalflow/{jeo-workflow,node,middleware,types}.ts`, `src/commands/launch.ts`, `src/agent/prompt-router.ts`, `docs/goalflow-local-agent.md`):** Give `JeoCodingAgentNode` full `executorSystemPrompt` + workspace context + OKF memory + taste + advisory skill routing parity, resolve `"jeo-coding"`/`"jeo-spec-first"` virtual aliases cleanly internally, wire `TraceCollector` into `AgentBaseNode` and `launch.ts` (`.harness2/traces/YYYY-MM-DD.jsonl`), add `createStallLearningMiddleware`, and fix `escalateToQev()` sending `"architectural"` instead of `"high"`.
+
 ## [1.0.19] - 2026-12-03
 _Deliver verified Discord images and multi-source media to models over `jeo messenger` (`--literal-worker`) and `/discord live` without requiring `artifactDir`, and deduplicate identical project/`~/.agents` rule files._
 

@@ -342,6 +342,33 @@ export const COMMANDS: readonly CommandSpec[] = [
       return args => m.runComputerCommand(args);
     },
   },
+  {
+    name: "taste",
+    summary: "Manage taste.md criteria, rejection log, hidden rule extraction, and no-rewrite editor critic.",
+    usage: "taste [init|show|log|extract|review] [flags]",
+    loader: async () => {
+      const m = await import("../commands/taste");
+      return args => m.runTasteCommand(args);
+    },
+  },
+  {
+    name: "eval-suite",
+    summary: "Run binary PASS/FAIL eval suites, blind A/B comparisons, and Karpathy skill ratchets.",
+    usage: "eval-suite [init|add-case|run|ratchet|ab] [flags]",
+    loader: async () => {
+      const m = await import("../commands/eval-suite");
+      return args => m.runEvalSuiteCommand(args);
+    },
+  },
+  {
+    name: "dream",
+    summary: "Run nightly Dream Review, manage .jeo/proposed/ queue, progressive trust, and memory audit.",
+    usage: "dream [run|list|approve|reject|trust|audit|schedule] [flags]",
+    loader: async () => {
+      const m = await import("../commands/dream");
+      return args => m.runDreamCommand(args);
+    },
+  },
 ];
 
 export function findCommand(name: string): CommandSpec | undefined {

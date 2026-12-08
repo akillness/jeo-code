@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { callLlm } from "./loop";
 import type { Message } from "./loop";
+import { resolveCrossLabJudgeModel } from "./self-improve/eval";
 
 export interface GoalVerdict {
   verdict: "MET" | "NOT_MET" | "IMPOSSIBLE";
@@ -250,6 +251,11 @@ export async function writeGoalState(state: GoalState, cwd: string = process.cwd
   } finally {
     await fs.unlink(tempPath).catch(() => {});
   }
+}
+
+export async function resolveGoalVerifierModel(workerModel?: string): Promise<string> {
+  const res = await resolveCrossLabJudgeModel(workerModel);
+  return res.model;
 }
 
 export async function clearGoalState(cwd: string = process.cwd()): Promise<void> {

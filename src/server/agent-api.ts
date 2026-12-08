@@ -20,6 +20,7 @@ import {
   type JeoWorkflowMode,
   type JeoWorkflowRunners,
   type CreateJeoWorkflowOptions,
+  type SelfImproveWorkflowDeps,
   type CompiledWorkflow,
   type TracePayload,
   StreamProcessor,
@@ -29,6 +30,19 @@ import {
   type Checkpointer,
 } from "../agent/goalflow";
 import type { ToolHandler } from "../agent/engine";
+import {
+  decideProposal,
+  loadProposals,
+  loadTrustState,
+  parseBrief,
+  recordDecisionEvent,
+  runDreamReview,
+  runEvalSuite,
+  runSkillEvalRatchet,
+  runTwoStageTasteGate,
+  type CaseAggregateResult,
+  type EvalCase,
+} from "../agent/self-improve";
 import pkg from "../../package.json";
 
 export interface AgentServerOptions {
@@ -47,6 +61,18 @@ export interface AgentServerOptions {
   maxSteps?: number;
   onTrace?: (trace: TracePayload) => void;
   tools?: Record<string, ToolHandler>;
+  traceEnabled?: boolean;
+  briefGate?: boolean;
+  tasteReview?: boolean;
+  enableLearning?: boolean;
+  selfImproveDeps?: SelfImproveWorkflowDeps & {
+    executeCase?: (evalCase: EvalCase, skillText: string, runIndex: number) => Promise<{ output: string; tokens?: number; durationMs?: number }>;
+    proposeEdit?: (args: {
+      round: number;
+      currentSkillText: string;
+      failingCases: CaseAggregateResult[];
+    }) => Promise<{ updatedSkillText: string; summary: string }>;
+  };
 }
 
 export interface AgentServerInstance {
@@ -127,6 +153,11 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
       contextWindow: options.contextWindow,
       maxSteps: options.maxSteps,
       onTrace: options.onTrace,
+      traceEnabled: options.traceEnabled,
+      briefGate: options.briefGate,
+      tasteReview: options.tasteReview,
+      enableLearning: options.enableLearning,
+      selfImproveDeps: options.selfImproveDeps,
     };
     if (options.workflowFactory) {
       return options.workflowFactory(wfOpts);
@@ -254,6 +285,11 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
           }
         }
 
+        const parsedBrief = parseBrief(body.brief);
+        if (!prompt && parsedBrief?.goal) {
+          prompt = parsedBrief.goal.trim();
+        }
+
         if (!prompt || !prompt.trim()) {
           return Response.json(
             { error: { message: "Prompt or messages cannot be empty", type: "invalid_request_error" } },
@@ -275,6 +311,14 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
         const autoApprove = Boolean(
           body.auto_approve ?? body.autoApprove ?? options.autoApprove ?? false,
         );
+        const briefGate =
+          typeof (body.brief_gate ?? body.briefGate) === "boolean"
+            ? Boolean(body.brief_gate ?? body.briefGate)
+            : options.briefGate;
+        const tasteReview =
+          typeof (body.taste_review ?? body.tasteReview) === "boolean"
+            ? Boolean(body.taste_review ?? body.tasteReview)
+            : options.tasteReview;
 
         const workflow = buildWorkflow();
         const initialState = createInitialJeoWorkflowState({
@@ -283,6 +327,9 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
           model: typeof body.model === "string" && body.model ? body.model : defaultModel,
           workflow: workflowMode,
           autoApprove,
+          ...(parsedBrief ? { brief: parsedBrief } : {}),
+          ...(briefGate !== undefined ? { briefGate } : {}),
+          ...(tasteReview !== undefined ? { tasteReview } : {}),
         });
 
         const runId = crypto.randomUUID();
@@ -334,6 +381,11 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
           }
         }
 
+        const parsedBrief = parseBrief(body.brief);
+        if (!prompt && parsedBrief?.goal) {
+          prompt = parsedBrief.goal.trim();
+        }
+
         if (!prompt) {
           return Response.json(
             { error: { message: "'prompt' is required", type: "invalid_request_error" } },
@@ -350,6 +402,14 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
         const autoApprove = Boolean(
           body.auto_approve ?? body.autoApprove ?? options.autoApprove ?? false,
         );
+        const briefGate =
+          typeof (body.brief_gate ?? body.briefGate) === "boolean"
+            ? Boolean(body.brief_gate ?? body.briefGate)
+            : options.briefGate;
+        const tasteReview =
+          typeof (body.taste_review ?? body.tasteReview) === "boolean"
+            ? Boolean(body.taste_review ?? body.tasteReview)
+            : options.tasteReview;
 
         const workflow = buildWorkflow();
         const initialState = createInitialJeoWorkflowState({
@@ -358,6 +418,9 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
           model: typeof body.model === "string" && body.model ? body.model : defaultModel,
           workflow: workflowMode,
           autoApprove,
+          ...(parsedBrief ? { brief: parsedBrief } : {}),
+          ...(briefGate !== undefined ? { briefGate } : {}),
+          ...(tasteReview !== undefined ? { tasteReview } : {}),
         });
 
         if (body.state && typeof body.state === "object") {
@@ -396,6 +459,192 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
         return Response.json(result, { status, headers: CORS_HEADERS });
       }
 
+      // 5b. Self-Improvement REST Endpoints
+      if (path === "/v1/self-improve/taste/review" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const output = typeof body.output === "string" ? body.output : "";
+        if (!output.trim()) {
+          return Response.json(
+            { error: { message: "'output' is required", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const res = await runTwoStageTasteGate({
+          cwd: targetCwd,
+          output,
+          task: typeof body.task === "string" ? body.task : undefined,
+          workerModel: typeof body.workerModel === "string" ? body.workerModel : undefined,
+          judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+          forceLlmEditor: body.forceLlmEditor === true,
+          qevUrl: options.selfImproveDeps?.qevUrl ?? options.qevUrl,
+          fetchImpl: options.selfImproveDeps?.fetchImpl,
+          llmCall: options.selfImproveDeps?.llmCall,
+        });
+        return Response.json(res, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/taste/decision" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const dec = typeof body.decision === "string" ? body.decision.trim() : "";
+        if (dec !== "approve" && dec !== "modify" && dec !== "reject") {
+          return Response.json(
+            { error: "decision must be 'approve', 'modify', or 'reject'." },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const entry = await recordDecisionEvent(targetCwd, {
+          decision: dec,
+          source: "api",
+          reason: typeof body.reason === "string" ? body.reason : "",
+          quote: typeof body.quote === "string" ? body.quote : undefined,
+          violatedRule: typeof body.violatedRule === "string" ? body.violatedRule : undefined,
+          taskPreview: typeof body.taskPreview === "string" ? body.taskPreview : undefined,
+          skill: typeof body.skill === "string" ? body.skill : undefined,
+        });
+        return Response.json(entry, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/eval/run" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const skill = typeof body.skill === "string" ? body.skill.trim() : "";
+        if (!skill) {
+          return Response.json(
+            { error: { message: "'skill' is required", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const runsPerCase = typeof body.runsPerCase === "number" ? body.runsPerCase : undefined;
+
+        if (body.ratchet === true) {
+          const ratchetRes = await runSkillEvalRatchet(targetCwd, skill, {
+            runsPerCase,
+            maxIterations: typeof body.maxIterations === "number" ? body.maxIterations : undefined,
+            targetPassRate: typeof body.targetPassRate === "number" ? body.targetPassRate : undefined,
+            workerModel: typeof body.workerModel === "string" ? body.workerModel : undefined,
+            judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+            executeCase: options.selfImproveDeps?.executeCase,
+            proposeEdit: options.selfImproveDeps?.proposeEdit,
+            llmCall: options.selfImproveDeps?.llmCall,
+          });
+          return Response.json(ratchetRes, { headers: CORS_HEADERS });
+        }
+
+        const evalRes = await runEvalSuite(targetCwd, skill, {
+          runsPerCase,
+          includeHoldout: body.includeHoldout === true,
+          workerModel: typeof body.workerModel === "string" ? body.workerModel : undefined,
+          judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+          executeCase: options.selfImproveDeps?.executeCase,
+          llmCall: options.selfImproveDeps?.llmCall,
+        });
+        return Response.json(evalRes, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/dream" && req.method === "POST") {
+        let body: Record<string, unknown> = {};
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          // allow empty POST body
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const res = await runDreamReview(targetCwd, {
+          days: typeof body.days === "number" ? body.days : undefined,
+          date: typeof body.date === "string" ? body.date : undefined,
+          autoApplyTrusted: body.autoApplyTrusted === true,
+          minBriefRepeats: typeof body.minBriefRepeats === "number" ? body.minBriefRepeats : undefined,
+          minRejectionsForTaste:
+            typeof body.minRejectionsForTaste === "number" ? body.minRejectionsForTaste : undefined,
+          llmCall: options.selfImproveDeps?.llmCall,
+        });
+        return Response.json(res, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/proposals" && req.method === "GET") {
+        const targetCwd = url.searchParams.get("cwd") || options.cwd || process.cwd();
+        const statusParam = url.searchParams.get("status");
+        const statusFilter =
+          statusParam === "pending" ||
+          statusParam === "approved" ||
+          statusParam === "rejected" ||
+          statusParam === "auto_applied"
+            ? statusParam
+            : undefined;
+        const [proposals, trustState] = await Promise.all([
+          loadProposals(targetCwd, { status: statusFilter }),
+          loadTrustState(targetCwd),
+        ]);
+        return Response.json(
+          {
+            proposals: proposals.map((p) => p.proposal),
+            trustState,
+          },
+          { headers: CORS_HEADERS },
+        );
+      }
+
+      if (path === "/v1/self-improve/proposals/decide" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const proposalId = typeof body.proposalId === "string" ? body.proposalId.trim() : "";
+        const dec = typeof body.decision === "string" ? body.decision.trim() : "";
+        if (!proposalId || (dec !== "approve" && dec !== "reject")) {
+          return Response.json(
+            { error: "Both 'proposalId' and 'decision' ('approve'|'reject') are required." },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        try {
+          const decided = await decideProposal(targetCwd, {
+            proposalId,
+            decision: dec,
+            edited: body.edited === true,
+            feedback: typeof body.feedback === "string" ? body.feedback : undefined,
+          });
+          return Response.json(decided, { headers: CORS_HEADERS });
+        } catch (err) {
+          return Response.json(
+            { error: err instanceof Error ? err.message : String(err) },
+            { status: 404, headers: CORS_HEADERS },
+          );
+        }
+      }
+
       // 5. Human-in-the-Loop Resume (POST /v1/workflows/resume)
       if (path === "/v1/workflows/resume" && req.method === "POST") {
         let body: Record<string, unknown>;
@@ -431,6 +680,23 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
             { error: `Workflow run '${runId}' not found or not in interrupted state.` },
             { status: 404, headers: CORS_HEADERS },
           );
+        }
+
+        const reasonText =
+          typeof body.feedback === "string" && body.feedback.trim()
+            ? body.feedback.trim()
+            : typeof body.input === "string" && body.input.trim()
+              ? body.input.trim()
+              : "";
+        if ((decision === "reject" || decision === "modify") && reasonText && checkpoint.state?.cwd) {
+          await recordDecisionEvent(checkpoint.state.cwd, {
+            decision,
+            source: "api",
+            reason: reasonText,
+            runId,
+            taskPreview: checkpoint.state.prompt,
+            dedupeKey: `${runId}:${checkpoint.currentNodeId ?? "resume"}:${decision}`,
+          }).catch(() => {});
         }
 
         const workflow = buildWorkflow();
@@ -472,6 +738,192 @@ export function createAgentServer(options: AgentServerOptions = {}): AgentServer
         const result = (await adapter.execute(eventStream)) as { status?: string };
         const status = result.status === "interrupted" ? 202 : 200;
         return Response.json(result, { status, headers: CORS_HEADERS });
+      }
+
+      // 5b. Self-Improvement REST Endpoints
+      if (path === "/v1/self-improve/taste/review" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const output = typeof body.output === "string" ? body.output : "";
+        if (!output.trim()) {
+          return Response.json(
+            { error: { message: "'output' is required", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const res = await runTwoStageTasteGate({
+          cwd: targetCwd,
+          output,
+          task: typeof body.task === "string" ? body.task : undefined,
+          workerModel: typeof body.workerModel === "string" ? body.workerModel : undefined,
+          judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+          forceLlmEditor: body.forceLlmEditor === true,
+          qevUrl: options.selfImproveDeps?.qevUrl ?? options.qevUrl,
+          fetchImpl: options.selfImproveDeps?.fetchImpl,
+          llmCall: options.selfImproveDeps?.llmCall,
+        });
+        return Response.json(res, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/taste/decision" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const dec = typeof body.decision === "string" ? body.decision.trim() : "";
+        if (dec !== "approve" && dec !== "modify" && dec !== "reject") {
+          return Response.json(
+            { error: "decision must be 'approve', 'modify', or 'reject'." },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const entry = await recordDecisionEvent(targetCwd, {
+          decision: dec,
+          source: "api",
+          reason: typeof body.reason === "string" ? body.reason : "",
+          quote: typeof body.quote === "string" ? body.quote : undefined,
+          violatedRule: typeof body.violatedRule === "string" ? body.violatedRule : undefined,
+          taskPreview: typeof body.taskPreview === "string" ? body.taskPreview : undefined,
+          skill: typeof body.skill === "string" ? body.skill : undefined,
+        });
+        return Response.json(entry, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/eval/run" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const skill = typeof body.skill === "string" ? body.skill.trim() : "";
+        if (!skill) {
+          return Response.json(
+            { error: { message: "'skill' is required", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const runsPerCase = typeof body.runsPerCase === "number" ? body.runsPerCase : undefined;
+
+        if (body.ratchet === true) {
+          const ratchetRes = await runSkillEvalRatchet(targetCwd, skill, {
+            runsPerCase,
+            maxIterations: typeof body.maxIterations === "number" ? body.maxIterations : undefined,
+            targetPassRate: typeof body.targetPassRate === "number" ? body.targetPassRate : undefined,
+            workerModel: typeof body.workerModel === "string" ? body.workerModel : undefined,
+            judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+            executeCase: options.selfImproveDeps?.executeCase,
+            proposeEdit: options.selfImproveDeps?.proposeEdit,
+            llmCall: options.selfImproveDeps?.llmCall,
+          });
+          return Response.json(ratchetRes, { headers: CORS_HEADERS });
+        }
+
+        const evalRes = await runEvalSuite(targetCwd, skill, {
+          runsPerCase,
+          includeHoldout: body.includeHoldout === true,
+          workerModel: typeof body.workerModel === "string" ? body.workerModel : undefined,
+          judgeModel: typeof body.judgeModel === "string" ? body.judgeModel : undefined,
+          executeCase: options.selfImproveDeps?.executeCase,
+          llmCall: options.selfImproveDeps?.llmCall,
+        });
+        return Response.json(evalRes, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/dream" && req.method === "POST") {
+        let body: Record<string, unknown> = {};
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          // allow empty POST body
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        const res = await runDreamReview(targetCwd, {
+          days: typeof body.days === "number" ? body.days : undefined,
+          date: typeof body.date === "string" ? body.date : undefined,
+          autoApplyTrusted: body.autoApplyTrusted === true,
+          minBriefRepeats: typeof body.minBriefRepeats === "number" ? body.minBriefRepeats : undefined,
+          minRejectionsForTaste:
+            typeof body.minRejectionsForTaste === "number" ? body.minRejectionsForTaste : undefined,
+          llmCall: options.selfImproveDeps?.llmCall,
+        });
+        return Response.json(res, { headers: CORS_HEADERS });
+      }
+
+      if (path === "/v1/self-improve/proposals" && req.method === "GET") {
+        const targetCwd = url.searchParams.get("cwd") || options.cwd || process.cwd();
+        const statusParam = url.searchParams.get("status");
+        const statusFilter =
+          statusParam === "pending" ||
+          statusParam === "approved" ||
+          statusParam === "rejected" ||
+          statusParam === "auto_applied"
+            ? statusParam
+            : undefined;
+        const [proposals, trustState] = await Promise.all([
+          loadProposals(targetCwd, { status: statusFilter }),
+          loadTrustState(targetCwd),
+        ]);
+        return Response.json(
+          {
+            proposals: proposals.map((p) => p.proposal),
+            trustState,
+          },
+          { headers: CORS_HEADERS },
+        );
+      }
+
+      if (path === "/v1/self-improve/proposals/decide" && req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return Response.json(
+            { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const proposalId = typeof body.proposalId === "string" ? body.proposalId.trim() : "";
+        const dec = typeof body.decision === "string" ? body.decision.trim() : "";
+        if (!proposalId || (dec !== "approve" && dec !== "reject")) {
+          return Response.json(
+            { error: "Both 'proposalId' and 'decision' ('approve'|'reject') are required." },
+            { status: 400, headers: CORS_HEADERS },
+          );
+        }
+        const targetCwd = typeof body.cwd === "string" && body.cwd ? body.cwd : (options.cwd ?? process.cwd());
+        try {
+          const decided = await decideProposal(targetCwd, {
+            proposalId,
+            decision: dec,
+            edited: body.edited === true,
+            feedback: typeof body.feedback === "string" ? body.feedback : undefined,
+          });
+          return Response.json(decided, { headers: CORS_HEADERS });
+        } catch (err) {
+          return Response.json(
+            { error: err instanceof Error ? err.message : String(err) },
+            { status: 404, headers: CORS_HEADERS },
+          );
+        }
       }
 
       // 6. 404 Not Found

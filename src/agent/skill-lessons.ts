@@ -18,10 +18,12 @@
  *     so a human/agent can prune or fold lessons back into the skill body.
  */
 import * as fs from "node:fs/promises";
+import * as fsSync from "node:fs";
 import * as path from "node:path";
 import { SKILLS, getSkill, bundledSkillFileContent } from "../skills/catalog";
 import { callLlm } from "./loop";
 import { resolveVerifierModel } from "./prompt-router";
+import { resolveCrossLabJudgeModel } from "./self-improve/eval";
 import { readGlobalConfig, ensureJeoGitignore } from "./state";
 import { tryExtractJsonObject } from "./json";
 
@@ -48,28 +50,86 @@ const SKILL_KEYWORDS: Record<string, string[]> = {
   "ultragoal": ["verification", "acceptance criteria", "goal verifier", "goal state", "verdict: met", "not_met"],
 };
 
+function discoverCustomSkillKeywords(cwd?: string): Array<{ name: string; terms: string[] }> {
+  if (!cwd) return [];
+  const results: Array<{ name: string; terms: string[] }> = [];
+  const seen = new Set(SKILLS.map((s) => s.name.toLowerCase()));
+
+  const extractTerms = (name: string, content: string): string[] => {
+    const terms = new Set<string>([name.toLowerCase()]);
+    const descMatch = content.match(/^description:\s*(.+)$/im);
+    const firstPara = content.split(/\r?\n/).slice(0, 12).join(" ");
+    const source = `${descMatch?.[1] ?? ""} ${firstPara}`.toLowerCase();
+    for (const token of source.match(/[a-z0-9가-힣][a-z0-9가-힣_-]{2,}/g) ?? []) {
+      if (!["the", "and", "for", "with", "when", "this", "that", "use", "skill", "description", "name"].includes(token)) {
+        terms.add(token);
+      }
+    }
+    return Array.from(terms).slice(0, 16);
+  };
+
+  try {
+    const jeoSkillsDir = path.join(cwd, ".jeo", "skills");
+    if (fsSync.existsSync(jeoSkillsDir)) {
+      for (const entry of fsSync.readdirSync(jeoSkillsDir)) {
+        if (!entry.endsWith(".md")) continue;
+        const name = entry.slice(0, -3);
+        if (!name || seen.has(name.toLowerCase())) continue;
+        seen.add(name.toLowerCase());
+        const content = fsSync.readFileSync(path.join(jeoSkillsDir, entry), "utf-8");
+        results.push({ name, terms: extractTerms(name, content) });
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const agentsSkillsDir = path.join(cwd, ".agents", "skills");
+    if (fsSync.existsSync(agentsSkillsDir)) {
+      for (const entry of fsSync.readdirSync(agentsSkillsDir)) {
+        const skillMd = path.join(agentsSkillsDir, entry, "SKILL.md");
+        if (!fsSync.existsSync(skillMd)) continue;
+        if (seen.has(entry.toLowerCase())) continue;
+        seen.add(entry.toLowerCase());
+        const content = fsSync.readFileSync(skillMd, "utf-8");
+        results.push({ name: entry, terms: extractTerms(entry, content) });
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return results;
+}
+
 /**
- * Deterministic (no LLM) free-text -> bundled-skill match. Scores each SKILLS
- * entry by counting keyword/substring hits (the skill's own `name` plus its
- * hand-picked related terms from {@link SKILL_KEYWORDS}) against the lowercased
- * input text, and returns the highest-scoring skill name — or `undefined` when
- * nothing scores at all, since a wrong guess is worse than no guess here.
+ * Deterministic (no LLM) free-text -> skill match. Checks bundled SKILLS as well as
+ * custom project skills under `<cwd>/.jeo/skills/<name>.md` and `<cwd>/.agents/skills/<name>/SKILL.md`
+ * when `cwd` is supplied. Returns `undefined` when nothing scores.
  */
-export function matchLessonToSkill(text: string): string | undefined {
+export function matchLessonToSkill(text: string, cwd?: string): string | undefined {
   const haystack = text.toLowerCase();
   if (!haystack.trim()) return undefined;
 
+  const candidates: Array<{ name: string; terms: string[] }> = [
+    ...SKILLS.map((skill) => ({
+      name: skill.name,
+      terms: [skill.name.toLowerCase(), ...(SKILL_KEYWORDS[skill.name] ?? [])],
+    })),
+    ...discoverCustomSkillKeywords(cwd),
+  ];
+
   let bestName: string | undefined;
   let bestScore = 0;
-  for (const skill of SKILLS) {
-    const terms = [skill.name.toLowerCase(), ...(SKILL_KEYWORDS[skill.name] ?? [])];
+  for (const cand of candidates) {
     let score = 0;
-    for (const term of terms) {
+    for (const term of cand.terms) {
       if (term && haystack.includes(term)) score++;
     }
     if (score > bestScore) {
       bestScore = score;
-      bestName = skill.name;
+      bestName = cand.name;
     }
   }
   return bestScore > 0 ? bestName : undefined;
@@ -149,7 +209,11 @@ export async function appendSkillLesson(cwd: string, lesson: SkillLesson): Promi
       return { appended: false, reason: "duplicate" };
     }
 
-    const bullet = `- **${title}**: ${detail}`;
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const hasDate = /\b\d{4}-\d{2}-\d{2}\b/.test(detail);
+    const bullet = hasDate
+      ? `- **${title}**: ${detail}`
+      : `- **${title}**: ${detail} [${dateStamp}]`;
     lines.splice(section.insertAt, 0, bullet);
 
     const finalContent = lines.join("\n").replace(/\n{3,}$/, "\n\n");
@@ -175,7 +239,7 @@ export async function recordSkillLesson(
   freeText: string,
   lesson: Omit<SkillLesson, "skill">,
 ): Promise<{ appended: boolean; skill?: string; reason?: string }> {
-  const skill = matchLessonToSkill(freeText);
+  const skill = matchLessonToSkill(freeText, cwd);
   if (!skill) return { appended: false, reason: "no matching skill" };
   const result = await appendSkillLesson(cwd, { ...lesson, skill });
   return { ...result, skill };
@@ -262,7 +326,12 @@ export async function evalSkillLessons(
     return { skill: skillName, total: 0, covered: 0, stale: [] };
   }
 
-  const model = opts.model ?? resolveVerifierModel(await readGlobalConfig());
+  const cfg = await readGlobalConfig();
+  let model = opts.model;
+  if (!model) {
+    const crossLab = await resolveCrossLabJudgeModel(cfg.defaultModel, cfg).catch(() => null);
+    model = crossLab?.crossLab ? crossLab.model : resolveVerifierModel(cfg);
+  }
   const coreBody = coreBodyWithoutLessons(lines);
   const lessonList = bullets.map((b, i) => `${i + 1}. "${b.title}": ${b.detail}`).join("\n");
 

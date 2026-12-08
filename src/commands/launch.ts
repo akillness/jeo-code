@@ -35,6 +35,7 @@ import type { HighlightRange } from "../tui/components/input-box";
 import type { ImageAttachment, ReasoningArtifact } from "../ai/types";
 import type { SubagentMessage, SessionTimelineEntry } from "../agent/session";
 import type { SlashContext } from "./launch/slash-handlers";
+import { TraceCollector } from "../agent/dev/trace-collector";
 
 import {
   type LaunchFlags,
@@ -3033,24 +3034,36 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             })
             .some(model => !images?.length || catalogMetadata(model)?.images !== false);
         };
-        const runLoopWithModel = (model: string, thinking: ThinkLevel | undefined, cacheKey: string | undefined, maxSteps = flags.maxSteps, budget?: { maxExtensions: number }) => runAgentLoop(history, {
-          cwd,
-          tools,
-          maxSteps,
-          ...(budget ? { budget } : {}),
-          model,
-          maxTokens: resolveMaxOutputTokens(model, thinking),
-          reasoningEffort: thinking ? thinkingToReasoningEffort(thinking, model) : undefined,
-          signal: ac.signal,
-          sessionKey: cacheKey,
-          steer: drainSteer,
-          monitor: () => monitorRegistry.drainObservations(),
-          // Withheld when routing is off: the bail predicates only make sense paired
-          // with the reroute loop below, which `routingEnabled` also gates.
-          ...(routingEnabled ? { rateLimitFallbackAvailable, safetyFallbackAvailable } : {}),
-          events: wrapEvents(withStepPersistence({ ...withLiveTurnTelemetry(withToolDetailCapture(tui ? tui.events() : streamEvents)), onBeforeDone, onEvidence, onBeforeTools }, persistTurnTail), opik),
-
-        });
+        const runLoopWithModel = async (model: string, thinking: ThinkLevel | undefined, cacheKey: string | undefined, maxSteps = flags.maxSteps, budget?: { maxExtensions: number }) => {
+          const baseEvents = wrapEvents(withStepPersistence({ ...withLiveTurnTelemetry(withToolDetailCapture(tui ? tui.events() : streamEvents)), onBeforeDone, onEvidence, onBeforeTools }, persistTurnTail), opik);
+          const collectTrace =
+            process.env.JEO_TRACE_DISABLE !== "1" &&
+            (process.env.NODE_ENV !== "test" || process.env.JEO_TRACE_FORCE === "1");
+          const collector = collectTrace
+            ? new TraceCollector({ cwd, model, domain: "launch", prompt: userInput })
+            : null;
+          const result = await runAgentLoop(history, {
+            cwd,
+            tools,
+            maxSteps,
+            ...(budget ? { budget } : {}),
+            model,
+            maxTokens: resolveMaxOutputTokens(model, thinking),
+            reasoningEffort: thinking ? thinkingToReasoningEffort(thinking, model) : undefined,
+            signal: ac.signal,
+            sessionKey: cacheKey,
+            steer: drainSteer,
+            monitor: () => monitorRegistry.drainObservations(),
+            // Withheld when routing is off: the bail predicates only make sense paired
+            // with the reroute loop below, which `routingEnabled` also gates.
+            ...(routingEnabled ? { rateLimitFallbackAvailable, safetyFallbackAvailable } : {}),
+            events: collector ? collector.attachToEvents(baseEvents) : baseEvents,
+          });
+          if (collector) {
+            await collector.finalize(result, { persist: true }).catch(() => {});
+          }
+          return result;
+        };
         const routeFailureReason = (doneReason: unknown): string | null => {
           const message = String(doneReason ?? "");
           if (!message) return "stopped without a final answer";

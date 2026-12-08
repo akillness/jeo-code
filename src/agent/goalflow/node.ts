@@ -26,6 +26,7 @@ import {
   type AgentTurnContext,
 } from "./middleware";
 import type { Checkpointer } from "./checkpointer";
+import { TraceCollector } from "../dev/trace-collector";
 
 export const START = "__start__";
 export const END = "__end__";
@@ -188,6 +189,8 @@ export abstract class AgentBaseNode<
   readonly maxSteps?: number | ((state: S) => number | undefined);
   readonly maxHistoryTokens?: number;
   readonly tools?: Record<string, ToolHandler> | ((state: S) => Record<string, ToolHandler> | undefined);
+  readonly traceEnabled?: boolean;
+  readonly traceDomain?: string;
 
   constructor(opts: {
     id: string;
@@ -203,6 +206,8 @@ export abstract class AgentBaseNode<
     maxSteps?: number | ((state: S) => number | undefined);
     maxHistoryTokens?: number;
     tools?: Record<string, ToolHandler> | ((state: S) => Record<string, ToolHandler> | undefined);
+    traceEnabled?: boolean;
+    traceDomain?: string;
   }) {
     super({
       id: opts.id,
@@ -219,6 +224,8 @@ export abstract class AgentBaseNode<
     this.maxSteps = opts.maxSteps;
     this.maxHistoryTokens = opts.maxHistoryTokens;
     this.tools = opts.tools;
+    this.traceEnabled = opts.traceEnabled;
+    this.traceDomain = opts.traceDomain;
   }
 
   abstract buildPrompt(state: S, ctx: NodeContext<S>): string | Promise<string>;
@@ -394,6 +401,23 @@ export abstract class AgentBaseNode<
 
     const history: Message[] = [{ role: "user", content: turnCtx.prompt }];
 
+    const shouldCollectTrace =
+      this.traceEnabled === true ||
+      (this.traceEnabled !== false &&
+        process.env.JEO_TRACE_DISABLE !== "1" &&
+        (process.env.NODE_ENV !== "test" || process.env.JEO_TRACE_FORCE === "1"));
+
+    const collector = shouldCollectTrace
+      ? new TraceCollector({
+          cwd: turnCtx.cwd,
+          model: turnCtx.model,
+          domain: this.traceDomain ?? this.id,
+          prompt: turnCtx.prompt,
+        })
+      : null;
+
+    const loopEvents = collector ? collector.attachToEvents(events) : events;
+
     const loopOpts: AgentLoopOptions = {
       cwd: turnCtx.cwd,
       systemPrompt: turnCtx.systemPrompt,
@@ -402,10 +426,16 @@ export abstract class AgentBaseNode<
       maxHistoryTokens: turnCtx.maxHistoryTokens,
       tools: wrappedTools,
       signal: ctx.signal,
-      events,
+      events: loopEvents,
     };
 
     const loopResult = await this.loopRunner(history, loopOpts);
+    if (collector) {
+      const traceRecord = await collector.finalize(loopResult, { persist: true }).catch(() => null);
+      if (traceRecord) {
+        turnCtx.metadata._traceRecord = traceRecord;
+      }
+    }
 
     for (const mw of sortedMiddlewares) {
       if (mw.afterTurn) {

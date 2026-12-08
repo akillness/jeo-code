@@ -71,7 +71,7 @@ Defined in `src/agent/goalflow/`:
 - Implements tier memory: if a local backend rejects native tools (HTTP 400), it automatically falls back to GBNF/JSON schema or prose without interrupting the user.
 
 ### 2.4 Offline Harness² Evolution (`src/agent/dev/harness2-offline.ts`)
-- `TraceCollector`: Records execution events (`parse_bounce`, `tool_failure`, `verification_signal`, `demote_tier`) into `.jeo/traces/traces-YYYY-MM-DD.jsonl`.
+- `TraceCollector`: Records execution events (`parse_bounce`, `tool_failure`, `verification_signal`, `demote_tier`) into `.harness2/traces/YYYY-MM-DD.jsonl`.
 - `Propose-Probe-Compose`: Formulates dual-track rule candidates (workspace invariants and domain skills), enforces word/token budgets, and blind-selects high-performing candidates using the local Jev/Qev evaluator.
 
 ---

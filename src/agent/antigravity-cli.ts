@@ -1,11 +1,16 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream/web";
 
-const DEFAULT_TURN_TIMEOUT_MS = 5 * 60_000;
-const DEFAULT_MODEL_TIMEOUT_MS = 15_000;
-const MAX_TURN_TIMEOUT_MS = DEFAULT_TURN_TIMEOUT_MS;
-const MAX_MODEL_TIMEOUT_MS = DEFAULT_MODEL_TIMEOUT_MS;
-const MAX_STREAM_BYTES = 8 * 1024 * 1024;
+const DEFAULT_TURN_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_MODEL_TIMEOUT_MS = 30_000;
+const MAX_TURN_TIMEOUT_MS = 60 * 60_000;
+const MAX_MODEL_TIMEOUT_MS = 60_000;
+const MAX_LINE_BYTES = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES = 128 * 1024 * 1024;
 const MAX_MODEL_OUTPUT_BYTES = 256 * 1024;
+const HEARTBEAT_INTERVAL_MS = 25_000;
 const KILL_ESCALATION_MS = 250;
 
 export interface AgyModelOptions {
@@ -28,8 +33,12 @@ export interface AgyTurnOptions {
   cwd: string;
   conversationId?: string;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
+  activeToolIdleTimeoutMs?: number;
+  transcriptPath?: string;
   signal?: AbortSignal;
   mode?: "plan" | "auto" | "accept-edits";
+  dangerouslySkipPermissions?: boolean;
   executable?: string;
   onText?: (text: string) => void;
   onNotice?: (text: string) => void;
@@ -52,6 +61,7 @@ export class AgyCliError extends Error {
     readonly kind: AgyCliErrorKind,
     readonly exitCode?: number | null,
     readonly stderr?: string,
+    readonly steps?: number,
   ) {
     super(message);
     this.name = "AgyCliError";
@@ -107,6 +117,13 @@ const normalizeTimeout = (value: number | undefined, defaultMs: number, maxMs: n
   if (value === undefined) return defaultMs;
   if (!Number.isFinite(value) || value <= 0) throw new AgyCliError("Agy timeout must be a positive finite number of milliseconds.", "protocol");
   return Math.min(Math.max(1, Math.ceil(value)), maxMs);
+};
+
+const formatElapsed = (ms: number): string => {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return min > 0 ? `${min}m ${sec}s` : `${sec}s`;
 };
 
 
@@ -279,13 +296,18 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
   if (typeof options.prompt !== "string") throw new AgyCliError("Agy prompt must be a string.", "protocol");
   if (!options.cwd) throw new AgyCliError("Agy cwd is required.", "protocol");
   const timeoutMs = normalizeTimeout(options.timeoutMs, DEFAULT_TURN_TIMEOUT_MS, MAX_TURN_TIMEOUT_MS);
+  const idleTimeoutMs = options.idleTimeoutMs !== undefined ? normalizeTimeout(options.idleTimeoutMs, timeoutMs, timeoutMs) : undefined;
+  const activeToolIdleTimeoutMs = options.activeToolIdleTimeoutMs !== undefined
+    ? normalizeTimeout(options.activeToolIdleTimeoutMs, timeoutMs, timeoutMs)
+    : undefined;
   if (options.signal?.aborted) throw new AgyCliError("Agy turn was aborted before spawn.", "cancelled");
 
+  const skipPermissions = options.dangerouslySkipPermissions === true;
   const args = [
     "--input-format", "stream-json",
     "--output-format", "stream-json",
     "--model", slug,
-    "--sandbox",
+    ...(skipPermissions ? ["--dangerously-skip-permissions"] : ["--sandbox"]),
     "--print-timeout", `${timeoutMs}ms`,
   ];
   if (options.conversationId !== undefined) {
@@ -313,23 +335,86 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
   let streamedText = "";
   let streamFailed: unknown;
   let timedOut = false;
+  let idleTimedOut = false;
   let cancelled = false;
   let killed = false;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let heartbeatTimer: NodeJS.Timeout | undefined;
   let escalation: NodeJS.Timeout | undefined;
   let stdoutReader: WebStreamReader<Uint8Array> | undefined;
   let stderrReader: WebStreamReader<Uint8Array> | undefined;
+  const startedAt = Date.now();
+  let lastActivityLabel = "agy working";
+  const activeToolSteps = new Set<number>();
+  let transcriptBaseline: { mtimeMs: number; size: number } | undefined;
+  let lastIdleLimitMs = idleTimeoutMs;
+  const resolveTranscriptPath = (): string | undefined =>
+    options.transcriptPath ?? (conversationId
+      ? path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl")
+      : undefined);
+  const probeTranscriptBaseline = async (): Promise<void> => {
+    const target = resolveTranscriptPath();
+    if (!target) return;
+    try {
+      const stat = await fs.stat(target);
+      transcriptBaseline = { mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch {
+      // Transcript may not exist yet at turn start.
+    }
+  };
+  const checkTranscriptProgress = async (): Promise<boolean> => {
+    const target = resolveTranscriptPath();
+    if (!target) return false;
+    let stat: { mtimeMs: number; size: number };
+    try {
+      stat = await fs.stat(target);
+    } catch {
+      return false;
+    }
+    const progressed = (!transcriptBaseline && stat.mtimeMs >= startedAt - 1000)
+      || (transcriptBaseline !== undefined && (stat.mtimeMs > transcriptBaseline.mtimeMs || stat.size > transcriptBaseline.size));
+    if (progressed) {
+      transcriptBaseline = { mtimeMs: stat.mtimeMs, size: stat.size };
+      lastActivityLabel = "agy active (background progress)";
+      return true;
+    }
+    return false;
+  };
   const stopProcess = (): void => {
     if (killed) return;
     killed = true;
+    clearTimeout(idleTimer);
+    clearInterval(heartbeatTimer);
     void stdoutReader?.cancel().catch(() => {});
     void stderrReader?.cancel().catch(() => {});
     killProcess(proc, "SIGTERM");
     escalation = setTimeout(() => killProcess(proc, "SIGKILL"), KILL_ESCALATION_MS);
   };
-  const terminate = (reason: "timeout" | "cancelled"): void => {
+  const terminate = (reason: "timeout" | "idle_timeout" | "cancelled"): void => {
     if (reason === "timeout") timedOut = true;
+    else if (reason === "idle_timeout") idleTimedOut = true;
     else cancelled = true;
     stopProcess();
+  };
+  const resetIdleTimer = (): void => {
+    if (idleTimeoutMs === undefined || killed || cancelled || timedOut || idleTimedOut) return;
+    clearTimeout(idleTimer);
+    const effectiveIdleMs = activeToolSteps.size > 0
+      ? (activeToolIdleTimeoutMs ?? Math.min(timeoutMs, idleTimeoutMs * 3))
+      : idleTimeoutMs;
+    lastIdleLimitMs = effectiveIdleMs;
+    idleTimer = setTimeout(() => {
+      void (async () => {
+        const moved = await checkTranscriptProgress();
+        if (killed || cancelled || timedOut || idleTimedOut) return;
+        if (moved) {
+          resetIdleTimer();
+          return;
+        }
+        terminate("idle_timeout");
+      })();
+    }, effectiveIdleMs);
+    idleTimer.unref?.();
   };
   const onAbort = (): void => terminate("cancelled");
   if (options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
@@ -356,13 +441,14 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
       }
       initModel = model;
       conversationId = id;
+      void probeTranscriptBaseline();
       if (options.onConversation) await options.onConversation(id);
       return;
     }
 
     if (event.event === "step_update") {
-      if (terminal) throw new AgyCliError("Agy emitted step_update after terminal result.", "protocol", proc.exitCode, stderr);
-      if (!initModel || !conversationId) throw new AgyCliError("Agy emitted step_update before init.", "protocol", proc.exitCode, stderr);
+      if (terminal) throw new AgyCliError("Agy emitted step_update after terminal result.", "protocol", proc.exitCode, stderr, stepCount);
+      if (!initModel || !conversationId) throw new AgyCliError("Agy emitted step_update before init.", "protocol", proc.exitCode, stderr, stepCount);
       const step = asRecord(event.step_update) as StepPayload | undefined;
       if (!step || typeof step.step_index !== "number" || !Number.isInteger(step.step_index) || step.step_index < 0
         || !nonEmptyString(step.state) || !nonEmptyString(step.step_type)
@@ -371,19 +457,34 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
         || (step.permission_mode !== undefined && typeof step.permission_mode !== "string")
         || (step.tool_info !== undefined && !asRecord(step.tool_info))
         || (step.subagent_info !== undefined && !asRecord(step.subagent_info))) {
-        throw new AgyCliError("Malformed agy step_update event.", "protocol", proc.exitCode, stderr);
+        throw new AgyCliError("Malformed agy step_update event.", "protocol", proc.exitCode, stderr, stepCount);
       }
       stepCount++;
       if (step.conversation_id !== conversationId) {
-        throw new AgyCliError("Agy step_update conversation_id does not match init.", "protocol", proc.exitCode, stderr);
+        throw new AgyCliError("Agy step_update conversation_id does not match init.", "protocol", proc.exitCode, stderr, stepCount);
+      }
+      const stepState = String(step.state).toUpperCase();
+      const isToolStep = step.step_type === "tool" || step.tool_name !== undefined || step.tool_info !== undefined;
+      const hadActiveTools = activeToolSteps.size > 0;
+      if (isToolStep && (stepState === "ACTIVE" || stepState === "RUNNING" || stepState === "PENDING")) {
+        activeToolSteps.add(step.step_index);
+      } else if (stepState === "DONE" || stepState === "ERROR" || stepState === "FAILED" || stepState === "CANCELLED") {
+        activeToolSteps.delete(step.step_index);
+      }
+      if (hadActiveTools !== (activeToolSteps.size > 0)) {
+        resetIdleTimer();
       }
       const textDelta = typeof step.text_delta === "string" ? step.text_delta : undefined;
-      if (step.step_type === "agent_response" && textDelta) {
-        streamedText += textDelta;
-        options.onText?.(textDelta);
+      if (step.step_type === "agent_response") {
+        lastActivityLabel = "agy responding";
+        if (textDelta) {
+          streamedText += textDelta;
+          options.onText?.(textDelta);
+        }
       }
       if (step.step_type === "tool" || step.tool_info !== undefined || step.permission !== undefined || step.permission_mode !== undefined) {
         const notice = typeof step.tool_name === "string" ? `agy tool: ${step.tool_name}` : `agy ${String(step.step_type ?? "permission")} notice`;
+        lastActivityLabel = notice;
         options.onNotice?.(notice);
       }
       return;
@@ -405,7 +506,7 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
     const decoder = new TextDecoder();
     const consume = async (text: string): Promise<void> => {
       stdoutLine += text;
-      if (stdoutLine.length > MAX_STREAM_BYTES) throw new AgyCliError("Agy output exceeded the bounded stream limit.", "protocol", proc.exitCode, stderr);
+      if (stdoutLine.length > MAX_LINE_BYTES) throw new AgyCliError("Agy output exceeded the bounded stream limit.", "protocol", proc.exitCode, stderr);
       let newline = stdoutLine.indexOf("\n");
       while (newline >= 0) {
         const line = stdoutLine.slice(0, newline).replace(/\r$/u, "");
@@ -418,6 +519,7 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
       for (;;) {
         const part = await reader.read();
         if (part.done) break;
+        resetIdleTimer();
         stdoutBytes += part.value.byteLength;
         if (stdoutBytes > MAX_STREAM_BYTES) throw new AgyCliError("Agy output exceeded the bounded stream limit.", "protocol", proc.exitCode, stderr);
         await consume(decoder.decode(part.value, { stream: true }));
@@ -452,45 +554,61 @@ export async function runAgyTurn(options: AgyTurnOptions): Promise<AgyTurnResult
   const stderrPromise = drainStderr().catch(error => { if (!streamFailed) streamFailed = error; stopProcess(); });
   const input = `${JSON.stringify({ event: "user", message: { content: options.prompt } })}\n`;
   const timer = setTimeout(() => terminate("timeout"), timeoutMs);
+  resetIdleTimer();
+  if (options.onNotice) {
+    heartbeatTimer = setInterval(() => {
+      if (!killed && !cancelled && !timedOut && !idleTimedOut) {
+        void checkTranscriptProgress().then(moved => {
+          if (moved) resetIdleTimer();
+        });
+        options.onNotice?.(`Step ${stepCount} · ${lastActivityLabel} (${formatElapsed(Date.now() - startedAt)})`);
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    heartbeatTimer.unref?.();
+  }
   try {
     await proc.stdin.write(input);
     await proc.stdin.end();
     const exitCode = await proc.exited;
     await Promise.all([stdoutPromise, stderrPromise]);
-    if (cancelled) throw new AgyCliError("Agy turn was cancelled.", "cancelled", exitCode, stderr);
-    if (timedOut) throw new AgyCliError(`Agy turn timed out after ${timeoutMs}ms.`, "timeout", exitCode, stderr);
+    if (cancelled) throw new AgyCliError("Agy turn was cancelled.", "cancelled", exitCode, stderr, stepCount);
+    if (idleTimedOut) throw new AgyCliError(`Agy turn stalled with no output for ${lastIdleLimitMs ?? idleTimeoutMs}ms.`, "timeout", exitCode, stderr, stepCount);
+    if (timedOut) throw new AgyCliError(`Agy turn timed out after ${timeoutMs}ms.`, "timeout", exitCode, stderr, stepCount);
     if (streamFailed) throw streamFailed;
     const terminalStatus = nonEmptyString(terminal?.status)?.toUpperCase();
     if (exitCode !== 0) {
       const upstream = terminal?.error;
       const detail = nonEmptyString(upstream) ?? (stderr.trim() || `agy exited with code ${exitCode}`);
-      throw new AgyCliError(`${detail} (exit ${exitCode}).`, terminalStatus === "ERROR" ? "upstream" : "exit", exitCode, stderr);
+      throw new AgyCliError(`${detail} (exit ${exitCode}).`, terminalStatus === "ERROR" ? "upstream" : "exit", exitCode, stderr, stepCount);
     }
-    if (!initModel || !conversationId) throw new AgyCliError("Agy exited successfully without a valid init event.", "protocol", exitCode, stderr);
-    if (!terminal) throw new AgyCliError("Agy exited successfully without a terminal result event.", "protocol", exitCode, stderr);
+    if (!initModel || !conversationId) throw new AgyCliError("Agy exited successfully without a valid init event.", "protocol", exitCode, stderr, stepCount);
+    if (!terminal) throw new AgyCliError("Agy exited successfully without a terminal result event.", "protocol", exitCode, stderr, stepCount);
     const status = terminalStatus;
     const resultConversation = nonEmptyString(terminal.conversation_id);
-    if (!resultConversation || resultConversation !== conversationId) throw new AgyCliError("Agy result conversation_id does not match init.", "protocol", exitCode, stderr);
+    if (!resultConversation || resultConversation !== conversationId) throw new AgyCliError("Agy result conversation_id does not match init.", "protocol", exitCode, stderr, stepCount);
     if (status !== "SUCCESS") {
       const detail = nonEmptyString(terminal.error) ?? `Agy returned terminal status ${status ?? "unknown"}.`;
-      throw new AgyCliError(`${detail}${exitCode === 0 ? " (exit 0)." : ` (exit ${exitCode}).`}`, "upstream", exitCode, stderr);
+      throw new AgyCliError(`${detail}${exitCode === 0 ? " (exit 0)." : ` (exit ${exitCode}).`}`, "upstream", exitCode, stderr, stepCount);
     }
-    if (terminal.model !== undefined && terminal.model !== slug) throw new AgyCliError(`Agy result model mismatch: expected ${slug}, received ${String(terminal.model)}.`, "protocol", exitCode, stderr);
+    if (terminal.model !== undefined && terminal.model !== slug) throw new AgyCliError(`Agy result model mismatch: expected ${slug}, received ${String(terminal.model)}.`, "protocol", exitCode, stderr, stepCount);
     const response = typeof terminal.response === "string" ? terminal.response : undefined;
-    if (!response || !response.trim()) throw new AgyCliError("Agy returned SUCCESS with an empty response.", "protocol", exitCode, stderr);
+    if (!response || !response.trim()) throw new AgyCliError("Agy returned SUCCESS with an empty response.", "protocol", exitCode, stderr, stepCount);
     if (!streamedText && response) options.onText?.(response);
     else if (streamedText && response.startsWith(streamedText) && response.length > streamedText.length) options.onText?.(response.slice(streamedText.length));
     return { model: canonical, conversationId, response, steps: stepCount, usage: parseUsage(terminal.usage) };
   } catch (error) {
     if (!killed && proc.exitCode === null) stopProcess();
-    if (cancelled) throw new AgyCliError("Agy turn was cancelled.", "cancelled", proc.exitCode, stderr);
-    if (timedOut) throw new AgyCliError(`Agy turn timed out after ${timeoutMs}ms.`, "timeout", proc.exitCode, stderr);
+    if (cancelled) throw new AgyCliError("Agy turn was cancelled.", "cancelled", proc.exitCode, stderr, stepCount);
+    if (idleTimedOut) throw new AgyCliError(`Agy turn stalled with no output for ${lastIdleLimitMs ?? idleTimeoutMs}ms.`, "timeout", proc.exitCode, stderr, stepCount);
+    if (timedOut) throw new AgyCliError(`Agy turn timed out after ${timeoutMs}ms.`, "timeout", proc.exitCode, stderr, stepCount);
     if (error instanceof AgyCliError) throw error;
-    if (error instanceof Error && /abort|cancel/i.test(error.message)) throw new AgyCliError(error.message, "cancelled", proc.exitCode, stderr);
-    throw new AgyCliError(`Agy turn failed: ${decodeError(error)}${stderr.trim() ? ` — ${stderr.trim()}` : ""}`, "protocol", proc.exitCode, stderr);
+    if (error instanceof Error && /abort|cancel/i.test(error.message)) throw new AgyCliError(error.message, "cancelled", proc.exitCode, stderr, stepCount);
+    throw new AgyCliError(`Agy turn failed: ${decodeError(error)}${stderr.trim() ? ` — ${stderr.trim()}` : ""}`, "protocol", proc.exitCode, stderr, stepCount);
   } finally {
     if (options.signal) options.signal.removeEventListener("abort", onAbort);
     clearTimeout(timer);
+    clearTimeout(idleTimer);
+    clearInterval(heartbeatTimer);
     try { await proc.exited; } catch { /* ignore exit read failures during cleanup */ }
     clearTimeout(escalation);
     try { await stdoutReader?.cancel(); } catch { /* ignore closed reader */ }

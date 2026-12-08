@@ -8,6 +8,7 @@ type Fixture = {
   stderr?: string[];
   exitCode?: number;
   delayMs?: number;
+  preFinalPauseMs?: number;
   splitAt?: number;
   hang?: boolean;
   hangAfterOutput?: boolean;
@@ -81,6 +82,12 @@ if (scenario.spawnDescendantMs !== undefined) {
 if (scenario.readyThenHang) await keepAlive();
 
 await writeStderr(scenario.stderr);
-await writeChunks(scenario.stdout);
+if (scenario.preFinalPauseMs && scenario.stdout && scenario.stdout.length > 1) {
+  await writeChunks(scenario.stdout.slice(0, -1));
+  await pause(scenario.preFinalPauseMs);
+  await writeChunks(scenario.stdout.slice(-1));
+} else {
+  await writeChunks(scenario.stdout);
+}
 if (scenario.hangAfterOutput || scenario.hang) await keepAlive();
 process.exit(scenario.exitCode ?? 0);

@@ -1934,6 +1934,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
       const notice = (message: string): void => {
         const safe = sanitizeForTerminal(message);
         if (cliTui) cliTui.events().onNotice?.(safe);
+        else if (flags.literalWorker) process.stderr.write(`JEO_MESSENGER_ACTIVITY ${safe}\n`);
         else console.error(safe);
       };
       let hardExit = false;
@@ -1973,10 +1974,17 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         if (pre.vetoed) throw new AgyCliError(pre.error ?? "Official CLI delegation blocked by a jeo hook", "upstream", 1);
         sessionNotifyEndpoint?.sendContextUpdate("turn_start", notifyRedact ? "[redacted]" : userInput.slice(0, 200), { model: selectedModel });
         let streamed = "";
+        const parsePositiveMs = (raw: string | undefined): number | undefined => {
+          const n = Number(raw);
+          return Number.isFinite(n) && n > 0 ? Math.ceil(n) : undefined;
+        };
         activeAgyTurn = runAgySessionTurn({
           model: selectedModel, prompt: userInput, cwd, history, sessionId, images,
           signal: harness.controller.signal,
           mode: flags.modelRole === "plan" ? "plan" : undefined,
+          dangerouslySkipPermissions: process.env.JEO_AGY_DANGEROUSLY_SKIP_PERMISSIONS === "1" ? true : undefined,
+          timeoutMs: parsePositiveMs(process.env.JEO_AGY_TURN_TIMEOUT_MS) ?? (flags.literalWorker ? 30 * 60_000 : undefined),
+          idleTimeoutMs: parsePositiveMs(process.env.JEO_AGY_IDLE_TIMEOUT_MS) ?? (flags.literalWorker ? 10 * 60_000 : undefined),
           onNotice: notice,
           onText: cliTui ? text => {
             streamed += sanitizeForTerminal(text);
@@ -2003,6 +2011,18 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         cliTui?.finish(reply);
         return { done: true, steps: result.steps, reply, rendered: !!cliTui, usage, unverified: false };
       } catch (error) {
+        if (flags.literalWorker && error instanceof AgyCliError) {
+          const limitNotice = messengerLimitReply({ done: false, doneReason: error.message }, false);
+          const timeoutNotice = error.kind === "timeout"
+            ? "The agy turn timed out before returning a final reply. Any background task it started may still be running; send a follow-up message to check status or continue."
+            : undefined;
+          const agyNotice = limitNotice ?? timeoutNotice;
+          if (agyNotice) {
+            const detail = sanitizeForTerminal(error.message).slice(0, 300);
+            if (detail) process.stderr.write(`JEO_MESSENGER_ERROR_DETAIL ${detail}\n`);
+            return { done: false, steps: error.steps ?? 0, reply: "", rendered: false, usage: "", unverified: false, limitReply: agyNotice };
+          }
+        }
         if (oneShot) {
           process.exitCode = error instanceof AgyCliError
             ? (error.kind === "cancelled" ? 130 : Math.max(1, error.exitCode ?? 1))
@@ -3504,7 +3524,9 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
               // message after the reset continues this conversation instead of a restarted one.
               else if (limitReply) console.log(`JEO_MESSENGER_LIMIT ${JSON.stringify(limitReply)}`);
               else throw new Error("Messenger agent turn did not complete");
-            } catch {
+            } catch (error) {
+              const detail = sanitizeForTerminal(error instanceof Error ? error.message : String(error)).slice(0, 300);
+              if (detail) process.stderr.write(`JEO_MESSENGER_ERROR_DETAIL ${detail}\n`);
               console.log("JEO_MESSENGER_ERROR");
               break;
             }

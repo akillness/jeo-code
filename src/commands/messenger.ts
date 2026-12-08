@@ -142,6 +142,77 @@ export function createMessengerCliReply(
 		}
 	}
 	let sessionDirReady: Promise<void> | undefined;
+	const AGY_MODEL_CACHE_TTL_MS = 15 * 60_000;
+	const AGY_MODEL_STALE_FALLBACK_MS = 60 * 60_000;
+	const agyModelCache = new Map<string, { model: string; expiresAt: number; staleUntil: number }>();
+	const agyModelInflight = new Map<string, Promise<string>>();
+
+	const resolveDiscordModelForTurn = async (explicit: string | undefined, signal: AbortSignal): Promise<string> => {
+		if (selectModel !== selectDiscordModel || !explicit?.startsWith("agy/")) {
+			return await selectModel(explicit, { signal });
+		}
+		const now = Date.now();
+		const cached = agyModelCache.get(explicit);
+		if (cached && now < cached.expiresAt) return cached.model;
+
+		let inflightDiscovery = agyModelInflight.get(explicit);
+		if (!inflightDiscovery) {
+			inflightDiscovery = (async () => {
+				try {
+					const resolved = await selectModel(explicit, { signal: lifetime.signal });
+					const resolvedAt = Date.now();
+					agyModelCache.set(explicit, {
+						model: resolved,
+						expiresAt: resolvedAt + AGY_MODEL_CACHE_TTL_MS,
+						staleUntil: resolvedAt + AGY_MODEL_STALE_FALLBACK_MS,
+					});
+					return resolved;
+				} finally {
+					if (agyModelInflight.get(explicit) === inflightDiscovery) {
+						agyModelInflight.delete(explicit);
+					}
+				}
+			})();
+			agyModelInflight.set(explicit, inflightDiscovery);
+		}
+
+		try {
+			return await Promise.race([
+				inflightDiscovery,
+				new Promise<never>((_resolve, reject) => {
+					if (signal.aborted) {
+						reject(signal.reason ?? new Error("Messenger request aborted"));
+						return;
+					}
+					const onAbort = () => reject(signal.reason ?? new Error("Messenger request aborted"));
+					signal.addEventListener("abort", onAbort, { once: true });
+					void inflightDiscovery!.finally(() => signal.removeEventListener("abort", onAbort));
+				}),
+			]);
+		} catch (error) {
+			if (!signal.aborted) {
+				const latestCached = agyModelCache.get(explicit);
+				if (latestCached && Date.now() < latestCached.staleUntil) {
+					options.log?.(`discord agy model discovery failed; using cached ${latestCached.model}`);
+					return latestCached.model;
+				}
+				if (
+					error instanceof Error &&
+					Boolean(Bun.which("agy")) &&
+					!/is not available for agy|unauthenticated|unauthorized|401|403|login required/i.test(error.message) &&
+					/timed out|unavailable|502|503|504|econnreset|etimedout|socket|network|broken pipe/i.test(error.message)
+				) {
+					options.log?.(`discord agy model discovery failed transiently (${error.message}); proceeding with explicit configured model ${explicit}`);
+					return explicit;
+				}
+			}
+			throw error;
+		}
+	};
+
+	if (selectModel === selectDiscordModel && config.platforms.discord?.model?.startsWith("agy/")) {
+		void resolveDiscordModelForTurn(config.platforms.discord.model, lifetime.signal).catch(() => {});
+	}
 
 	const runReply: MessengerReply = async (message, signal, onActivity) => {
 		signal = AbortSignal.any([signal, lifetime.signal]);
@@ -166,9 +237,17 @@ export function createMessengerCliReply(
 						images: undefined,
 					};
 		const platformConfig = config.platforms[message.platform];
-		const model = message.platform === "discord" ? await selectModel(platformConfig?.model, { signal }) : platformConfig?.model;
+		const model = message.platform === "discord" ? await resolveDiscordModelForTurn(platformConfig?.model, signal) : platformConfig?.model;
 		const modelFlags = model ? ["--model", model] : [];
-		const command = [executable, ...(sourceEntry ? ["--no-env-file", sourceEntry] : []), "launch", "--print", "--no-tui", "--literal-worker", ...toolFlags, ...modelFlags, "--resume", id, "--", "worker"];
+		const isAgyModel = Boolean(model?.startsWith("agy/"));
+		const command = [
+			executable,
+			...(sourceEntry ? ["--no-env-file", sourceEntry] : []),
+			"launch", "--print", "--no-tui", "--literal-worker",
+			...(isAgyModel ? [] : toolFlags),
+			...modelFlags,
+			"--resume", id, "--", "worker",
+		];
 
 		const env: Record<string, string> = {};
 		for (const [name, value] of Object.entries(process.env)) {
@@ -176,7 +255,7 @@ export function createMessengerCliReply(
 		}
 		for (const name of secretNames) env[name] = "";
 		env.JEO_SESSION_DIR = sessionDir;
-		if (platformConfig?.usageFallbackModel) {
+		if (platformConfig?.usageFallbackModel && !isAgyModel) {
 			if (message.platform !== "discord") env.JEO_MESSENGER_USAGE_FALLBACK_MODEL = platformConfig.usageFallbackModel;
 			else {
 				try { env.JEO_MESSENGER_USAGE_FALLBACK_MODEL = await selectModel(platformConfig.usageFallbackModel, { signal }); }
@@ -271,7 +350,7 @@ export async function runMessengerCommand(args: string[]): Promise<void> {
 	process.once("SIGINT", stop); process.once("SIGTERM", stop);
 	const log = (line: string): void => { process.stderr.write(`[jeo messenger ${new Date().toISOString()}] ${line}\n`); };
 	const reply = createMessengerCliReply(config, undefined, undefined, { log });
-	if (config.platforms.discord) adapters.push(createDiscordAdapter(config.platforms.discord));
+	if (config.platforms.discord) adapters.push(createDiscordAdapter(config.platforms.discord, process.env, { onError: line => log(line) }));
 	if (config.platforms.telegram) adapters.push(createTelegramAdapter(config.platforms.telegram));
 	if (config.platforms.slack) adapters.push(createSlackAdapter(config.platforms.slack));
 	const onRequestError: NonNullable<MessengerGatewayOptions["onRequestError"]> = (message, error, stage) =>

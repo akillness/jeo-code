@@ -128,6 +128,18 @@ export function friendlyProviderError(err: unknown): string {
       : "";
     return `Rate limited by ${provider} (HTTP 429).${retry} Auto-retry cannot clear this window right now — slow your request rate, wait for the reset, or switch model with /model (a local ollama model never rate-limits).`;
   }
+  // Google Cloud Code Assist answers 403 PERMISSION_DENIED / VALIDATION_REQUIRED ("Verify your
+  // account to continue.") when the account needs a one-time browser check. Re-logging in does
+  // not clear it, so the generic credential hint below would send the user in circles: name the
+  // real action and surface the provider's own verification link.
+  if (/verify your account|VALIDATION_REQUIRED/i.test(msg)) {
+    const rawUrl = /"validation_url"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(msg)?.[1];
+    let url: string | undefined;
+    if (rawUrl) {
+      try { url = JSON.parse(`"${rawUrl}"`) as string; } catch { url = rawUrl; }
+    }
+    return `${provider} requires account verification before it will answer (HTTP 403 VALIDATION_REQUIRED).${url ? ` Open ${url} to verify the account, then retry.` : " Complete the verification the provider asks for in a browser, then retry."} Re-running 'jeo auth login' does not clear this.`;
+  }
   const credentialStatus = status ?? Number(/\b(401|403)\b/.exec(msg)?.[1]);
   if (credentialStatus === 401 || credentialStatus === 403) {
     const authProvider = authProviderForLabel(provider);

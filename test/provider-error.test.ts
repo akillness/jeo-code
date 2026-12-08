@@ -216,3 +216,14 @@ test("friendlyProviderError: unknown auth labels do not echo credential-looking 
   expect(out).not.toContain("sk-secret");
   expect(out).not.toContain("/provider login");
 });
+
+test("friendlyProviderError: Antigravity 403 VALIDATION_REQUIRED names the verification link, not a re-login", () => {
+  const raw = `Antigravity request failed (HTTP 403): {"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/v3/signin/continue?plt=abc\\u0026sarp=1"}}]}}`;
+  const msg = friendlyProviderError(new Error(raw));
+  expect(msg).toContain("Antigravity requires account verification");
+  expect(msg).toContain("https://accounts.google.com/v3/signin/continue?plt=abc&sarp=1");
+  expect(msg).not.toContain("rejected the credential");
+  const noUrl = friendlyProviderError(new Error("Antigravity request failed (HTTP 403): Verify your account to continue."));
+  expect(noUrl).toContain("requires account verification");
+  expect(noUrl).not.toContain("Open ");
+});

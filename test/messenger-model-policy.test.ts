@@ -56,6 +56,24 @@ describe("messenger model policy", () => {
     expect(messengerLimitReply({ ...quota, stopClass: "repeat" }, false)).toBeUndefined();
     expect(messengerLimitReply({ ...quota, completionRejected: true }, false)).toBeUndefined();
   });
+  test("treats a provider account-verification block like a limit instead of a dead worker", () => {
+    const raw = `Antigravity request failed (HTTP 403): {"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/v3/signin/continue?plt=abc\\u0026sarp=1"}}]}}`;
+    const friendly = friendlyProviderError(new Error(raw));
+    for (const reason of [raw, friendly]) {
+      expect(messengerUsageFallback("flash", "pro", failure(reason))).toBe("flash");
+      expect(messengerUsageFallback("pro", "pro", failure(reason))).toBeUndefined();
+      expect(messengerUsageFallback(undefined, "pro", failure(reason))).toBeUndefined();
+    }
+    const reply = messengerLimitReply(failure(friendly), false)!;
+    expect(reply).toContain("https://accounts.google.com/v3/signin/continue?plt=abc&sarp=1");
+    expect(reply).toContain("usageFallbackModel");
+    expect(reply).not.toContain("jeo auth");
+    expect(messengerLimitReply(failure(friendly), true)).not.toContain("usageFallbackModel");
+    expect(messengerLimitReply(failure("Verify your account to continue."), true)).toContain("account verification");
+    // A plain credential rejection is still not a verification block.
+    expect(messengerUsageFallback("flash", "pro", failure("Error: OpenAI rejected the credential (HTTP 403)."))).toBeUndefined();
+    expect(messengerLimitReply(failure("Error: OpenAI rejected the credential (HTTP 403)."), true)).toBeUndefined();
+  });
   test("accepts model policy only on Discord and requires a primary model", () => {
     const discord = { allowedUserIds: ["1"], model: "gemini", usageFallbackModel: "terra" };
     expect(parseMessengerConfig({ platforms: { discord } }, ".").platforms.discord?.usageFallbackModel).toBe("terra");

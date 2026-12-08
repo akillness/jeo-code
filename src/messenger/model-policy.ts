@@ -6,6 +6,13 @@ function stoppedOnUsageLimit(reason: string): boolean {
 	return isUsageLimitError(reason) || /usage\/quota limit reached/i.test(reason);
 }
 
+/** True when the provider blocked the account pending a one-time verification (Google Cloud Code
+ *  Assist 403 VALIDATION_REQUIRED). No retry or re-login clears it, so it is handled like a limit:
+ *  fall back to another model, otherwise tell the chat user what is blocking the request. */
+function stoppedOnAccountVerification(reason: string): boolean {
+	return /requires account verification|verify your account|VALIDATION_REQUIRED/i.test(reason);
+}
+
 /** Switch a messenger worker to its usage-fallback model when the primary model hits a persistent
  *  usage/quota limit, at ANY step of the turn. The rerun continues from the shared history, so a
  *  step that already ran its tools is never replayed: the provider error is raised by the model
@@ -13,7 +20,8 @@ function stoppedOnUsageLimit(reason: string): boolean {
  *  mid-turn kill the worker and surface the generic "request could not be completed" reply. */
 export function messengerUsageFallback(fallback: string | undefined, current: string, result: { done: boolean; steps: number; stopClass?: unknown; doneReason?: string }): string | undefined {
 	if (!fallback || fallback === current || result.done || result.stopClass) return undefined;
-	return stoppedOnUsageLimit(result.doneReason ?? "") ? fallback : undefined;
+	const reason = result.doneReason ?? "";
+	return stoppedOnUsageLimit(reason) || stoppedOnAccountVerification(reason) ? fallback : undefined;
 }
 
 /** The reply a messenger user gets when a turn stopped on a provider rate/usage limit that no fallback
@@ -27,6 +35,11 @@ export function messengerLimitReply(result: { done: boolean; stopClass?: unknown
 	if (stoppedOnUsageLimit(reason)) {
 		const operatorHint = fallbackConfigured ? "" : " The operator can set usageFallbackModel so the messenger service switches models instead of stopping.";
 		return `The model's usage limit was reached, so this request stopped before it finished. Try again once the limit resets.${operatorHint}`;
+	}
+	if (stoppedOnAccountVerification(reason)) {
+		const url = /https:\/\/[^\s"'<>)]+/.exec(reason)?.[0];
+		const operatorHint = fallbackConfigured ? "" : " The operator can set usageFallbackModel to a model on another provider so the messenger service keeps answering meanwhile.";
+		return `The model provider needs the account verified before it will answer, so this request stopped before it finished.${url ? ` Open ${url} to verify the account, then try again.` : " Complete the provider's account verification, then try again."}${operatorHint}`;
 	}
 	if (!isRateLimitError(new Error(reason))) return undefined;
 	const wait = /retry after ([^.]+)\./i.exec(reason)?.[1];

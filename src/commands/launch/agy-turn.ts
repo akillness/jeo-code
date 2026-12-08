@@ -8,15 +8,49 @@ export interface AgySessionTurnOptions extends Omit<AgyTurnOptions, "conversatio
   images?: ImageAttachment[];
 }
 
+export function isTransientZeroStepAgyError(error: unknown): boolean {
+  if (!(error instanceof AgyCliError)) return false;
+  if (error.kind !== "upstream" && error.kind !== "exit") return false;
+  if ((error.steps ?? 0) !== 0) return false;
+  const msg = error.message;
+  if (/quota|resource_exhausted|429|401|403|unauthorized|permission_denied|validation_required|verify your account|unauthenticated/i.test(msg)) {
+    return false;
+  }
+  return /NOT_FOUND|code 404|Requested entity was not found|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|500|502|503|504|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket|connection reset/i.test(msg);
+}
+
+async function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new AgyCliError("Official CLI turn cancelled", "cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** An explicit full-agent turn: no raw-model loop, credential fallback, or tool replay. */
 export async function runAgySessionTurn(options: AgySessionTurnOptions, deps: {
   loadSession?: typeof loadSession;
   appendMessage?: typeof appendMessage;
   appendAgySession?: typeof appendAgySession;
   runAgyTurn?: typeof runAgyTurn;
+  retryDelayMs?: number;
 } = {}): Promise<AgyTurnResult> {
   const { history, sessionId, images, ...turn } = options;
-  const { loadSession: load = loadSession, appendMessage: append = appendMessage, appendAgySession: appendAgy = appendAgySession, runAgyTurn: run = runAgyTurn } = deps;
+  const {
+    loadSession: load = loadSession,
+    appendMessage: append = appendMessage,
+    appendAgySession: appendAgy = appendAgySession,
+    runAgyTurn: run = runAgyTurn,
+    retryDelayMs = 1_500,
+  } = deps;
   if (images?.length) throw new Error("Image attachments are not supported by the official agy bridge");
   if (turn.signal?.aborted) throw new AgyCliError("Official CLI turn cancelled", "cancelled");
 
@@ -43,17 +77,30 @@ export async function runAgySessionTurn(options: AgySessionTurnOptions, deps: {
   if (sessionId) await append(sessionId, user, turn.cwd);
   turn.signal?.throwIfAborted();
   history.push(user);
-  const result = await run({
-    ...turn,
-    prompt,
-    conversationId,
-    onConversation: async id => {
-      turn.signal?.throwIfAborted();
-      conversationId = id;
-      if (sessionId) await appendAgy(sessionId, { conversationId: id, messageCount: previousCount + 1 }, turn.cwd);
-      turn.signal?.throwIfAborted();
-    },
-  });
+  let result: AgyTurnResult;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      result = await run({
+        ...turn,
+        prompt,
+        conversationId,
+        onConversation: async id => {
+          turn.signal?.throwIfAborted();
+          conversationId = id;
+          if (sessionId) await appendAgy(sessionId, { conversationId: id, messageCount: previousCount + 1 }, turn.cwd);
+          turn.signal?.throwIfAborted();
+        },
+      });
+      break;
+    } catch (error) {
+      if (attempt === 0 && !turn.signal?.aborted && isTransientZeroStepAgyError(error)) {
+        turn.onNotice?.("agy transient upstream error before any step; retrying once...");
+        await waitAbortable(retryDelayMs, turn.signal);
+        continue;
+      }
+      throw error;
+    }
+  }
   turn.signal?.throwIfAborted();
 
   const assistant: Message = { role: "assistant", content: result.response };

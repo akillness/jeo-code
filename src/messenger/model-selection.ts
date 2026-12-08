@@ -44,7 +44,7 @@ async function selectDiscordModelFromCatalog(
   });
   const keylessAllowed = !!requested && (provider === "ollama" || provider === "lmstudio" || (provider === "openai" && !!config.openaiBaseUrl) || !!configuredCustom);
   if (!result.ok || result.fallback || result.source === "none" || (result.source === "keyless" && !keylessAllowed) || !result.models.length) {
-    throw new Error(`Discord cannot verify available models for ${provider}; check login and live model discovery`);
+    throw new Error(`Discord cannot verify available models for ${provider}; check login and live model discovery${result.error ? `: ${result.error}` : ""}`);
   }
   const canonical = (model: string) => qualifyModelId(model, provider);
   const verified = async (model: string): Promise<string> => {

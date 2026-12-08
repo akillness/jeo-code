@@ -652,9 +652,11 @@ export async function listProviderModels(
     // `preferOAuth` (post-login report only) skips this swap so the report
     // reflects the freshly stored OAuth credential, not an unrelated key.
     // `codexCatalog` implies the same (plus base-URL immunity above).
-    if (provider !== "antigravity" && cred.kind === "oauth" && config.providers?.[prov] && !opts.preferOAuth && !forceCodexCatalog) {
-      // An API key is the broader, documented path — prefer it for live discovery.
-      cred = { kind: "api_key", provider: prov, token: config.providers[prov]! };
+    const cfgKey = typeof config.providers?.[prov] === "string" ? config.providers[prov]!.trim() : "";
+    if (provider !== "antigravity" && cfgKey && !opts.preferOAuth && !forceCodexCatalog) {
+      // An API key is the broader, documented path — prefer it for live discovery
+      // (also covers unsaved/rotated in-memory keys passed via opts.config during jeo setup).
+      cred = { kind: "api_key", provider: prov, token: cfgKey };
       source = "api_key";
     }
     if (provider === "openai" && baseUrl && cred.kind === "oauth" && !forceCodexCatalog) {

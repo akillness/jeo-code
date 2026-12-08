@@ -6,6 +6,7 @@ import { readGlobalConfig, type StoredOAuth } from "../agent/state";
 import { jeoEnv } from "../util/env";
 import { listProviderModels } from "../ai/model-discovery";
 import { writeModelCache } from "../ai/model-cache";
+import { pickMidTierModelFromList } from "../ai/mid-tier";
 import { isPerplexityJweToken, verifyPerplexitySessionToken } from "../auth/flows/perplexity";
 import {
   OAUTH_FLOWS,
@@ -161,22 +162,31 @@ async function runAuthLogin(rest: string[]): Promise<void> {
   }
 }
 
-const LIVE_MODEL_REPORT_PROVIDERS = new Set<AuthProvider>(["openai", "anthropic", "antigravity", "kimi"]);
+const LIVE_MODEL_REPORT_PROVIDERS = new Set<AuthProvider>(["openai", "anthropic", "gemini", "antigravity", "kimi"]);
 
 async function reportLiveModels(provider: AuthProvider): Promise<void> {
+  // Gemini OAuth authenticates Antigravity Cloud Code Assist rather than public generativelanguage.
+  const targetProvider: AuthProvider = provider === "gemini" ? "antigravity" : provider;
   try {
     const result = await listProviderModels(
-      provider,
-      provider === "openai" ? { preferOAuth: true, codexCatalog: true } : { preferOAuth: true },
+      targetProvider,
+      targetProvider === "openai" ? { preferOAuth: true, codexCatalog: true } : { preferOAuth: true },
     );
     if (result.ok) {
       await writeModelCache([result]);
-      console.log(`Live ${provider} models (${result.models.length}): ${result.models.join(", ")}`);
+      console.log(`Live ${targetProvider} models (${result.models.length}): ${result.models.join(", ")}`);
+      if (result.models.length > 0) {
+        const suggested = pickMidTierModelFromList(result.models, {
+          provider: targetProvider,
+          displayNames: result.displayNames,
+        });
+        if (suggested) console.log(`Suggested default (mid-tier): ${suggested}`);
+      }
     } else {
-      console.log(`[WARN] Could not verify live ${provider} models: ${result.error ?? "unknown error"} (non-fatal — login succeeded).`);
+      console.log(`[WARN] Could not verify live ${targetProvider} models: ${result.error ?? "unknown error"} (non-fatal — login succeeded).`);
     }
   } catch (err) {
-    console.log(`[WARN] Could not verify live ${provider} models: ${(err as Error).message} (non-fatal — login succeeded).`);
+    console.log(`[WARN] Could not verify live ${targetProvider} models: ${(err as Error).message} (non-fatal — login succeeded).`);
   }
 }
 

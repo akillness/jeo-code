@@ -669,11 +669,11 @@ Publishing uses **npm trusted publishing (OIDC)** — there is no `NPM_TOKEN` se
 ## Changelog
 
 <!-- CHANGELOG:START (auto-generated from CHANGELOG.md — run `bun run changelog:sync`) -->
+- **[1.0.21]** (2026-12-09) — Select default mid-tier models dynamically from authenticated and live-discovered provider catalogs instead of hardcoded tables, and harden Antigravity CLI (`agy`) worker error/timeout handling.
 - **[1.0.20]** (2026-12-08) — Add compounding API agent self-improvement: full GoalFlow/API harness parity, structured 5-slot briefs, `.jeo/taste.md` with two-stage Jev/cross-lab editor critique, binary PASS/FAIL eval ratchets with holdout/cost gates, and nightly `jeo dream` proposals with 10-streak trust promotion.
 - **[1.0.19]** (2026-12-03) — Deliver verified Discord images and multi-source media to models over `jeo messenger` (`--literal-worker`) and `/discord live` without requiring `artifactDir`, and deduplicate identical project/`~/.agents` rule files.
 - **[1.0.18]** (2026-12-02) — Deliver verified Discord images and multi-source media (attachments, embeds, stickers, replies, forwards) to models over `/discord control on`, and skip nested skill/mex `AGENTS.md` files during context discovery.
 - **[1.0.17]** (2026-12-02) — Remove multi-account OAuth/API-key login pooling in favor of one login per provider, and allow Discord `usageFallbackModel` fallback at any turn step with readable provider-limit replies.
-- **[1.0.16]** (2026-11-28) — OAuth pool wrap-around refreshes all accounts from index 0 for reuse after full pool exhaustion, with skew-aware proactive refresh and transient sibling fallback.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 <!-- CHANGELOG:END -->

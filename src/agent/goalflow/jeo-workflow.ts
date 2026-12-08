@@ -36,6 +36,7 @@ import {
 import type { EvalLlmCall } from "../self-improve/eval";
 import type { Message } from "../loop";
 import { readWorkflowState } from "../state";
+import { resolveAuthenticatedDefaultModel } from "../session-model";
 import { runDeepInterviewEngine } from "../../commands/deep-interview";
 import { runRalplanEngine } from "../../commands/ralplan";
 import { approvePlan } from "../../commands/approve";
@@ -293,7 +294,21 @@ function defaultRunners(): Required<Omit<JeoWorkflowRunners, "codingLoop">> & {
         reason: res.reason ?? lines.join("\n"),
       };
     },
-    codingLoop: runAgentLoop,
+    codingLoop: async (history, loopOpts) => {
+      if (loopOpts.model) {
+        return runAgentLoop(history, loopOpts);
+      }
+      let resolvedModel: string | undefined;
+      try {
+        resolvedModel = await resolveAuthenticatedDefaultModel();
+      } catch {
+        resolvedModel = undefined;
+      }
+      return runAgentLoop(history, {
+        ...loopOpts,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+      });
+    },
   };
 }
 

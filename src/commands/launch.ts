@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { createApproveTool, APPROVE_TOOL_PROTOCOL_LINE } from "../agent/approve-tool";
 import { jeoEnv } from "../util/env";
 import { readGlobalConfig, saveConfigPatch, resolveWikiRoot, globalConfigPath, type Config } from "../agent/state";
-import { describeModel, describeAllProviders, describeSearchProviders, describeProvider, resolveProvider, thinkingMaxTokens, resolveMaxOutputTokens, thinkingToReasoningEffort, discoverModels, flattenModels, resolveSelection, catalogMetadata, catalogByProvider, liveProviderCatalogModels, resolveRoleModel, CODEX_MODELS, qualifyModelId, isLocalProviderReachable, supportedThinkingLevels, clampThinkingLevel, type ProviderModelsResult, type PickEntry, type ProviderName, type ModelRole, type ThinkLevel } from "../ai";
+import { describeModel, describeAllProviders, describeSearchProviders, describeProvider, resolveProvider, thinkingMaxTokens, resolveMaxOutputTokens, thinkingToReasoningEffort, discoverModels, flattenModels, resolveSelection, catalogMetadata, catalogByProvider, liveProviderCatalogModels, resolveRoleModel, CODEX_MODELS, qualifyModelId, isLocalProviderReachable, supportedThinkingLevels, clampThinkingLevel, pickMidTierModelFromList, selectProviderMidTierModel, type ProviderModelsResult, type PickEntry, type ProviderName, type ModelRole, type ThinkLevel } from "../ai";
 import { openaiCompatDef, SUBSCRIPTION_PROVIDER_NAMES } from "../ai/providers/openai-compatible-catalog";
 import { sanitizeForTerminal } from "../tui/components/code-view";
 
@@ -282,9 +282,14 @@ export function normalizeSlashAlias(input: string): string {
 // won the race first) — a unique object identity so it can never collide with
 // real user input, however unlikely a matching string would be.
 const REMOTE_ABORT_SENTINEL = Symbol("remote-abort");
-const STATIC_PROVIDER_DEFAULT: Partial<Record<ProviderName, string>> = { anthropic: "sonnet", openai: "gpt-5.5", gemini: "flash", antigravity: "antigravity/gemini-3-pro-high", ollama: "fast", lmstudio: "lmstudio/local-model", xai: "grok-4.3", kimi: "kimi-k2-0711-preview" };
-function providerDefaultModel(p: ProviderName): string {
-  return openaiCompatDef(p)?.defaultModel ?? STATIC_PROVIDER_DEFAULT[p] ?? "";
+function providerDefaultModel(p: ProviderName, cfg?: Config, live?: ProviderModelsResult[]): string {
+  if (cfg) {
+    const authed = selectProviderMidTierModel(p, { config: cfg, liveModels: live, requireAuth: true });
+    if (authed) return authed;
+  }
+  if (p === "antigravity" || p === "agy") return "";
+  return selectProviderMidTierModel(p, { config: cfg, liveModels: live, requireAuth: false })
+    ?? (p === "lmstudio" ? "lmstudio/local-model" : "");
 }
 
 /**
@@ -535,13 +540,18 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   let providerChecked = false;
   let initialSessionModel =
     flags.model ??
-    (flags.modelRole ? resolveRoleModel(flags.modelRole, cfg) : flags.provider ? providerDefaultModel(flags.provider) : undefined);
+    (flags.modelRole
+      ? resolveRoleModel(flags.modelRole, cfg)
+      : flags.provider
+        ? providerDefaultModel(flags.provider, cfg) || undefined
+        : undefined);
 
   if (flags.tmux) {
     if (!process.env.TMUX && jeoEnv("TMUX_LAUNCHED") !== "1") {
       // Outer `--tmux` wrapper: validate explicit --provider mismatch before touching tmux,
       // while avoiding live model catalog rehydration, default-model probing, or heavy session modules.
-      if (flags.provider) {
+      const tmuxBin = Bun.which("tmux");
+      if (flags.provider && tmuxBin) {
         if (flags.provider === "agy" && !flags.model && !flags.modelRole) {
           // Dynamic import avoids loading model-discovery on non-agy outer --tmux launches.
           const { listProviderModels } = await import("../ai/model-discovery");
@@ -551,7 +561,9 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             process.exitCode = 1;
             return;
           }
-          initialSessionModel = available.models[0];
+          initialSessionModel =
+            pickMidTierModelFromList(available.models, { provider: "agy", displayNames: available.displayNames }) ??
+            available.models[0];
         }
         if (initialSessionModel) {
           const { provider } = await describeModel(initialSessionModel);
@@ -562,7 +574,6 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         }
         providerChecked = true;
       }
-      const tmuxBin = Bun.which("tmux");
       if (tmuxBin) {
         let tmuxBranch = "";
         try {
@@ -1036,14 +1047,36 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   // a later disk restore cannot overwrite fresher results from this launch.
   await rehydrateLiveModels().catch(() => null);
   if (!providerChecked) {
-    if (flags.provider === "agy" && !flags.model && !flags.modelRole) {
-      const available = await listProviderModels("agy", { config: cfg });
-      if (!available.ok || !available.models.length) {
-        console.error(sanitizeForTerminal(`error: ${available.error ?? "the official agy CLI returned no available models"}`));
-        process.exitCode = 1;
-        return;
+    if (flags.provider && !flags.model && !flags.modelRole) {
+      if (flags.provider === "agy") {
+        const available = await listProviderModels("agy", { config: cfg });
+        if (!available.ok || !available.models.length) {
+          console.error(sanitizeForTerminal(`error: ${available.error ?? "the official agy CLI returned no available models"}`));
+          process.exitCode = 1;
+          return;
+        }
+        initialSessionModel =
+          pickMidTierModelFromList(available.models, { provider: "agy", displayNames: available.displayNames }) ??
+          available.models[0];
+      } else {
+        let picked = selectProviderMidTierModel(flags.provider, { config: cfg, requireAuth: true });
+        if (!liveProviderCatalogModels(cfg).some(m => m.provider === flags.provider)) {
+          const available = await listProviderModels(flags.provider, { config: cfg, timeoutMs: 3000 }).catch(() => null);
+          if (available?.ok && available.models.length > 0) {
+            picked =
+              pickMidTierModelFromList(available.models, {
+                provider: flags.provider,
+                displayNames: available.displayNames,
+              }) ?? picked;
+          }
+        }
+        const forbidStaticFallback =
+          flags.provider === "antigravity" || (flags.provider === "openai" && !!cfg.openaiBaseUrl);
+        initialSessionModel =
+          picked ||
+          (forbidStaticFallback ? undefined : selectProviderMidTierModel(flags.provider, { config: cfg, requireAuth: false })) ||
+          initialSessionModel;
       }
-      initialSessionModel = available.models[0];
     }
     if (flags.provider && initialSessionModel) {
       const { provider } = await describeModel(initialSessionModel);

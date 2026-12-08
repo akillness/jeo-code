@@ -1,4 +1,7 @@
 import { qualifyModelId } from "../ai/model-manager";
+import { listProviderModels } from "../ai/model-discovery";
+import { writeModelCache } from "../ai/model-cache";
+import { pickMidTierModelFromList, selectProviderMidTierModel } from "../ai/mid-tier";
 import type { ProviderName } from "../ai/types";
 import { createInterface } from "node:readline/promises";
 import { saveGlobalConfig, readGlobalConfig, readRawGlobalConfig, type Config } from "../agent/state";
@@ -27,12 +30,7 @@ function reportModelChoice(r: { warning?: string; suggestions: string[] }): void
 
 type ProviderChoice = "anthropic" | "openai" | "gemini" | "antigravity" | "kimi" | "ollama" | "lmstudio" | "openai-compatible" | "perplexity";
 
-const DEFAULT_MODELS: Record<Exclude<ProviderChoice, "perplexity">, string> = {
-  anthropic: "claude-sonnet-4-6",
-  openai: "gpt-4o",
-  gemini: "gemini-2.0-flash",
-  antigravity: "antigravity/gemini-3-flash",
-  kimi: "kimi-k2.5",
+const LOCAL_FALLBACK_MODELS: Record<"ollama" | "lmstudio" | "openai-compatible", string> = {
   ollama: "ollama/llama3.1:8b",
   lmstudio: "lmstudio/local-model",
   "openai-compatible": "openai/local-model",
@@ -168,18 +166,56 @@ export async function runSetupCommand(): Promise<void> {
         if (key.trim()) next.providers[choice] = key.trim();
       }
     }
+    const choseOAuth = authMode !== "k";
     if (choice === "perplexity") {
       console.log("\nPerplexity configured — web_search will prioritize Perplexity automatically.");
     } else {
-      const openAiCodexOnly = choice === "openai" && hasOAuthConfigured(next.oauth.openai) && !next.providers.openai;
-      const recommended = recommendedModelsFor(choice, 5, { codex: openAiCodexOnly });
-      const fallbackModel = recommended[0]?.split(" ")[0] ?? DEFAULT_MODELS[choice];
-      console.log(`\nRecommended ${choice}${openAiCodexOnly ? " Codex OAuth" : ""} models:`);
-      for (const m of recommended) console.log(`  - ${m}`);
-      const dm = await rl.question(`Default model for ${choice} [${fallbackModel}]: `);
+      // Gemini OAuth authenticates Antigravity Cloud Code Assist rather than public generativelanguage.
+      const probeProvider: ProviderName =
+        choice === "gemini" && choseOAuth && !next.providers.gemini
+          ? "antigravity"
+          : (choice as ProviderName);
+      const openAiCodexOnly =
+        probeProvider === "openai" && hasOAuthConfigured(next.oauth.openai) && !next.providers.openai;
+      const preferOAuth =
+        choseOAuth && hasOAuthConfigured(next.oauth[choice] ?? (probeProvider === "antigravity" ? next.oauth.gemini : undefined));
+      console.log(`\nProbing authenticated ${probeProvider}${openAiCodexOnly ? " Codex OAuth" : ""} models …`);
+      const live = await listProviderModels(probeProvider, {
+        config: next,
+        preferOAuth,
+        codexCatalog: openAiCodexOnly,
+        timeoutMs: 4000,
+      }).catch(() => null);
+
+      let fallbackModel: string;
+      if (live?.ok && live.models.length > 0) {
+        await writeModelCache([live]).catch(() => {});
+        fallbackModel =
+          pickMidTierModelFromList(live.models, {
+            provider: probeProvider,
+            displayNames: live.displayNames,
+          }) ?? qualifyModelId(live.models[0]!, probeProvider);
+        console.log(`Authenticated ${probeProvider} models (${live.models.length}):`);
+        for (const m of live.models.slice(0, 10)) {
+          const suffix = qualifyModelId(m, probeProvider) === fallbackModel ? "  [recommended mid-tier default]" : "";
+          console.log(`  - ${m}${suffix}`);
+        }
+      } else {
+        const recommended = recommendedModelsFor(probeProvider, 5, { codex: openAiCodexOnly });
+        fallbackModel =
+          selectProviderMidTierModel(probeProvider, { config: next, requireAuth: true }) ??
+          (probeProvider !== "antigravity"
+            ? selectProviderMidTierModel(probeProvider, { config: next, requireAuth: false })
+            : undefined) ??
+          recommended[0]?.split(" ")[0] ??
+          "";
+        console.log(`\nRecommended ${probeProvider}${openAiCodexOnly ? " Codex OAuth" : ""} models:`);
+        for (const m of recommended) console.log(`  - ${m}`);
+      }
+      const dm = await rl.question(`Default model for ${probeProvider} [${fallbackModel}]: `);
       const rawInput = dm.trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, choice as ProviderName) : fallbackModel;
-      const picked = chooseDefaultModel(qualified, choice as ProviderName);
+      const qualified = rawInput ? qualifyModelId(rawInput, probeProvider) : fallbackModel;
+      const picked = chooseDefaultModel(qualified, probeProvider);
       reportModelChoice(picked);
       next.defaultModel = picked.model || fallbackModel;
     }
@@ -189,20 +225,21 @@ export async function runSetupCommand(): Promise<void> {
     console.log(`Probing models at ${next.ollamaBaseUrl} …`);
     const models = await listOllamaModels(next.ollamaBaseUrl!);
     if (models.length) {
+      const suggested = pickMidTierModelFromList(models, { provider: "ollama" }) ?? `ollama/${models[0]}`;
       console.log("Detected local Ollama models:");
-      models.slice(0, 20).forEach((m, i) => console.log(`  - ${m}`));
-      const def = await rl.question(`Default model (ollama/<name>) [${"ollama/" + (models[0] ?? "llama3.1:8b")}]: `);
+      models.slice(0, 20).forEach(m => console.log(`  - ${m}`));
+      const def = await rl.question(`Default model (ollama/<name>) [${suggested}]: `);
       const rawInput = def.trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, "ollama") : `ollama/${models[0] ?? "llama3.1:8b"}`;
+      const qualified = rawInput ? qualifyModelId(rawInput, "ollama") : suggested;
       next.defaultModel = qualified;
       reportModelChoice(chooseDefaultModel(next.defaultModel, "ollama"));
     } else {
       console.log("  (no models detected — Ollama not reachable, defaulting to llama3.1:8b)");
-      const rawInput = (await rl.question(`Default model [${DEFAULT_MODELS.ollama}]: `)).trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, "ollama") : DEFAULT_MODELS.ollama;
+      const rawInput = (await rl.question(`Default model [${LOCAL_FALLBACK_MODELS.ollama}]: `)).trim();
+      const qualified = rawInput ? qualifyModelId(rawInput, "ollama") : LOCAL_FALLBACK_MODELS.ollama;
       const picked = chooseDefaultModel(qualified, "ollama");
       reportModelChoice(picked);
-      next.defaultModel = picked.model || DEFAULT_MODELS.ollama;
+      next.defaultModel = picked.model || LOCAL_FALLBACK_MODELS.ollama;
     }
   } else if (choice === "lmstudio") {
     const dflt = DEFAULT_BASE_URLS.lmstudio!;
@@ -210,20 +247,21 @@ export async function runSetupCommand(): Promise<void> {
     console.log(`Probing models at ${url} …`);
     const models = await listOpenAiCompatibleModels(url);
     if (models.length) {
+      const suggested = pickMidTierModelFromList(models, { provider: "lmstudio" }) ?? `lmstudio/${models[0]}`;
       console.log("Detected local LM Studio models:");
       models.slice(0, 20).forEach(m => console.log(`  - ${m}`));
-      const def = await rl.question(`Default model (lmstudio/<name>) [lmstudio/${models[0]}]: `);
+      const def = await rl.question(`Default model (lmstudio/<name>) [${suggested}]: `);
       const rawInput = def.trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, "lmstudio") : `lmstudio/${models[0]}`;
+      const qualified = rawInput ? qualifyModelId(rawInput, "lmstudio") : suggested;
       next.defaultModel = qualified;
       reportModelChoice(chooseDefaultModel(next.defaultModel, "lmstudio"));
     } else {
       console.log("  (no models detected — LM Studio not reachable, defaulting to local-model)");
-      const rawInput = (await rl.question(`Default model [${DEFAULT_MODELS.lmstudio}]: `)).trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, "lmstudio") : DEFAULT_MODELS.lmstudio;
+      const rawInput = (await rl.question(`Default model [${LOCAL_FALLBACK_MODELS.lmstudio}]: `)).trim();
+      const qualified = rawInput ? qualifyModelId(rawInput, "lmstudio") : LOCAL_FALLBACK_MODELS.lmstudio;
       const picked = chooseDefaultModel(qualified, "lmstudio");
       reportModelChoice(picked);
-      next.defaultModel = picked.model || DEFAULT_MODELS.lmstudio;
+      next.defaultModel = picked.model || LOCAL_FALLBACK_MODELS.lmstudio;
     }
     next.lmstudioBaseUrl = url;
   } else if (choice === "openai-compatible") {
@@ -237,20 +275,21 @@ export async function runSetupCommand(): Promise<void> {
     console.log(`Probing models at ${url} …`);
     const models = await listOpenAiCompatibleModels(url, key);
     if (models.length) {
+      const suggested = pickMidTierModelFromList(models, { provider: "openai" }) ?? `openai/${models[0]}`;
       console.log("Detected models:");
       models.slice(0, 20).forEach(m => console.log(`  - ${m}`));
-      const def = await rl.question(`Default model (openai/<name>) [openai/${models[0]}]: `);
+      const def = await rl.question(`Default model (openai/<name>) [${suggested}]: `);
       const rawInput = def.trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, "openai") : `openai/${models[0]}`;
+      const qualified = rawInput ? qualifyModelId(rawInput, "openai") : suggested;
       next.defaultModel = qualified;
       reportModelChoice(chooseDefaultModel(next.defaultModel, "openai"));
     } else {
       console.log("  (no models detected — endpoint not reachable yet)");
-      const rawInput = (await rl.question(`Default model [${DEFAULT_MODELS[choice]}]: `)).trim();
-      const qualified = rawInput ? qualifyModelId(rawInput, "openai") : DEFAULT_MODELS[choice];
+      const rawInput = (await rl.question(`Default model [${LOCAL_FALLBACK_MODELS[choice]}]: `)).trim();
+      const qualified = rawInput ? qualifyModelId(rawInput, "openai") : LOCAL_FALLBACK_MODELS[choice];
       const picked = chooseDefaultModel(qualified, "openai");
       reportModelChoice(picked);
-      next.defaultModel = picked.model || DEFAULT_MODELS[choice];
+      next.defaultModel = picked.model || LOCAL_FALLBACK_MODELS[choice];
     }
     // Persist base URL by writing it to the config via a non-typed field — adopt a small extension.
     (next as Config & { openaiBaseUrl?: string }).openaiBaseUrl = url;

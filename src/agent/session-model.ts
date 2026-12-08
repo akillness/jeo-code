@@ -11,9 +11,11 @@
  * Fail-open: a probe that throws keeps the configured default.
  */
 import { describeModel, modelServableWithDiscovery } from "../ai/model-manager";
+import { selectAuthenticatedMidTierModels } from "../ai/mid-tier";
+import { rehydrateLiveModels } from "../ai/model-cache";
 import { describeProvider } from "../ai/provider-status";
 import { customProviderDef } from "../ai/providers/custom-providers";
-import type { Config } from "./state";
+import { readGlobalConfig, type Config } from "./state";
 
 export type ModelAuthCheck = (model: string, cfg: Config) => Promise<boolean>;
 
@@ -43,9 +45,13 @@ export const isModelAuthenticated: ModelAuthCheck = async (model, cfg) => {
 
 const FALLBACK_ROLES = ["medium", "high", "smol", "xhigh", "slow", "plan"] as const;
 
-/** Fallback order: the user's recently picked models, then their configured role tiers. */
+/** Fallback order: recently picked models, configured role tiers, then dynamically resolved authenticated mid-tier models. */
 function fallbackCandidates(cfg: Config): string[] {
-  const ordered = [...(cfg.recentModels ?? []), ...FALLBACK_ROLES.map(role => cfg.roles?.[role])];
+  const ordered: Array<string | undefined> = [
+    ...(cfg.recentModels ?? []),
+    ...FALLBACK_ROLES.map(role => cfg.roles?.[role]),
+    ...selectAuthenticatedMidTierModels(cfg).map(item => item.model),
+  ];
   const seen = new Set<string>([cfg.defaultModel]);
   const out: string[] = [];
   for (const model of ordered) {
@@ -81,4 +87,15 @@ export async function resolveStartupDefaultModel(cfg: Config, check: ModelAuthCh
     };
   }
   return { model: configured };
+}
+
+/**
+ * Rehydrate cached live models (when available) and resolve the session's
+ * authenticated default model (falling back cleanly to authenticated mid-tier models).
+ */
+export async function resolveAuthenticatedDefaultModel(cfg?: Config): Promise<string | undefined> {
+  await rehydrateLiveModels().catch(() => null);
+  const resolvedCfg = cfg ?? (await readGlobalConfig());
+  const startup = await resolveStartupDefaultModel(resolvedCfg);
+  return startup.model || selectAuthenticatedMidTierModels(resolvedCfg)[0]?.model || resolvedCfg.defaultModel;
 }

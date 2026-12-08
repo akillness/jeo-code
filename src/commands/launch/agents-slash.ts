@@ -11,7 +11,7 @@
  * state directly.
  */
 
-import { readGlobalConfig, saveConfigPatch } from "../../agent/state";
+import { readGlobalConfig, saveConfigPatch, type Config } from "../../agent/state";
 import {
   describeModel,
   describeAllProviders,
@@ -21,8 +21,11 @@ import {
   resolveRoleModel,
   catalogByProvider,
   qualifyModelId,
+  modelServableWithConfig,
   supportedThinkingLevels,
   clampThinkingLevel,
+  pickMidTierModelFromList,
+  selectProviderMidTierModel,
 } from "../../ai";
 import type { ProviderModelsResult, PickEntry, ProviderName, ThinkLevel } from "../../ai";
 import {
@@ -46,14 +49,16 @@ import type { SelectItem } from "../../tui/components/select-list";
 import { openaiCompatDef } from "../../ai/providers/openai-compatible-catalog";
 import { isProviderName, isThinkingLevel, fastThinkingLevelForModel } from "./flags";
 
-// Per-provider starting model for provider pinning. Catalog OpenAI-compatible
-// providers supply their own default; built-ins use this map.
-// Pure data — mirrors the identically-named REPL-local const in launch.ts.
-const STATIC_PROVIDER_DEFAULT: Partial<Record<ProviderName, string>> = { anthropic: "sonnet", openai: "gpt-5.5", gemini: "flash", antigravity: "antigravity/gemini-3-pro-high", ollama: "fast", lmstudio: "lmstudio/local-model", xai: "grok-4.3", kimi: "kimi-k2-0711-preview" };
-
-// Pure function — mirrors the identically-named REPL-local const in launch.ts.
-function providerDefaultModel(p: ProviderName): string {
-  return openaiCompatDef(p)?.defaultModel ?? STATIC_PROVIDER_DEFAULT[p] ?? "";
+// Per-provider starting model fallback for role pinning, derived dynamically
+// from live/authenticated catalog lists (no static model table).
+function providerDefaultModel(p: ProviderName, live?: ProviderModelsResult[], cfg?: Config): string {
+  if (cfg) {
+    const authed = selectProviderMidTierModel(p, { config: cfg, liveModels: live, requireAuth: true });
+    if (authed) return authed;
+  }
+  if (p === "antigravity" || p === "agy") return "";
+  return selectProviderMidTierModel(p, { liveModels: live, requireAuth: false })
+    ?? (p === "lmstudio" ? "lmstudio/local-model" : "");
 }
 
 // Pick-list entries for ONE provider. Antigravity requires live availability;
@@ -279,10 +284,26 @@ export async function runAgentsSlash(input: string, ctx: AgentsSlashCtx): Promis
     } else if (explicit) {
       chosenModel = qualifyModelId(explicit, want);
     } else if (forProvider.length) {
-      // No model given → the provider's first known model, provider-qualified.
-      chosenModel = qualifyModelId(forProvider[0]!.model, want);
+      // No model given → dynamically select a mid-tier model from servable/available models.
+      const displayNames: Record<string, string> = {};
+      for (const r of live) {
+        if (r.provider === want && r.displayNames) Object.assign(displayNames, r.displayNames);
+      }
+      const candidateIds = forProvider.map(e => e.model);
+      const servableIds = liveForProvider
+        ? candidateIds
+        : candidateIds.filter(m => modelServableWithConfig(want, m, cfgNow));
+      const pool = servableIds.length > 0 ? servableIds : candidateIds;
+      const picked =
+        pickMidTierModelFromList(pool, { provider: want, displayNames }) ??
+        pool[0]!;
+      chosenModel = qualifyModelId(picked, want);
     } else {
-      chosenModel = providerDefaultModel(want);
+      chosenModel = providerDefaultModel(want, live, cfgNow);
+    }
+    if (!chosenModel) {
+      console.log(`Cannot determine an available model for provider '${want}'; pass an explicit model id.`);
+      return result();
     }
     await saveConfigPatch(raw => ({ subagents: withSubagentSetting(raw, role.id, { model: chosenModel }) }));
     console.log(`${role.title} pinned to ${want} via model ${chosenModel} — saved to ~/.jeo/config.json`);

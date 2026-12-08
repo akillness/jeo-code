@@ -22,6 +22,7 @@ import {
   type PromptBudgetReport,
 } from "../engine";
 import { readGlobalConfig } from "../state";
+import { resolveAuthenticatedDefaultModel } from "../session-model";
 import {
   classifyProbeRegression,
   type ProbeRegressionVerdict,
@@ -602,7 +603,7 @@ export async function defaultOfflineProposeInWorktree(
   maxSteps = 25,
 ): Promise<void> {
   const config = await readGlobalConfig();
-  const model = config.defaultModel || "fast";
+  const model = await resolveAuthenticatedDefaultModel(config);
   await runAgentLoop([{ role: "user", content: candidate.proposalPrompt }], {
     cwd: worktreeCwd,
     systemPrompt: executorSystemPrompt(),

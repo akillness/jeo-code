@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { runAgentLoop, executorSystemPrompt, DEFAULT_TOOLS, checkDisciplinePromptBudget } from "../engine";
 import { readGlobalConfig } from "../state";
+import { resolveAuthenticatedDefaultModel } from "../session-model";
 import { runPostImplementationHooks } from "../hooks";
 import { classifyProbeRegression, type ProbeRegressionVerdict, type ProbeSummaryInput } from "../loop-guards";
 import { runAdvancedAnalysis } from "./advanced-analyzer";
@@ -265,7 +266,7 @@ async function removeGitWorktree(repoCwd: string, worktreeCwd: string): Promise<
 
 async function defaultProposeInWorktree(worktreeCwd: string, prompt: string, maxSteps = 35): Promise<void> {
   const config = await readGlobalConfig();
-  const model = config.defaultModel || "fast";
+  const model = await resolveAuthenticatedDefaultModel(config);
   await runAgentLoop([{ role: "user", content: prompt }], {
     cwd: worktreeCwd,
     systemPrompt: executorSystemPrompt(),

@@ -18,6 +18,9 @@ import { callLlm, type Message } from "../loop";
 import { tryExtractJsonObject } from "../json";
 import { readGlobalConfig, ensureJeoGitignore, type Config } from "../state";
 import { resolveProvider, modelServableWithConfig } from "../../ai/model-manager";
+import { rehydrateLiveModels } from "../../ai/model-cache";
+import { selectAuthenticatedMidTierModels } from "../../ai/mid-tier";
+import type { ProviderModelsResult } from "../../ai/model-discovery";
 import type { ProviderName } from "../../ai/types";
 
 export type EvalLlmCall = (
@@ -33,37 +36,56 @@ export interface CrossLabJudgeResolution {
   warning?: string;
 }
 
-const CROSS_LAB_CANDIDATES: ReadonlyArray<{ provider: ProviderName; model: string }> = [
-  { provider: "anthropic", model: "claude-sonnet-4-6" },
-  { provider: "openai", model: "gpt-5.5" },
-  { provider: "gemini", model: "gemini-2.5-pro" },
-  { provider: "xai", model: "grok-4.3" },
-  { provider: "kimi", model: "kimi-k2-0711-preview" },
-  { provider: "ollama", model: "ollama/qwen2.5:7b" },
-];
+function resolveServableWorkerModel(
+  workerModel: string | undefined,
+  cfg: Config,
+  liveModels?: readonly ProviderModelsResult[],
+): string {
+  const explicitWorker = workerModel?.trim();
+  if (explicitWorker) return explicitWorker;
+  const cfgDefault = cfg.defaultModel?.trim();
+  const cfgDefaultServable =
+    !!cfgDefault && modelServableWithConfig(resolveProvider(cfgDefault), cfgDefault, cfg);
+  if (cfgDefaultServable) return cfgDefault!;
+  return selectAuthenticatedMidTierModels(cfg, { liveModels })[0]?.model || cfgDefault || "";
+}
 
 /**
  * Resolve a judge model from a DIFFERENT provider lab than `workerModel` whenever
- * another provider is configured/servable, avoiding self-leniency bias.
+ * another provider is configured/servable, selecting a mid-tier model from each
+ * provider's authenticated list rather than a hardcoded candidate table.
  */
 export async function resolveCrossLabJudgeModel(
   workerModel?: string,
   config?: Config,
+  opts: { liveModels?: readonly ProviderModelsResult[] } = {},
 ): Promise<CrossLabJudgeResolution> {
-  const cfg = config ?? (await readGlobalConfig().catch(() => ({ providers: {}, defaultModel: "claude-sonnet-4-6" }) as Config));
-  const baseWorker = (workerModel || cfg.defaultModel || "claude-sonnet-4-6").trim();
-  const workerProvider = resolveProvider(baseWorker);
+  if (!opts.liveModels && !config) {
+    await rehydrateLiveModels().catch(() => null);
+  }
+  const cfg = config ?? (await readGlobalConfig().catch(() => ({ providers: {}, defaultModel: "" }) as Config));
+  const baseWorker = resolveServableWorkerModel(workerModel, cfg, opts.liveModels);
+  const workerProvider: ProviderName = baseWorker ? resolveProvider(baseWorker) : "anthropic";
 
-  for (const cand of CROSS_LAB_CANDIDATES) {
-    if (cand.provider === workerProvider) continue;
-    if (modelServableWithConfig(cand.provider, cand.model, cfg)) {
-      return {
-        model: cand.model,
-        workerProvider,
-        judgeProvider: cand.provider,
-        crossLab: true,
-      };
-    }
+  const alternate =
+    selectAuthenticatedMidTierModels(cfg, {
+      excludeProvider: workerProvider,
+      liveModels: opts.liveModels,
+      includeLocal: false,
+    })[0] ??
+    selectAuthenticatedMidTierModels(cfg, {
+      excludeProvider: workerProvider,
+      liveModels: opts.liveModels,
+      includeLocal: true,
+    }).find((c) => c.source === "live");
+
+  if (alternate) {
+    return {
+      model: alternate.model,
+      workerProvider,
+      judgeProvider: alternate.provider,
+      crossLab: true,
+    };
   }
 
   return {
@@ -71,7 +93,7 @@ export async function resolveCrossLabJudgeModel(
     workerProvider,
     judgeProvider: workerProvider,
     crossLab: false,
-    warning: `No alternate provider configured; falling back to same-lab judge (${workerProvider}/${baseWorker}).`,
+    warning: `No alternate provider configured; falling back to same-lab judge (${workerProvider}/${baseWorker || "default"}).`,
   };
 }
 
@@ -447,14 +469,26 @@ export async function runEvalSuite(
   const runsPerCase = Math.max(1, Math.min(5, opts.runsPerCase ?? 3));
   const suite = await loadEvalSuite(cwd, skill);
   const lockHash = await computeEvalLockHash(cwd, skill);
-  const judge = opts.judgeModel
-    ? {
-        model: opts.judgeModel,
-        workerProvider: resolveProvider(opts.workerModel || "claude-sonnet-4-6"),
-        judgeProvider: resolveProvider(opts.judgeModel),
-        crossLab: resolveProvider(opts.workerModel || "claude-sonnet-4-6") !== resolveProvider(opts.judgeModel),
-      }
-    : await resolveCrossLabJudgeModel(opts.workerModel);
+  let effectiveWorker = opts.workerModel?.trim();
+  if (!effectiveWorker) {
+    await rehydrateLiveModels().catch(() => null);
+    const cfg = await readGlobalConfig().catch(() => null);
+    effectiveWorker = cfg ? resolveServableWorkerModel(undefined, cfg) : "";
+  }
+
+  let judge: CrossLabJudgeResolution;
+  if (opts.judgeModel) {
+    const wp: ProviderName = effectiveWorker ? resolveProvider(effectiveWorker) : "anthropic";
+    const jp = resolveProvider(opts.judgeModel);
+    judge = {
+      model: opts.judgeModel,
+      workerProvider: wp,
+      judgeProvider: jp,
+      crossLab: wp !== jp,
+    };
+  } else {
+    judge = await resolveCrossLabJudgeModel(effectiveWorker || undefined);
+  }
 
   const skillText =
     opts.skillText ??
@@ -478,7 +512,7 @@ export async function runEvalSuite(
         { role: "system", content: sys },
         { role: "user", content: evalCase.input },
       ],
-      { model: opts.workerModel },
+      { model: effectiveWorker || opts.workerModel },
     );
     return {
       output: out,

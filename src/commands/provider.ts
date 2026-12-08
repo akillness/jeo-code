@@ -32,6 +32,7 @@ import {
 } from "../ai/providers/custom-providers";
 import { listProviderModels } from "../ai/model-discovery";
 import { writeModelCache } from "../ai/model-cache";
+import { pickMidTierModelFromList } from "../ai/mid-tier";
 import { describeProvider, describeSearchProviders, PROVIDER_NAMES, SEARCH_PROVIDER_NAMES } from "../ai/provider-status";
 
 const USAGE = [
@@ -206,8 +207,11 @@ async function probe(id: string, opts: { failOnError: boolean }): Promise<void> 
     const shown = result.models.slice(0, 8).map(qualify);
     console.log(`  models    : ${result.models.length} discovered${result.fallback ? " (from the static catalog — the live list endpoint was unusable)" : ""}`);
     if (shown.length) console.log(`              ${shown.join(", ")}${result.models.length > shown.length ? ", …" : ""}`);
-    const first = result.models[0];
-    console.log(`  status    : OK — use it with 'jeo launch --model ${first ? qualify(first) : `${id}/<model>`}'`);
+    const suggested = pickMidTierModelFromList(result.models, {
+      provider: id,
+      displayNames: result.displayNames,
+    }) ?? result.models[0];
+    console.log(`  status    : OK — use it with 'jeo launch --model ${suggested ? qualify(suggested) : `${id}/<model>`}'`);
     await writeModelCache([result]);
     return;
   }

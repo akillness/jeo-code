@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.21] - 2026-12-09
+_Select default mid-tier models dynamically from authenticated and live-discovered provider catalogs instead of hardcoded tables, and harden Antigravity CLI (`agy`) worker error/timeout handling._
+
+### Added
+- **Dynamic Authenticated Mid-Tier Model Selector (`src/ai/mid-tier.ts`, `src/ai/index.ts`, `test/mid-tier-model.test.ts`):** Introduce `classifyModelSize`, `pickMidTierModelFromList`, `selectProviderMidTierModel`, and `selectAuthenticatedMidTierModels` to pick a balanced mid-tier default strictly from live-discovered, cache-rehydrated, or servable authenticated catalogs (filtering out embedding/image/audio models, honoring decimal parameter sizes, OpenAI `-pro` large tier, `(Medium)`/`(Low)`/`(xHigh)` display names, snapshot-date-stripped numeric versions, expired OAuth rejection, and Antigravity/OpenAI empty-live non-fabrication).
+
+### Changed
+- **Remove Hardcoded Provider Default Maps (`src/agent/self-improve/eval.ts`, `src/agent/session-model.ts`, `src/commands/{launch,setup,auth,provider}.ts`, `src/commands/launch/agents-slash.ts`, `src/agent/goalflow/jeo-workflow.ts`, `src/agent/dev/{harness2-offline,evolution-bridge}.ts`):** Replace `CROSS_LAB_CANDIDATES`, `STATIC_PROVIDER_DEFAULT`, cloud `DEFAULT_MODELS`, and `"fast"` / `"claude-sonnet-4-6"` fallbacks with `resolveCrossLabJudgeModel`, `resolveStartupDefaultModel`, `resolveAuthenticatedDefaultModel`, `--provider`, `/agents <role> provider`, `jeo setup`, `jeo auth`, and `jeo provider test` resolving mid-tier models from authenticated catalogs.
+
+### Fixed
+- **Setup Discovery, Gemini/Kimi OAuth & Agy Worker Hardening (`src/ai/model-discovery.ts`, `src/commands/{setup,auth}.ts`, `src/agent/self-improve/eval.ts`, `src/agent/antigravity-cli.ts`, `src/messenger/*`):** Honor unsaved in-memory `opts.config.providers` API keys during `jeo setup` discovery, route Gemini OAuth model checks and onboarding recommendations to servable `antigravity/*` models, enforce OAuth servability in `runEvalSuite` and offline `setup`/`launch`/`/agents` fallbacks, and harden `agy` worker timeout/error reporting.
+
 ## [1.0.20] - 2026-12-08
 _Add compounding API agent self-improvement: full GoalFlow/API harness parity, structured 5-slot briefs, `.jeo/taste.md` with two-stage Jev/cross-lab editor critique, binary PASS/FAIL eval ratchets with holdout/cost gates, and nightly `jeo dream` proposals with 10-streak trust promotion._
 

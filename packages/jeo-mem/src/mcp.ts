@@ -3,8 +3,13 @@ import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { openDb } from "./db.ts";
+import { hybridSearch } from "./hybrid.ts";
+import { isIgnoredDir } from "./ignore.ts";
 import { indexDir } from "./indexer.ts";
-import { hasIndexedFiles, impact, search, stats, whatCalls, whereDefined, whoCalls } from "./query.ts";
+import { indexExtDir, resolveExtDbPath } from "./indexer-ext.ts";
+import { buildKnowledgeGraph, getKgStats, queryKnowledgeGraph } from "./kg.ts";
+import { hasIndexedFiles } from "./query.ts";
+import { multiImpact, multiSearch, multiStats, multiWhatCalls, multiWhereDefined, multiWhoCalls } from "./query-multi.ts";
 
 const REPO_PROP = {
   type: "string",
@@ -94,6 +99,36 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "jeox_kg_query",
+    description: "Query the incremental knowledge graph (code hubs, OKF concepts, markdown/wiki notes) with 1-2 hop neighborhood expansion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Entity or keyword query" },
+        q: { type: "string", description: "Alias for query" },
+        hops: { type: "integer", default: 2, description: "Neighborhood expansion depth (0-2)" },
+        limit: { type: "integer", default: 15 },
+        rebuild: { type: "boolean", default: false },
+        repo: REPO_PROP,
+      },
+    },
+  },
+  {
+    name: "jeox_hybrid_search",
+    description: "3-channel RRF hybrid search (Unicode/Hangul FTS5 BM25 + bge-m3 dense vectors + KG expansion) with optional bge-reranker-v2-m3 reranking.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        q: { type: "string", description: "Alias for query" },
+        globs: { type: "array", items: { type: "string" }, description: "Optional path glob filters (supports !negation)" },
+        limit: { type: "integer", default: 5 },
+        rerank: { type: "boolean", default: true },
+        repo: REPO_PROP,
+      },
+    },
+  },
+  {
     name: "jeox_status",
     description: "Return counts of indexed files, code nodes, edges, and markdown chunks for the repository.",
     inputSchema: {
@@ -112,27 +147,13 @@ export interface McpServerOptions {
 
 const MAX_MCP_DB_CACHE = 4;
 const DEFAULT_SYNC_STALENESS_MS = 15_000;
-const WATCH_IGNORE_DIRS = new Set([
-  "node_modules",
-  "dist",
-  ".git",
-  ".jeo",
-  ".jeopi",
-  ".mex",
-  "coverage",
-  "build",
-  "graphify-out",
-  "llm-wiki",
-  "Library",
-  "gen",
-  "target",
-  "__pycache__",
-]);
 
 interface RepoCacheEntry {
   db: Database;
+  extDb: Database | null;
   root: string;
   dbPath: string;
+  extDbPath: string | null;
   lastSyncAt: number;
   dirty: boolean;
   watcher: FSWatcher | null;
@@ -141,7 +162,10 @@ interface RepoCacheEntry {
 
 interface RepoContext {
   db: Database;
+  extDb: Database | null;
   root: string;
+  dbPath: string;
+  extDbPath: string | null;
   lastSyncAt: number;
   dirty: boolean;
   watcherActive: boolean;
@@ -174,7 +198,7 @@ function isIgnoredWatchPath(filename: string | Buffer | null): boolean {
   if (!filename) return false;
   const str = typeof filename === "string" ? filename : filename.toString("utf8");
   for (const part of str.split(/[/\\]/)) {
-    if (WATCH_IGNORE_DIRS.has(part)) return true;
+    if (isIgnoredDir(part)) return true;
   }
   return false;
 }
@@ -208,6 +232,9 @@ function closeRepoEntry(entry: RepoCacheEntry, closeDb: boolean): void {
   }
   if (closeDb) {
     try { entry.db.close(); } catch {}
+    if (entry.extDb) {
+      try { entry.extDb.close(); } catch {}
+    }
   }
 }
 export function isUnsafeDbRoot(dir: string): boolean {
@@ -250,7 +277,10 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
 
   const toRepoContext = (entry: RepoCacheEntry): RepoContext => ({
     db: entry.db,
+    extDb: entry.extDb,
     root: entry.root,
+    dbPath: entry.dbPath,
+    extDbPath: entry.extDbPath,
     lastSyncAt: entry.lastSyncAt,
     dirty: entry.dirty,
     watcherActive: entry.watcherActive,
@@ -267,8 +297,10 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
         const stalenessMs = getSyncStalenessMs();
         cached = {
           db: singleDb,
+          extDb: null,
           root,
           dbPath: ":single:",
+          extDbPath: null,
           lastSyncAt,
           dirty: lastSyncAt === 0 || Date.now() - lastSyncAt >= stalenessMs,
           watcher: null,
@@ -291,7 +323,11 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
     }
 
     let entry = dbCache.get(repoPath);
-    if (entry && dbPath !== ":memory:" && !existsSync(entry.dbPath)) {
+    if (
+      entry &&
+      dbPath !== ":memory:" &&
+      (!existsSync(entry.dbPath) || (entry.extDbPath !== null && !existsSync(entry.extDbPath)))
+    ) {
       closeRepoEntry(entry, true);
       dbCache.delete(repoPath);
       entry = undefined;
@@ -309,12 +345,16 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
         }
       }
       const db = openDb(dbPath);
-      const lastSyncAt = readLastIndexedAt(db);
+      const extDbPath = resolveExtDbPath(dbPath);
+      const extDb = openDb(extDbPath);
+      const lastSyncAt = Math.max(readLastIndexedAt(db), readLastIndexedAt(extDb));
       const stalenessMs = getSyncStalenessMs();
       entry = {
         db,
+        extDb,
         root: repoPath,
         dbPath,
+        extDbPath,
         lastSyncAt,
         dirty: lastSyncAt === 0 || Date.now() - lastSyncAt >= stalenessMs,
         watcher: null,
@@ -328,7 +368,8 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
 
   const ensureFresh = (ctx: RepoContext, force = false) => {
     try {
-      if (!force && hasIndexedFiles(ctx.db)) {
+      const hasAny = hasIndexedFiles(ctx.db) || (ctx.extDb !== null && hasIndexedFiles(ctx.extDb));
+      if (!force && hasAny) {
         const stalenessMs = getSyncStalenessMs();
         if (Date.now() - ctx.lastSyncAt < stalenessMs) return;
         if (ctx.watcherActive && !ctx.dirty) {
@@ -337,6 +378,7 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
         }
       }
       indexDir(ctx.db, ctx.root);
+      if (ctx.extDb) indexExtDir(ctx.extDb, ctx.root);
       ctx.setLastSyncAt(Date.now());
       ctx.setDirty(false);
     } catch { /* best-effort: keep serving last known index */ }
@@ -367,27 +409,28 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
         const args = (params?.arguments ?? {}) as Record<string, any>;
         try {
           const ctx = getRepoContext(args.repo);
+          const dbs = ctx.extDb ? [ctx.db, ctx.extDb] : [ctx.db];
           let content: unknown;
           switch (toolName) {
             case "jeox_where_defined":
             case "where_defined":
               ensureFresh(ctx);
-              content = whereDefined(ctx.db, String(args.name ?? ""), Number(args.limit ?? 5));
+              content = multiWhereDefined(dbs, String(args.name ?? ""), Number(args.limit ?? 5));
               break;
             case "jeox_who_calls":
             case "who_calls":
               ensureFresh(ctx);
-              content = whoCalls(ctx.db, String(args.name ?? ""), { limit: Number(args.limit ?? 5), strict: !!args.strict });
+              content = multiWhoCalls(dbs, String(args.name ?? ""), { limit: Number(args.limit ?? 5), strict: !!args.strict });
               break;
             case "jeox_what_calls":
             case "what_calls":
               ensureFresh(ctx);
-              content = whatCalls(ctx.db, String(args.name ?? ""), { limit: Number(args.limit ?? 5), strict: !!args.strict });
+              content = multiWhatCalls(dbs, String(args.name ?? ""), { limit: Number(args.limit ?? 5), strict: !!args.strict });
               break;
             case "jeox_impact":
             case "impact":
               ensureFresh(ctx);
-              content = impact(ctx.db, String(args.target ?? args.name ?? ""), Number(args.depth ?? 3), Number(args.limit ?? 20), !!args.strict);
+              content = multiImpact(dbs, String(args.target ?? args.name ?? ""), Number(args.depth ?? 3), Number(args.limit ?? 20), !!args.strict);
               break;
             case "jeox_search":
             case "search":
@@ -395,20 +438,53 @@ export async function runMcpServer(dbOrOpts: Database | McpServerOptions, rootAr
               ensureFresh(ctx);
               const qText = String(args.query ?? args.q ?? "");
               const globs = Array.isArray(args.globs) ? args.globs.map(String) : undefined;
-              content = search(ctx.db, qText, Number(args.limit ?? 5), globs);
+              content = multiSearch(dbs, qText, Number(args.limit ?? 5), globs);
+              break;
+            }
+            case "jeox_kg_query":
+            case "kg_query": {
+              ensureFresh(ctx);
+              if (Boolean(args.rebuild) || getKgStats(ctx.db).entities === 0) {
+                try { buildKnowledgeGraph(ctx.db, ctx.root, { rebuild: Boolean(args.rebuild) }); } catch {}
+              }
+              const qText = String(args.query ?? args.q ?? "");
+              content = queryKnowledgeGraph(ctx.db, qText, {
+                hops: Number(args.hops ?? 2),
+                limit: Number(args.limit ?? 15),
+              });
+              break;
+            }
+            case "jeox_hybrid_search":
+            case "hybrid_search": {
+              ensureFresh(ctx);
+              const qText = String(args.query ?? args.q ?? "");
+              const globs = Array.isArray(args.globs) ? args.globs.map(String) : undefined;
+              content = await hybridSearch(ctx.db, qText, {
+                limit: Number(args.limit ?? 5),
+                rerank: args.rerank !== false,
+                globs,
+              });
               break;
             }
             case "jeox_build":
             case "build":
-            case "index":
-              content = indexDir(ctx.db, ctx.root, { rebuild: !!args.rebuild });
+            case "index": {
+              const s = indexDir(ctx.db, ctx.root, { rebuild: !!args.rebuild });
+              const extS = ctx.extDb ? indexExtDir(ctx.extDb, ctx.root, { rebuild: !!args.rebuild }) : undefined;
               ctx.setLastSyncAt(Date.now());
               ctx.setDirty(false);
+              content = { ...s, ...multiStats(ctx.db, ctx.extDb), ...(extS ? { extIndexed: extS } : {}) };
               break;
+            }
             case "jeox_status":
             case "status":
             case "stats":
-              content = { repo: ctx.root, db: resolveRepoDbPath(ctx.root, serverOpts.explicitDb), ...stats(ctx.db) };
+              content = {
+                repo: ctx.root,
+                db: resolveRepoDbPath(ctx.root, serverOpts.explicitDb),
+                ...(ctx.extDbPath ? { extDb: ctx.extDbPath } : {}),
+                ...multiStats(ctx.db, ctx.extDb),
+              };
               break;
             default:
               reply(id, undefined, { code: -32601, message: `Unknown tool: ${toolName}` });

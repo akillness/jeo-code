@@ -104,40 +104,195 @@ function extractPython(text: string): Extracted {
   return { nodes, imports };
 }
 
+function stripRustCode(text: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  let blockCommentDepth = 0;
+  const n = text.length;
+
+  while (i < n) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth++;
+        out.push("  ");
+        i += 2;
+      } else if (ch === "*" && next === "/") {
+        blockCommentDepth--;
+        out.push("  ");
+        i += 2;
+      } else if (ch === "\n") {
+        out.push("\n");
+        i++;
+      } else {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      while (i < n && text[i] !== "\n") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+
+    // Block comment (Rust allows nesting)
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      out.push("  ");
+      i += 2;
+      continue;
+    }
+
+    // Raw string literals: r"...", r#"..."#, br"...", br#"..."#
+    const isRawByte = ch === "b" && next === "r";
+    const isRaw = ch === "r" || isRawByte;
+    if (isRaw) {
+      const prev = i > 0 ? text[i - 1]! : "";
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        let j = isRawByte ? i + 2 : i + 1;
+        let hashes = 0;
+        while (j < n && text[j] === "#") {
+          hashes++;
+          j++;
+        }
+        if (j < n && text[j] === '"') {
+          const closer = '"' + "#".repeat(hashes);
+          while (i <= j) {
+            out.push(" ");
+            i++;
+          }
+          while (i < n) {
+            if (text.startsWith(closer, i)) {
+              for (let k = 0; k < closer.length; k++) out.push(" ");
+              i += closer.length;
+              break;
+            }
+            out.push(text[i] === "\n" ? "\n" : " ");
+            i++;
+          }
+          continue;
+        }
+      }
+    }
+
+    // Byte / normal string literal: b"..." or "..."
+    if (ch === '"' || (ch === "b" && next === '"' && !(i > 0 && /[A-Za-z0-9_]/.test(text[i - 1]!)))) {
+      if (ch === "b") {
+        out.push(" ");
+        i++;
+      }
+      out.push(" ");
+      i++;
+      while (i < n) {
+        const sc = text[i]!;
+        if (sc === "\\") {
+          out.push(" ");
+          i++;
+          if (i < n) {
+            out.push(text[i] === "\n" ? "\n" : " ");
+            i++;
+          }
+          continue;
+        }
+        if (sc === '"') {
+          out.push(" ");
+          i++;
+          break;
+        }
+        out.push(sc === "\n" ? "\n" : " ");
+        i++;
+      }
+      continue;
+    }
+
+    // Char literal (distinguish from lifetimes like 'a or 'static)
+    if (ch === "'") {
+      let endIdx = -1;
+      if (next === "\\" && i + 2 < n) {
+        if (text[i + 2] === "u" && text[i + 3] === "{") {
+          const closeBrace = text.indexOf("}", i + 4);
+          if (closeBrace !== -1 && text[closeBrace + 1] === "'") endIdx = closeBrace + 1;
+        } else if (i + 3 < n && text[i + 3] === "'") {
+          endIdx = i + 3;
+        }
+      } else if (next && next !== "'" && next !== "\n" && text[i + 2] === "'") {
+        endIdx = i + 2;
+      }
+      if (endIdx !== -1) {
+        while (i <= endIdx) {
+          out.push(" ");
+          i++;
+        }
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join("").split("\n");
+}
+
 function extractRust(text: string): Extracted {
-  const lines = text.split("\n");
+  const lines = stripRustCode(text);
   const mod: RawNode = { name: "<module>", kind: "module", startLine: 1, endLine: Math.max(1, lines.length), exported: false, refs: [] };
   const nodes: RawNode[] = [mod];
   const imports: RawImport[] = [];
   const stack: { depth: number; node: RawNode }[] = [{ depth: -1, node: mod }];
+  const implDepths: number[] = [];
   let depth = 0;
-  const defRe = /^\s*(pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|trait|enum)\s+(\w+)/;
-  const useRe = /^\s*(?:pub\s+)?use\s+([\w:]+)(?:::\{([^}]*)\})?;/;
+  const defRe = /^\s*(pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|default)\s+)*(?:extern\s+)?(fn|struct|trait|enum)\s+(\w+)/;
+  const implRe = /^\s*(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[\w:<>,\s'"]+\s+for\s+)?[\w:]+/;
+  const useRe = /^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([\w:]+)(?:::\{([^}]*)\}|::\*|\s+as\s+(\w+))?\s*;/;
   const callRe = /\b(\w+)\s*\(/g;
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith("//")) continue;
+    if (!trimmed) continue;
 
+    let pushedNode: RawNode | undefined;
     const dm = defRe.exec(raw);
     if (dm) {
-      const kind = dm[2] === "fn" ? "function" : dm[2]!;
+      const inImpl = implDepths.length > 0;
+      const kind = dm[2] === "fn" ? (inImpl ? "method" : "function") : dm[2]!;
       const node: RawNode = { name: dm[3]!, kind, startLine: i + 1, endLine: i + 1, exported: Boolean(dm[1]), refs: [] };
       nodes.push(node);
       stack.push({ depth, node });
+      pushedNode = node;
+    } else if (implRe.test(raw) && !trimmed.startsWith("use ")) {
+      implDepths.push(depth);
     } else {
       const um = useRe.exec(raw);
       if (um) {
         const spec = um[1]!;
         if (um[2]) {
-          for (const item of um[2].split(",")) {
-            const sym = item.trim();
-            if (sym) imports.push({ spec, imported: sym, local: sym, reexport: false });
+          for (const rawItem of um[2].split(",")) {
+            const item = rawItem.trim();
+            if (!item) continue;
+            if (item === "self") {
+              const leaf = spec.split("::").pop() || spec;
+              imports.push({ spec, imported: leaf, local: leaf, reexport: false });
+              continue;
+            }
+            const [orig, alias] = item.split(/\s+as\s+/).map((s) => s.trim());
+            if (orig && orig !== "*") {
+              imports.push({ spec, imported: orig, local: alias || orig, reexport: false });
+            }
           }
+        } else if (/::\*\s*;/.test(trimmed)) {
+          imports.push({ spec, imported: "*", local: "*", reexport: false });
         } else {
           const leaf = spec.split("::").pop() || spec;
-          imports.push({ spec, imported: leaf, local: leaf, reexport: false });
+          imports.push({ spec, imported: leaf, local: um[3] || leaf, reexport: false });
         }
       }
     }
@@ -152,13 +307,25 @@ function extractRust(text: string): Extracted {
       }
     }
 
+    let sawOpenBrace = false;
     for (const ch of raw) {
-      if (ch === "{") depth++;
-      else if (ch === "}") {
+      if (ch === "{") {
+        depth++;
+        sawOpenBrace = true;
+      } else if (ch === "}") {
         depth = Math.max(0, depth - 1);
         while (stack.length > 1 && depth <= stack[stack.length - 1]!.depth) {
           stack.pop()!.node.endLine = i + 1;
         }
+        while (implDepths.length > 0 && depth <= implDepths[implDepths.length - 1]!) {
+          implDepths.pop();
+        }
+      }
+    }
+    if (pushedNode && !sawOpenBrace && trimmed.endsWith(";")) {
+      pushedNode.endLine = i + 1;
+      if (stack.length > 1 && stack[stack.length - 1]!.node === pushedNode) {
+        stack.pop();
       }
     }
   }

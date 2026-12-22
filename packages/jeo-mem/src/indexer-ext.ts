@@ -3,24 +3,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { rebuildEdges } from "./edges.ts";
 import { extLang, extractExtScript, isExtScript } from "./extract-ext.ts";
+import { isIgnoredDir } from "./ignore.ts";
 import type { IndexStats } from "./indexer.ts";
-
-const IGNORE_DIRS: Record<string, true> = {
-  node_modules: true,
-  dist: true,
-  ".git": true,
-  ".jeo": true,
-  ".jeopi": true,
-  ".mex": true,
-  coverage: true,
-  build: true,
-  "graphify-out": true,
-  "llm-wiki": true,
-  Library: true,
-  gen: true,
-  target: true,
-  __pycache__: true,
-};
 
 const MAX_FILE_BYTES = 1_000_000;
 
@@ -63,7 +47,7 @@ function* walkExt(root: string, dir = root): Generator<string> {
     if (e.isSymbolicLink()) continue;
     if (e.name.startsWith(".") && e.isDirectory() && e.name !== ".") continue;
     if (e.isDirectory()) {
-      if (!IGNORE_DIRS[e.name]) yield* walkExt(root, join(dir, e.name));
+      if (!isIgnoredDir(e.name)) yield* walkExt(root, join(dir, e.name));
     } else if (e.isFile() && isExtScript(e.name)) {
       yield join(dir, e.name);
     }
@@ -116,12 +100,12 @@ export function indexExtDir(db: Database, root: string, opts: { rebuild?: boolea
         continue;
       }
       if (!stat.isFile()) continue;
-      seen.add(rel);
       st.scanned++;
       if (stat.size > MAX_FILE_BYTES) continue;
       const mtime = Math.floor(stat.mtimeMs);
       const prev = existing.get(rel);
       if (prev && prev.mtime === mtime) {
+        seen.add(rel);
         st.unchanged++;
         continue;
       }
@@ -132,6 +116,7 @@ export function indexExtDir(db: Database, root: string, opts: { rebuild?: boolea
         continue;
       }
       if (text.slice(0, 4096).includes("\0")) continue;
+      seen.add(rel);
       const digest = Bun.hash(text).toString(36);
       if (prev && prev.digest === digest) {
         updFile.run(digest, mtime, new Date().toISOString(), prev.id);

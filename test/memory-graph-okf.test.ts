@@ -10,7 +10,7 @@ import {
   graphifyAvailable,
   type GraphConcept,
 } from "../src/agent/memory-graph";
-import { memoryPromptSection, lintMemoryBundle, MEMORY_INJECT_MAX_CHARS } from "../src/agent/memory";
+import { memoryPromptSection, lintMemoryBundle, loadConcepts, MEMORY_INJECT_MAX_CHARS } from "../src/agent/memory";
 
 // Sprint 04 — Graph Layer (docs/okf_mem/sprint-04-graph-layer): a zero-dependency
 // concept cross-link graph that tolerates broken links, strengthens search by
@@ -156,5 +156,48 @@ test("search/injection still works with graphify absent (built-in graph only)", 
   await writeConcept(dir, "facts", "core", { type: "RepoFact", title: "CRITICAL", description: "always", confidence: "high" }, "essential fact");
   const section = await memoryPromptSection(dir, "anything");
   expect(section).toContain("CRITICAL");
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test("frontmatter links (inline array and multi-line YAML list) parse onto Concept and eliminate false orphans", async () => {
+  const dir = await tmp();
+  const factsDir = path.join(dir, ".jeo", "memory", "facts");
+  const cmdsDir = path.join(dir, ".jeo", "memory", "commands");
+  await fs.mkdir(factsDir, { recursive: true });
+  await fs.mkdir(cmdsDir, { recursive: true });
+
+  // Inline array link by slug
+  await fs.writeFile(
+    path.join(factsDir, "alpha.md"),
+    "---\ntype: RepoFact\ntitle: Alpha\nlinks: [beta]\n---\nno inline markdown link\n",
+    "utf-8",
+  );
+  // Multi-line YAML list linking by title and bundle-relative path
+  await fs.writeFile(
+    path.join(cmdsDir, "beta.md"),
+    "---\ntype: Command\ntitle: Beta Command\nlinks:\n  - Gamma Fact\n  - facts/alpha.md\n---\nalso no inline link\n",
+    "utf-8",
+  );
+  await fs.writeFile(
+    path.join(factsDir, "gamma.md"),
+    "---\ntype: RepoFact\ntitle: Gamma Fact\n---\nleaf node\n",
+    "utf-8",
+  );
+
+  const concepts = await loadConcepts(dir);
+  const alpha = concepts.find(c => c.relPath === "facts/alpha.md")!;
+  const beta = concepts.find(c => c.relPath === "commands/beta.md")!;
+  expect(alpha.links).toEqual(["beta"]);
+  expect(beta.links).toEqual(["Gamma Fact", "facts/alpha.md"]);
+
+  const graph = buildConceptGraph(concepts);
+  expect([...(graph.edges.get("facts/alpha") ?? [])]).toContain("commands/beta");
+  expect([...(graph.edges.get("commands/beta") ?? [])]).toContain("facts/gamma");
+  expect([...(graph.edges.get("commands/beta") ?? [])]).toContain("facts/alpha");
+
+  const report = lintConceptGraph(concepts, graph);
+  expect(report.orphans).toEqual([]);
+  expect(report.brokenLinks).toEqual([]);
+
   await fs.rm(dir, { recursive: true, force: true });
 });

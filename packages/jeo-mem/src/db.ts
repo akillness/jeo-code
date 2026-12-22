@@ -31,8 +31,9 @@ function initDb(path: string): Database {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path);
   try {
+    db.exec("PRAGMA busy_timeout=5000;");
     db.exec(
-      "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000;" +
+      "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;" +
         (path !== ":memory:" ? " PRAGMA cache_size=-16000; PRAGMA mmap_size=67108864;" : ""),
     );
     pruneLegacyForeignTables(db);
@@ -49,6 +50,26 @@ function initDb(path: string): Database {
   } catch (err) {
     try { db.close(); } catch {}
     throw err;
+  }
+}
+
+function tryOpenExistingReadOnly(path: string): Database | null {
+  if (path === ":memory:" || !existsSync(path) || hasInvalidSqliteHeader(path)) return null;
+  let db: Database | null = null;
+  try {
+    db = new Database(path, { readonly: true });
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
+    const row = db.query("SELECT MAX(version) AS v FROM schema_versions").get() as { v: number | null } | null;
+    if ((row?.v ?? 0) === SCHEMA_VERSION) {
+      return db;
+    }
+    try { db.close(); } catch {}
+    return null;
+  } catch {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+    return null;
   }
 }
 
@@ -139,6 +160,10 @@ function hasInvalidSqliteHeader(path: string): boolean {
 
 export function openDb(path: string, options?: OpenDbOptions): Database {
   if (path === ":memory:") return initDb(path);
+  if (options?.readOnly === true) {
+    const ro = tryOpenExistingReadOnly(path);
+    if (ro) return ro;
+  }
   try {
     // Move non-SQLite corrupt DB + -wal/-shm sidecars BEFORE SQLite opens the path:
     // on Linux, opening a non-database file with PRAGMA journal_mode=WAL + close()

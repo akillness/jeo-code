@@ -10,6 +10,7 @@
  * local-first, no remote backend, disable with JEO_NO_MEMORY=1.
  */
 import * as fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 import * as path from "node:path";
 import { callLlm, type Message } from "./loop";
@@ -224,6 +225,10 @@ export interface Concept {
    *  budget BEFORE any query/recency fill, so the cap can never evict it (philosophy
    *  synthesis R8 / consensus #3 — pinned invariants survive on a reserved budget). */
   pinned: boolean;
+  /** Optional frontmatter cross-links (inline `[a, b]` or multi-line YAML list). */
+  links?: string[];
+  /** Optional ISO date/timestamp from frontmatter `last_verified` for soft time-decay. */
+  last_verified?: string;
   /** Bundle-relative path, e.g. `commands/bun-test.md`. */
   relPath: string;
 }
@@ -256,7 +261,7 @@ export function isConceptStale(
  *  file's signature differs, so edits are picked up without explicit invalidation. */
 interface ParsedConceptEntry { sig: string; concept: Concept | null }
 const parsedConceptCache = new Map<string, ParsedConceptEntry>();
-const PARSED_CONCEPT_CACHE_CAP = 512;
+const PARSED_CONCEPT_CACHE_CAP = 4096;
 
 /** Single-slot cache for `buildCorpusStats`/`buildConceptGraph` over the LAST
  *  `concepts` array seen, keyed by reference identity. `memoryPromptSection` runs
@@ -346,7 +351,8 @@ async function loadConceptsFromBundle(bundleDir: string): Promise<Concept[]> {
     }
 
     try {
-      const parsed = parseConcept(await fs.readFile(file, "utf-8"));
+      const rawText = await fs.readFile(file, "utf-8");
+      const parsed = parseConcept(rawText);
       if (!parsed.hasFrontmatter) {
         cacheParsedConcept(file, sig, null);
         return null;
@@ -360,6 +366,8 @@ async function loadConceptsFromBundle(bundleDir: string): Promise<Concept[]> {
         tags: Array.isArray(fm.tags) ? fm.tags.filter((t): t is string => typeof t === "string") : [],
         confidence: typeof fm.confidence === "string" ? fm.confidence : "high",
         pinned: fm.pinned === true,
+        links: extractFrontmatterLinks(rawText, fm.links),
+        ...(typeof fm.last_verified === "string" && fm.last_verified.trim() ? { last_verified: fm.last_verified.trim() } : {}),
         relPath,
       };
       cacheParsedConcept(file, sig, concept);
@@ -377,8 +385,47 @@ async function loadConceptsFromBundle(bundleDir: string): Promise<Concept[]> {
   return results;
 }
 
+/** Extract frontmatter `links` from either `parseConcept`'s inline array/string
+ *  or a multi-line YAML list inside the leading `---` block. */
+function extractFrontmatterLinks(rawText: string, parsedValue: unknown): string[] {
+  if (Array.isArray(parsedValue)) {
+    const arr = parsedValue
+      .filter((l): l is string => typeof l === "string")
+      .map(l => l.trim())
+      .filter(Boolean);
+    if (arr.length > 0) return arr;
+  } else if (typeof parsedValue === "string" && parsedValue.trim()) {
+    return [parsedValue.trim()];
+  }
+  const lines = rawText.split("\n");
+  if (lines[0]?.trim() !== "---") return [];
+  const out: string[] = [];
+  let inLinks = false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    if (trimmed === "---") break;
+    if (!inLinks) {
+      if (/^links\s*:\s*$/.test(trimmed)) inLinks = true;
+      continue;
+    }
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const itemMatch = line.match(/^\s*-\s+(.+)$/);
+    if (itemMatch) {
+      let item = itemMatch[1]!.trim();
+      if ((item.startsWith('"') && item.endsWith('"')) || (item.startsWith("'") && item.endsWith("'"))) {
+        item = item.slice(1, -1).trim();
+      }
+      if (item) out.push(item);
+    } else if (!/^\s+/.test(line)) {
+      break;
+    }
+  }
+  return out;
+}
+
 /** Store a per-file parse result under its stat signature, evicting the oldest
- *  entry once at capacity (Map preserves insertion order → FIFO/LRU). */
+ *  entry once at capacity (Map preserves insertion order → LRU). */
 function cacheParsedConcept(file: string, sig: string, concept: Concept | null): void {
   parsedConceptCache.delete(file);
   if (parsedConceptCache.size >= PARSED_CONCEPT_CACHE_CAP) {
@@ -388,10 +435,31 @@ function cacheParsedConcept(file: string, sig: string, concept: Concept | null):
   parsedConceptCache.set(file, { sig, concept });
 }
 
-/** Tokenize a free-text query into distinct lowercased keywords (len ≥ 3). */
+const HANGUL_RE = /[\uAC00-\uD7A3]/;
+
+/** Tokenize text into distinct lowercased Unicode words plus sliding 2-char
+ *  Hangul bigrams so Korean compound nouns (e.g. `메모리관리`) match constituent
+ *  terms (`메모리`, `관리`). Keeps 2-char meaningful tokens (`db`, `fs`, `ai`)
+ *  and single-syllable Hangul tokens (`봇`). */
+function tokenizeText(text?: string): string[] {
+  if (!text) return [];
+  const out = new Set<string>();
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  for (const w of words) {
+    const hasHangul = HANGUL_RE.test(w);
+    if (w.length >= 2 || hasHangul) out.add(w);
+    if (hasHangul && w.length >= 2) {
+      for (let i = 0; i <= w.length - 2; i++) {
+        out.add(w.slice(i, i + 2));
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+/** Tokenize a free-text query into distinct lowercased Unicode keywords & Hangul bigrams. */
 function tokenize(query?: string): string[] {
-  if (!query) return [];
-  return Array.from(new Set((query.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(t => t.length >= 3)));
+  return tokenizeText(query);
 }
 
 /** Corpus statistics for IDF (inverse document frequency) weighting: total concept
@@ -439,10 +507,7 @@ function searchableText(concept: Concept): string {
 export function buildCorpusStats(concepts: Concept[]): CorpusStats {
   const df = new Map<string, number>();
   for (const c of concepts) {
-    const text = searchableText(c);
-    // Distinct tokens of THIS concept (length ≥ 3, mirroring tokenize) so each
-    // concept contributes at most 1 to a token's document frequency.
-    const seen = new Set((text.match(/[a-z0-9]+/g) ?? []).filter(t => t.length >= 3));
+    const seen = tokenizeText(searchableText(c));
     for (const t of seen) df.set(t, (df.get(t) ?? 0) + 1);
   }
   return { n: concepts.length, df };
@@ -571,18 +636,37 @@ function priorityOrder(concepts: Concept[], query?: string, stats?: CorpusStats,
   }
 
   const fused = reciprocalRankFusion([lexicalOrder, graphOrder]);
+  const hasQuery = tokens.length > 0;
+  const STALE_RRF_DECAY = 0.75;
 
   return scored
-    .map(({ c, id, score }, i) => ({
-      concept: c,
-      i,
-      failure: c.type === "FailedAttempt" && score > 0,
-      core: c.confidence === "high",
-      rrf: fused.get(id) ?? 0,
-    }))
+    .map(({ c, id, score }, i) => {
+      const stale = !c.pinned && Boolean(c.last_verified) && isConceptStale(c, { staleDays: 30 });
+      const rawRrf = fused.get(id) ?? 0;
+      return {
+        concept: c,
+        i,
+        failure: c.type === "FailedAttempt" && score > 0,
+        hasRrf: hasQuery && rawRrf > 0,
+        core: c.confidence === "high",
+        stale,
+        rrf: stale ? rawRrf * STALE_RRF_DECAY : rawRrf,
+      };
+    })
     .sort((a, b) => {
       if (a.failure !== b.failure) return a.failure ? -1 : 1;
+      // When a query is present, matched concepts (lexical or 1-hop graph) rank
+      // ahead of unqueried `confidence: "high"` concepts so core noise cannot
+      // crowd out high-RRF query matches.
+      if (hasQuery && a.hasRrf !== b.hasRrf) return a.hasRrf ? -1 : 1;
+      if (hasQuery && a.hasRrf && b.hasRrf) {
+        if (b.rrf !== a.rrf) return b.rrf - a.rrf;
+        if (a.stale !== b.stale) return a.stale ? 1 : -1;
+        if (a.core !== b.core) return a.core ? -1 : 1;
+        return a.i - b.i;
+      }
       if (a.core !== b.core) return a.core ? -1 : 1;
+      if (a.stale !== b.stale) return a.stale ? 1 : -1;
       if (b.rrf !== a.rrf) return b.rrf - a.rrf;
       return a.i - b.i;
     })
@@ -683,6 +767,69 @@ function selectWithinBudget(concepts: Concept[], query: string | undefined, budg
  *  The memory text is MODEL-DISTILLED from session transcripts (which include tool
  *  outputs — file contents, web results), so it is injection-hardened like subagent
  *  reports: tag-breakout sequences are neutralized and the block is framed as DATA. */
+/** Optional read-only candidate prefilter backed by `.jeo/db/jeo.db`'s
+ *  `kg_entities` table when a bundle exceeds 200 concepts. Never writes, never
+ *  required, and swallows all errors gracefully. */
+async function prefilterConceptsWithKg(cwd: string, concepts: Concept[], query?: string): Promise<Concept[]> {
+  if (concepts.length <= 200 || !query || !query.trim()) return concepts;
+  const dbPath = path.join(cwd, ".jeo", "db", "jeo.db");
+  if (!existsSync(dbPath)) return concepts;
+  const tokens = tokenizeText(query).filter(t => t.length >= 2 || HANGUL_RE.test(t)).slice(0, 8);
+  if (tokens.length === 0) return concepts;
+  let db: import("bun:sqlite").Database | null = null;
+  try {
+    const { Database } = await import("bun:sqlite");
+    const conn = new Database(dbPath, { readonly: true });
+    db = conn;
+    const hasTable = conn.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_entities' LIMIT 1").get();
+    if (!hasTable) return concepts;
+    const cols = conn.query("PRAGMA table_info(kg_entities)").all() as { name?: string }[];
+    const wanted = new Set(["name", "title", "label", "path", "rel_path", "entity_key", "key"]);
+    const textCols = cols
+      .map(c => c.name)
+      .filter((n): n is string => typeof n === "string" && wanted.has(n.toLowerCase()));
+    if (textCols.length === 0) return concepts;
+    const hasRows = conn.query("SELECT 1 FROM kg_entities LIMIT 1").get();
+    if (!hasRows) return concepts;
+    const terms = new Set<string>();
+    const whereClause = textCols.map(col => `"${col}" LIKE ?`).join(" OR ");
+    const sql = `SELECT ${textCols.map(col => `"${col}"`).join(", ")} FROM kg_entities WHERE ${whereClause} LIMIT 100`;
+    for (const token of tokens) {
+      const pattern = `%${token}%`;
+      const rows = conn.query(sql).all(...textCols.map(() => pattern)) as Record<string, unknown>[];
+      for (const row of rows) {
+        for (const col of textCols) {
+          const val = row[col];
+          if (typeof val === "string") {
+            const clean = val.trim().toLowerCase();
+            if (clean.length >= 2 || HANGUL_RE.test(clean)) terms.add(clean);
+          }
+        }
+      }
+    }
+    if (terms.size === 0) return concepts;
+    const termList = Array.from(terms);
+    const kept: Concept[] = [];
+    let matchedCount = 0;
+    for (const c of concepts) {
+      if (c.pinned || c.type === "FailedAttempt") {
+        kept.push(c);
+        continue;
+      }
+      const hay = `${c.title} ${c.relPath} ${c.tags.join(" ")}`.toLowerCase();
+      if (termList.some(t => hay.includes(t))) {
+        kept.push(c);
+        matchedCount++;
+      }
+    }
+    return matchedCount > 0 ? kept : concepts;
+  } catch {
+    return concepts;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
 export async function memoryPromptSection(cwd: string, query?: string, legacy: boolean = jeoEnv("MEMORY_LEGACY") === "1"): Promise<string> {
   if (jeoEnv("NO_MEMORY") === "1") return "";
   if (currentSandboxExecution()) return sandboxMemory("prompt", cwd, { query, legacy });
@@ -694,7 +841,8 @@ export async function memoryPromptSection(cwd: string, query?: string, legacy: b
     return memory ? frameMemory(memory) : "";
   }
   // Prefer the OKF concept bundle (budget-selected); fall back to legacy MEMORY.md.
-  const concepts = await loadConcepts(cwd);
+  const allConcepts = await loadConcepts(cwd);
+  const concepts = allConcepts.length > 200 ? await prefilterConceptsWithKg(cwd, allConcepts, query) : allConcepts;
   let memory = concepts.length > 0
     ? renderConcepts(selectWithinBudget(concepts, query, MEMORY_INJECT_MAX_CHARS))
     : await loadMemory(cwd);
@@ -922,6 +1070,57 @@ async function upsertConceptFile(
   return relPath;
 }
 
+/** Max existing concepts included in one retrieve-then-upsert distill prompt. */
+export const DISTILL_MAX_EXISTING_CONCEPTS = 15;
+
+/** Retrieve-then-upsert selector: keeps ALL existing concepts when ≤ maxCount
+ *  (preserving small-bundle behavior), otherwise ranks against the transcript /
+ *  legacy text and returns only the top maxCount (exact title matches & pinned
+ *  invariants prioritized, bounded cleanly so prompt size stays O(1) at scale). */
+export function selectExistingConceptsForDistill(
+  existingConcepts: Record<string, unknown>[],
+  queryText: string,
+  maxCount = DISTILL_MAX_EXISTING_CONCEPTS,
+): Record<string, unknown>[] {
+  if (existingConcepts.length <= maxCount) return existingConcepts;
+  const wrapped: Concept[] = existingConcepts.map((raw, i) => ({
+    type: typeof raw.type === "string" ? raw.type : "RepoFact",
+    title: typeof raw.title === "string" ? raw.title : "",
+    description: typeof raw.description === "string" ? raw.description : "",
+    body: typeof raw.body === "string" ? raw.body : "",
+    tags: Array.isArray(raw.tags) ? raw.tags.filter((t): t is string => typeof t === "string") : [],
+    confidence: typeof raw.confidence === "string" ? raw.confidence : "high",
+    pinned: raw.pinned === true,
+    relPath: typeof raw.path === "string" ? raw.path : `concept-${i}.md`,
+  }));
+  const tokens = tokenizeText(queryText);
+  const stats = buildCorpusStats(wrapped);
+  const queryLower = queryText.toLowerCase();
+  return existingConcepts
+    .map((raw, i) => {
+      const c = wrapped[i]!;
+      const titleLower = c.title.trim().toLowerCase();
+      const exactTitle = (titleLower.length >= 2 || HANGUL_RE.test(titleLower)) && queryLower.includes(titleLower);
+      return {
+        raw,
+        i,
+        exactTitle,
+        pinned: c.pinned,
+        score: scoreConcept(c, tokens, stats),
+        core: c.confidence === "high",
+      };
+    })
+    .sort((a, b) => {
+      if (a.exactTitle !== b.exactTitle) return a.exactTitle ? -1 : 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.core !== b.core) return a.core ? -1 : 1;
+      return a.i - b.i;
+    })
+    .slice(0, maxCount)
+    .map(item => item.raw);
+}
+
 interface DistillInput { existingConcepts: Record<string, unknown>[] }
 
 async function loadDistillInput(cwd: string): Promise<DistillInput> {
@@ -932,8 +1131,10 @@ async function loadDistillInput(cwd: string): Promise<DistillInput> {
     const relPath = path.relative(bundleDir, file);
     if (isReservedFile(relPath)) continue;
     try {
-      const parsed = parseConcept(await fs.readFile(file, "utf-8"));
+      const rawText = await fs.readFile(file, "utf-8");
+      const parsed = parseConcept(rawText);
       if (!parsed.hasFrontmatter) continue;
+      const links = extractFrontmatterLinks(rawText, parsed.frontmatter.links);
       existingConcepts.push({
         type: parsed.frontmatter.type,
         title: parsed.frontmatter.title || "",
@@ -941,7 +1142,8 @@ async function loadDistillInput(cwd: string): Promise<DistillInput> {
         body: parsed.body,
         tags: parsed.frontmatter.tags,
         confidence: parsed.frontmatter.confidence,
-        links: parsed.frontmatter.links,
+        ...(parsed.frontmatter.pinned === true ? { pinned: true } : {}),
+        links: links.length > 0 ? links : parsed.frontmatter.links,
         path: relPath,
       });
     } catch {}
@@ -1049,6 +1251,12 @@ export async function distillSessionMemory(
     // OKF conformance. Feed its content into the merge context so its learnings
     // are absorbed into concepts, then archive it on a successful JSON distill.
     const legacyDoc = await loadMemory(cwd);
+    const transcript = transcriptTail(history);
+    const selectedExisting = selectExistingConceptsForDistill(
+      existingConcepts,
+      `${legacyDoc}\n${transcript}`,
+      DISTILL_MAX_EXISTING_CONCEPTS,
+    );
 
     const prompt: Message[] = [
       {
@@ -1084,9 +1292,9 @@ export async function distillSessionMemory(
       {
         role: "user",
         content:
-          `Existing concepts:\n${JSON.stringify(existingConcepts, null, 2)}\n\n` +
+          `Existing concepts:\n${JSON.stringify(selectedExisting, null, 2)}\n\n` +
           (legacyDoc ? `Legacy single-doc memory to fold into concepts:\n${legacyDoc}\n\n` : "") +
-          `Session transcript (tail):\n${transcriptTail(history)}`
+          `Session transcript (tail):\n${transcript}`
       }
     ];
 

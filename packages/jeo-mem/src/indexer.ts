@@ -5,8 +5,8 @@ import { basename, join, relative, resolve } from "node:path";
 import { chunkMarkdown } from "./chunk-md.ts";
 import { rebuildEdges } from "./edges.ts";
 import { extractScript, isScript } from "./extract.ts";
+import { isIgnoredDir } from "./ignore.ts";
 
-const IGNORE_DIRS = new Set(["node_modules", "dist", ".git", ".jeo", ".jeopi", ".mex", "coverage", "build", "graphify-out", "llm-wiki", "Library", "gen", "target", "__pycache__"]);
 const MAX_FILE_BYTES = 1_000_000;
 
 export interface IndexStats { scanned: number; added: number; changed: number; removed: number; unchanged: number; ms: number }
@@ -24,7 +24,7 @@ function* walk(root: string, dir = root): Generator<string> {
     if (e.isSymbolicLink()) continue;
     if (e.name.startsWith(".") && e.isDirectory() && e.name !== ".") continue;
     if (e.isDirectory()) {
-      if (!IGNORE_DIRS.has(e.name)) yield* walk(root, join(dir, e.name));
+      if (!isIgnoredDir(e.name)) yield* walk(root, join(dir, e.name));
     } else if (e.isFile() && (isScript(e.name) || e.name.endsWith(".md"))) yield join(dir, e.name);
   }
 }
@@ -168,12 +168,11 @@ export function indexDir(db: Database, root: string, opts: { rebuild?: boolean; 
         continue;
       }
       if (!stat.isFile()) continue;
-      seen.add(rel);
       st.scanned++;
       if (stat.size > MAX_FILE_BYTES) continue;
       const mtime = Math.floor(stat.mtimeMs);
       const prev = existing.get(rel);
-      if (prev && prev.mtime === mtime) { st.unchanged++; continue; }
+      if (prev && prev.mtime === mtime) { seen.add(rel); st.unchanged++; continue; }
       let text: string;
       try {
         text = readFileSync(abs, "utf8");
@@ -181,6 +180,7 @@ export function indexDir(db: Database, root: string, opts: { rebuild?: boolean; 
         continue;
       }
       if (text.slice(0, 4096).includes("\0")) continue;
+      seen.add(rel);
       const digest = Bun.hash(text).toString(36);
       if (prev && prev.digest === digest) { updFile.run(digest, mtime, new Date().toISOString(), prev.id); st.unchanged++; continue; }
       let fileId: number;

@@ -17,6 +17,7 @@ import {
   multiImpact,
   multiSearch,
   multiStats,
+  type Hit,
 } from "../../packages/jeo-mem/src/index";
 import { jeoEnv } from "../util/env";
 import type { ToolHandler } from "./engine";
@@ -98,6 +99,106 @@ interface DbEntry {
 /** Per-cwd bounded LRU DB + freshness cache — avoids re-opening on every tool call without leaking FDs. */
 const MAX_DB_CACHE = 4;
 const dbCache = new Map<string, DbEntry>();
+let exitCleanupRegistered = false;
+
+function ensureExitCleanup(): void {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const entry of dbCache.values()) {
+      try { entry.db.close(); } catch {}
+      try { entry.extDb?.close(); } catch {}
+    }
+    dbCache.clear();
+  });
+}
+
+function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+const FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|rs|py|go|java|kt|kts|cs|cpp|cc|cxx|c|h|hpp|rb|php|swift|md|mdx|json|toml|yaml|yml|sql|sh)$/i;
+
+function extractPathCandidates(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const rawTokens = text.split(/[\s`'"()[\]{}<>,;]+/);
+  for (const raw of rawTokens) {
+    let tok = raw.replace(/\\/g, "/").replace(/:\d+(?::\d+)?$/, "").replace(/^\.\//, "");
+    if (!tok || /^[a-z][a-z0-9+.-]*:\/\//i.test(tok)) continue;
+    // Ignore bare slash commands like `/help`, but keep paths like `src/bot/protocol.ts` or `README.md`.
+    const hasSlash = tok.includes("/") && !tok.startsWith("/");
+    const hasExt = FILE_EXT_RE.test(tok);
+    if (!hasSlash && !hasExt) continue;
+    tok = tok.replace(/^\/+/, "").replace(/[.:]+$/, "");
+    if (!tok || tok === ".") continue;
+    if (!seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, "\\$&");
+}
+
+function searchByPath(dbs: ReturnType<typeof openDb>[], candidates: string[], limit: number): Hit[] {
+  const hits: Hit[] = [];
+  const seen = new Set<string>();
+  const addHit = (h: Hit) => {
+    const k = `${h.type}|${h.path}|${h.start}|${h.end}|${h.label}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    hits.push(h);
+  };
+  for (const cand of candidates) {
+    const suffixPat = `%/${escapeLike(cand)}`;
+    for (const db of dbs) {
+      if (!db || hits.length >= limit) continue;
+      const remaining = limit - hits.length;
+      try {
+        const nodeRows = db.query(
+          `SELECT 'symbol' AS type, f.path AS path, n.start_line AS start, n.end_line AS end, n.kind || ' ' || n.name AS label ` +
+          `FROM code_nodes n JOIN code_files f ON f.id = n.file_id ` +
+          `WHERE f.path = ? OR f.path LIKE ? ESCAPE '\\' ` +
+          `ORDER BY CASE WHEN f.path = ? THEN 0 ELSE 1 END, CASE WHEN n.kind = 'module' THEN 1 ELSE 0 END, n.start_line ` +
+          `LIMIT ?`,
+        ).all(cand, suffixPat, cand, remaining) as Hit[];
+        for (const r of nodeRows) addHit(r);
+      } catch {
+        // Table absent or legacy DB schema — continue cleanly.
+      }
+      if (hits.length >= limit) break;
+      try {
+        const chunkRows = db.query(
+          `SELECT 'doc' AS type, f.path AS path, c.start_line AS start, c.end_line AS end, c.heading AS label ` +
+          `FROM code_chunks c JOIN code_files f ON f.id = c.file_id ` +
+          `WHERE f.path = ? OR f.path LIKE ? ESCAPE '\\' ` +
+          `ORDER BY CASE WHEN f.path = ? THEN 0 ELSE 1 END, c.start_line ` +
+          `LIMIT ?`,
+        ).all(cand, suffixPat, cand, limit - hits.length) as Hit[];
+        for (const r of chunkRows) addHit(r);
+      } catch {
+        // Table absent or legacy DB schema — continue cleanly.
+      }
+    }
+    if (hits.length >= limit) break;
+  }
+  return hits.slice(0, limit);
+}
+
+function searchWithPathPreference(dbs: ReturnType<typeof openDb>[], query: string, limit: number): Hit[] {
+  const candidates = extractPathCandidates(query);
+  if (candidates.length > 0) {
+    const pathHits = searchByPath(dbs, candidates, limit);
+    if (pathHits.length > 0) return pathHits;
+  }
+  return multiSearch(dbs, query, limit);
+}
 
 function refreshTtlMs(): number {
   const raw = Number(jeoEnv("DB_REFRESH_MS") ?? "");
@@ -109,7 +210,8 @@ export function markJeoxDirty(cwd: string): void {
   if (entry) entry.dirty = true;
 }
 
-function getFreshDb(cwd: string, opts: { sync?: boolean } = {}): DbEntry {
+function getFreshDb(cwd: string, opts: { sync?: boolean; syncIfEmpty?: boolean } = {}): DbEntry {
+  ensureExitCleanup();
   const key = path.resolve(cwd);
   const dbPath = path.join(key, ".jeo", "db", "jeo.db");
   const extDbPath = resolveExtDbPath(dbPath);
@@ -152,10 +254,17 @@ function getFreshDb(cwd: string, opts: { sync?: boolean } = {}): DbEntry {
     entry = { db, dbPath, extDb, extDbPath, isMemory, lastSyncAt: 0, dirty: true };
     dbCache.set(key, entry);
   }
-  if (opts.sync !== false) {
+  if (opts.sync !== false || opts.syncIfEmpty === true) {
     let emptyDb = false;
-    try { emptyDb = !hasIndexedFiles(entry.db); } catch { emptyDb = true; }
-    if (entry.dirty || emptyDb || Date.now() - entry.lastSyncAt >= refreshTtlMs()) {
+    try {
+      emptyDb = !hasIndexedFiles(entry.db) && !(entry.extDb !== null && hasIndexedFiles(entry.extDb));
+    } catch {
+      emptyDb = true;
+    }
+    const shouldSync = opts.sync !== false
+      ? (entry.dirty || emptyDb || Date.now() - entry.lastSyncAt >= refreshTtlMs())
+      : emptyDb;
+    if (shouldSync) {
       let synced = false;
       try {
         indexDir(entry.db, key);
@@ -204,9 +313,10 @@ export function jeoxScopePromptSection(cwd: string, query?: string, opts?: { max
   if (!hasProjectMarkers) return "";
 
   try {
-    const entry = getFreshDb(key, { sync: true });
+    // Hot path: skip synchronous directory / llm-wiki scan once `code_files` is populated.
+    const entry = getFreshDb(key, { sync: false, syncIfEmpty: true });
     const dbs = [entry.db, ...(entry.extDb ? [entry.extDb] : [])];
-    const hits = multiSearch(dbs, q, opts?.maxHits ?? 5);
+    const hits = searchWithPathPreference(dbs, q, clampInt(opts?.maxHits, 5, 1, 100));
     if (hits.length === 0) return "";
     const lines = hits.map(h => `- [${h.type}] ${h.path}:${h.start}-${h.end} — ${h.label}`);
     return (
@@ -237,9 +347,9 @@ export function createJeoxTool(): ToolHandler {
 
     const name = String(args.name ?? args.target ?? "").trim();
     const query = String(args.query ?? args.q ?? name).trim();
-    const limit = Number(args.limit ?? 5);
+    const limit = clampInt(args.limit, 5, 1, 100);
     const strict = !!args.strict;
-    const depth = Number(args.depth ?? 3);
+    const depth = clampInt(args.depth, 3, 1, 5);
     const rebuild = !!args.rebuild;
 
     try {
@@ -280,7 +390,7 @@ export function createJeoxTool(): ToolHandler {
         }
         case "scope": {
           if (!query) return { success: false, output: "", error: `scope requires a task "query" string.` };
-          const rawHits = multiSearch(dbs, query, limit);
+          const rawHits = searchWithPathPreference(dbs, query, limit);
           const hits = await rerankHitsWithQev(query, rawHits, typeof args.rerank === "boolean" ? args.rerank : undefined);
           const manifest = { meta: { task: query, hits: hits.length, preview: "none" }, hits };
           return { success: true, output: JSON.stringify(manifest, null, 2) };

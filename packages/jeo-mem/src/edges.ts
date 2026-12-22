@@ -3,7 +3,173 @@ import { dirname, join, normalize } from "node:path";
 
 export type Conf = "local" | "import" | "name";
 const MAX_AMBIGUOUS = 5;
-const EXTS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".rs"];
+const EXTS = [
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+  ".py", ".rs",
+  ".c", ".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx", ".h",
+  ".cs", ".go", ".java", ".kt", ".kts", ".swift", ".rb", ".php", ".sh", ".bash", ".zsh",
+];
+const NOISY_RECV_METHODS = new Set([
+  "push", "pop", "map", "get", "set", "log", "filter", "slice", "join", "split",
+  "trim", "keys", "values", "entries", "forEach", "includes", "find", "some",
+  "every", "reduce", "concat", "shift", "unshift", "splice", "sort", "reverse",
+  "has", "delete", "clear", "add", "size",
+]);
+
+function langFamily(path: string): string {
+  const lower = path.toLowerCase();
+  if (/\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/.test(lower)) return "js";
+  if (lower.endsWith(".py")) return "py";
+  if (lower.endsWith(".rs")) return "rs";
+  if (/\.(sh|bash|zsh)$/.test(lower)) return "sh";
+  if (lower.endsWith(".rb")) return "rb";
+  if (lower.endsWith(".php")) return "php";
+  if (/\.(c|h|cpp|hpp|cc|hh|cxx|hxx|cs|go|java|kt|kts|swift)$/.test(lower)) return "ext";
+  return "other";
+}
+
+function normalizePosix(p: string): string {
+  return normalize(p).replaceAll("\\", "/");
+}
+
+function lookupRustModule(
+  baseDir: string,
+  segs: readonly string[],
+  pathToId: ReadonlyMap<string, number>,
+): number | null {
+  if (segs.length === 0) {
+    for (const rootFile of ["lib.rs", "main.rs", "mod.rs"]) {
+      const candidate = normalizePosix(join(baseDir, rootFile));
+      const id = pathToId.get(candidate);
+      if (id !== undefined) return id;
+    }
+    return null;
+  }
+  const trySegs = (parts: readonly string[]): number | null => {
+    const joined = normalizePosix(join(baseDir, ...parts));
+    for (const t of [`${joined}.rs`, normalizePosix(join(joined, "mod.rs"))]) {
+      const id = pathToId.get(t);
+      if (id !== undefined) return id;
+    }
+    return null;
+  };
+  const direct = trySegs(segs);
+  if (direct !== null) return direct;
+  if (segs.length >= 2) {
+    const parent = trySegs(segs.slice(0, -1));
+    if (parent !== null) return parent;
+  }
+  if (segs.length === 1) {
+    for (const rootFile of ["lib.rs", "main.rs", "mod.rs"]) {
+      const candidate = normalizePosix(join(baseDir, rootFile));
+      const id = pathToId.get(candidate);
+      if (id !== undefined) return id;
+    }
+  }
+  return null;
+}
+
+function findRustCrateSrcDirs(fromPath: string, pathToId: ReadonlyMap<string, number>): string[] {
+  const dirs: string[] = [];
+  const posix = fromPath.replaceAll("\\", "/");
+  const idx = posix.indexOf("/src/");
+  if (idx !== -1) {
+    dirs.push(posix.slice(0, idx + 4));
+  } else if (posix.startsWith("src/")) {
+    dirs.push("src");
+  }
+  let cur = dirname(posix);
+  for (let i = 0; i < 8; i++) {
+    const srcCandidate = cur === "." ? "src" : `${cur}/src`;
+    if (!dirs.includes(srcCandidate)) {
+      for (const rootFile of ["lib.rs", "main.rs"]) {
+        if (pathToId.has(`${srcCandidate}/${rootFile}`)) {
+          dirs.push(srcCandidate);
+          break;
+        }
+      }
+    }
+    if (!dirs.includes(cur)) dirs.push(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (!dirs.includes("src")) dirs.push("src");
+  return dirs;
+}
+
+function resolveRustImportSpec(
+  fromPath: string,
+  spec: string,
+  pathToId: ReadonlyMap<string, number>,
+): number | null {
+  const posix = fromPath.replaceAll("\\", "/");
+  const rawSegs = spec.split("::").filter(Boolean);
+  if (rawSegs.length === 0) return null;
+
+  if (rawSegs[0] === "crate") {
+    const segs = rawSegs.slice(1);
+    for (const baseDir of findRustCrateSrcDirs(posix, pathToId)) {
+      const hit = lookupRustModule(baseDir, segs, pathToId);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
+  const baseName = posix.slice(posix.lastIndexOf("/") + 1);
+  const isModRoot = baseName === "mod.rs" || baseName === "lib.rs" || baseName === "main.rs";
+  if (rawSegs[0] === "self") {
+    const segs = rawSegs.slice(1);
+    const curDir = dirname(posix);
+    const stemDir = normalizePosix(join(curDir, baseName.replace(/\.rs$/, "")));
+    const searchDirs = isModRoot ? [curDir] : [stemDir, curDir];
+    for (const d of searchDirs) {
+      const hit = lookupRustModule(d, segs, pathToId);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
+  if (rawSegs[0] === "super") {
+    let superCount = 0;
+    while (rawSegs[superCount] === "super") superCount++;
+    const segs = rawSegs.slice(superCount);
+    let dir = dirname(posix);
+    const climbs = isModRoot ? superCount : Math.max(0, superCount - 1);
+    for (let i = 0; i < climbs; i++) {
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    const hit = lookupRustModule(dir, segs, pathToId);
+    if (hit !== null) return hit;
+    if (!isModRoot && superCount === 1) {
+      const modSibling = lookupRustModule(dirname(dir), [dir.slice(dir.lastIndexOf("/") + 1), ...segs], pathToId);
+      if (modSibling !== null) return modSibling;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function resolveNameCandidates(
+  ref: Ref,
+  defsByName: ReadonlyMap<string, Def[]>,
+  idToPath: ReadonlyMap<number, string>,
+): Def[] {
+  if (ref.recv && NOISY_RECV_METHODS.has(ref.name)) return [];
+  const all = defsByName.get(ref.name);
+  if (!all || all.length === 0) return [];
+  const srcPath = idToPath.get(ref.file_id) ?? "";
+  // Markdown & @wiki/ docs reference symbols across any language via backticks.
+  if (srcPath.endsWith(".md") || srcPath.startsWith("@wiki/")) {
+    return all.length <= MAX_AMBIGUOUS ? all : [];
+  }
+  const srcFamily = langFamily(srcPath);
+  const matched = all.filter((d) => langFamily(idToPath.get(d.file_id) ?? "") === srcFamily);
+  return matched.length > 0 && matched.length <= MAX_AMBIGUOUS ? matched : [];
+}
 
 export interface RebuildEdgesOptions {
   full?: boolean;
@@ -40,6 +206,9 @@ function resolveImportSpec(
   spec: string,
   pathToId: ReadonlyMap<string, number>,
 ): number | null {
+  if (fromPath.endsWith(".rs")) {
+    return resolveRustImportSpec(fromPath, spec, pathToId);
+  }
   if (fromPath.endsWith(".py")) {
     const dotMatch = /^(\.+)(.*)$/.exec(spec);
     if (dotMatch) {
@@ -430,8 +599,8 @@ function tryIncrementalUpdate(
         }
         if (sameFile.length) { add(r.src_id, sameFile, r.kind, "local"); continue; }
       }
-      const cands = defsByName.get(r.name) ?? [];
-      if (cands.length > 0 && cands.length <= MAX_AMBIGUOUS) add(r.src_id, cands, r.kind, "name");
+      const cands = resolveNameCandidates(r, defsByName, idToPath);
+      if (cands.length > 0) add(r.src_id, cands, r.kind, "name");
     }
 
     for (const batch of chunkArray(dirtyList, PARAM_BATCH)) {
@@ -543,8 +712,8 @@ function fullRebuildEdges(db: Database, files: readonly FileRow[]): void {
       }
       if (sameFile.length) { add(r.src_id, sameFile, r.kind, "local"); continue; }
     }
-    const cands = defsByName.get(r.name) ?? [];
-    if (cands.length > 0 && cands.length <= MAX_AMBIGUOUS) add(r.src_id, cands, r.kind, "name");
+    const cands = resolveNameCandidates(r, defsByName, idToPath);
+    if (cands.length > 0) add(r.src_id, cands, r.kind, "name");
   }
 
   db.exec("DELETE FROM code_edges");

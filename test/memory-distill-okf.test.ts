@@ -352,3 +352,47 @@ test("loadConcepts keeps disk as the source of truth across add/edit/delete (mti
 
   await fs.rm(dir, { recursive: true, force: true });
 });
+
+test("retrieve-then-upsert distillation caps existing concepts sent to the prompt at <= 15", async () => {
+  const dir = await tmp();
+  const factsDir = path.join(dir, ".jeo", "memory", "facts");
+  await fs.mkdir(factsDir, { recursive: true });
+  for (let i = 0; i < 40; i++) {
+    const title = i === 37 ? "Parser Error Recovery" : `Unrelated Fact ${i}`;
+    const pinned = i === 38 ? "pinned: true\n" : "";
+    await fs.writeFile(
+      path.join(factsDir, `f-${i}.md`),
+      `---\ntype: RepoFact\ntitle: ${title}\n${pinned}description: desc ${i}\n---\nbody ${i}\n`,
+      "utf-8",
+    );
+  }
+
+  let capturedPrompt = "";
+  await mock.module("../src/agent/loop", () => ({
+    callLlm: async (messages: { role: string; content: string }[]) => {
+      capturedPrompt = messages.find(m => m.role === "user")?.content ?? "";
+      return JSON.stringify({ concepts: [] });
+    },
+  }));
+
+  const { distillSessionMemory, DISTILL_MAX_EXISTING_CONCEPTS } = await import("../src/agent/memory");
+  const history = [
+    { role: "system" as const, content: "sys" },
+    { role: "user" as const, content: "investigate Parser Error Recovery" },
+    { role: "assistant" as const, content: "checking parser logic" },
+    { role: "user" as const, content: "ok keep digging" },
+    { role: "assistant" as const, content: "Parser Error Recovery fixed" },
+  ];
+  const res = await distillSessionMemory(history, dir);
+  expect(res.updated).toBe(true);
+
+  const match = capturedPrompt.match(/Existing concepts:\n([\s\S]*?)\n\nSession transcript/);
+  expect(match).not.toBeNull();
+  const sent = JSON.parse(match![1]!) as { title: string }[];
+  expect(sent.length).toBeLessThanOrEqual(DISTILL_MAX_EXISTING_CONCEPTS);
+  expect(sent.length).toBe(15);
+  expect(sent.some(c => c.title === "Parser Error Recovery")).toBe(true);
+  expect(sent.some(c => c.title === "Unrelated Fact 38")).toBe(true); // pinned kept
+
+  await fs.rm(dir, { recursive: true, force: true });
+});

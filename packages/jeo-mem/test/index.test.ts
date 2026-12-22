@@ -236,3 +236,84 @@ test("incremental rebuildEdges matches full rebuild across edit, addition, remov
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Rust crate::/super::/self:: edges, comment/string brace safety, const/async/impl fns, and no TS->Rust push() false positives", () => {
+  const root = mkdtempSync(join(tmpdir(), "jm-rs-lang-"));
+  const db = openDb(":memory:");
+  try {
+    mkdirSync(join(root, "native", "jeo-botd", "src", "sub"), { recursive: true });
+    mkdirSync(join(root, "src"), { recursive: true });
+
+    writeFileSync(
+      join(root, "native", "jeo-botd", "Cargo.toml"),
+      '[package]\nname = "jeo-botd"\nversion = "0.1.0"\n',
+    );
+    writeFileSync(
+      join(root, "native", "jeo-botd", "src", "queue.rs"),
+      [
+        "pub struct Queue;",
+        "impl Queue {",
+        "    pub fn push(&self) {",
+        '        let _fmt = format!("{{}}"); // {',
+        '        let _raw = r#"{ not a brace }"#;',
+        "        /* nested /* { */ } comment */",
+        "        helper_inner();",
+        "    }",
+        "}",
+        "pub const fn calc_cap() -> usize { 64 }",
+        "pub async fn flush_async() { calc_cap(); }",
+        "const fn private_const() -> usize { 8 }",
+        "async fn helper_inner() { private_const(); }",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "native", "jeo-botd", "src", "sub", "worker.rs"),
+      [
+        "use crate::queue::{calc_cap, flush_async};",
+        "use super::util::format_item;",
+        "pub async fn run_worker() {",
+        "    let _n = calc_cap();",
+        "    flush_async();",
+        "    format_item();",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "native", "jeo-botd", "src", "sub", "util.rs"),
+      "pub fn format_item() {}\n",
+    );
+    writeFileSync(
+      join(root, "src", "caller.ts"),
+      [
+        "export function tsArrayOp(arr: string[], m: Map<string, number>) {",
+        '  arr.push("x");',
+        '  m.get("k");',
+        "  return arr.length;",
+        "}",
+      ].join("\n"),
+    );
+
+    indexDir(db, root);
+
+    // Rust const/async/impl functions indexed with accurate endLine despite braces in comments/strings
+    const pushDef = whereDefined(db, "push")[0];
+    expect(pushDef?.path).toBe("native/jeo-botd/src/queue.rs");
+    expect(pushDef?.kind).toBe("method");
+    expect(pushDef?.end).toBe(8);
+    expect(whereDefined(db, "calc_cap")[0]?.path).toBe("native/jeo-botd/src/queue.rs");
+    expect(whereDefined(db, "flush_async")[0]?.path).toBe("native/jeo-botd/src/queue.rs");
+    expect(whereDefined(db, "private_const")[0]?.path).toBe("native/jeo-botd/src/queue.rs");
+    expect(whereDefined(db, "helper_inner")[0]?.path).toBe("native/jeo-botd/src/queue.rs");
+
+    // crate:: and super:: resolve to import-confidence edges
+    expect(whoCalls(db, "calc_cap", { strict: true }).some((c) => c.name === "run_worker")).toBe(true);
+    expect(whoCalls(db, "flush_async", { strict: true }).some((c) => c.name === "run_worker")).toBe(true);
+    expect(whoCalls(db, "format_item", { strict: true }).some((c) => c.name === "run_worker")).toBe(true);
+
+    // TS arr.push() NEVER creates a false edge to Rust queue.rs::push
+    expect(whoCalls(db, "push").some((c) => c.path === "src/caller.ts")).toBe(false);
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -16,6 +16,8 @@ test("MCP_TOOLS definition contains required tools", () => {
   expect(toolNames).toContain("jeox_impact");
   expect(toolNames).toContain("jeox_search");
   expect(toolNames).toContain("jeox_build");
+  expect(toolNames).toContain("jeox_kg_query");
+  expect(toolNames).toContain("jeox_hybrid_search");
 });
 
 test("openDb recovers from corrupt DB bytes and falls back to :memory: on read-only path", () => {
@@ -223,5 +225,56 @@ test("openDb with { readOnly: false } throws descriptive error on read-only path
     chmodSync(roDir, 0o700);
     chmodSync(roCorruptDir, 0o700);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP server manages jeo-ext.db parity and serves jeox_kg_query and jeox_hybrid_search", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jm-mcp-ext-kg-"));
+  try {
+    mkdirSync(join(root, "scripts"), { recursive: true });
+    mkdirSync(join(root, ".jeo", "memory"), { recursive: true });
+    writeFileSync(join(root, "scripts", "deploy.sh"), "deploy_bot() {\n  restart_service\n}\n");
+    writeFileSync(join(root, "src.ts"), "export function deployCoordinator() { return 1; }\n");
+    writeFileSync(
+      join(root, ".jeo", "memory", "deploy.md"),
+      "---\ntitle: Bot Deploy\nlinks: [deployCoordinator]\n---\nUses `deployCoordinator` and [[Restart Flow]].\n",
+    );
+
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+    const proc = Bun.spawn(["bun", cliPath, "mcp", "--root", root], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reqs = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "jeox_build", arguments: {} } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "jeox_status", arguments: {} } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "jeox_where_defined", arguments: { name: "deploy_bot" } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "jeox_kg_query", arguments: { query: "Bot Deploy" } } },
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "jeox_hybrid_search", arguments: { query: "deployCoordinator", rerank: false } } },
+    ];
+    proc.stdin.write(reqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    proc.stdin.end();
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+
+    const responses = out.trim().split("\n").map((line) => JSON.parse(line));
+    const buildPayload = JSON.parse(responses[0].result.content[0].text);
+    expect(buildPayload.ext?.files).toBe(1);
+
+    const statusPayload = JSON.parse(responses[1].result.content[0].text);
+    expect(statusPayload.ext?.files).toBe(1);
+
+    const wherePayload = JSON.parse(responses[2].result.content[0].text);
+    expect(wherePayload[0]?.path).toBe("scripts/deploy.sh");
+
+    const kgPayload = JSON.parse(responses[3].result.content[0].text);
+    expect(kgPayload.seeds.some((e: { name: string }) => e.name === "Bot Deploy")).toBe(true);
+
+    const hybridPayload = JSON.parse(responses[4].result.content[0].text);
+    expect(hybridPayload.channelsUsed?.lexical).toBe(true);
+    expect(hybridPayload.hits.some((h: { path: string }) => h.path === "src.ts")).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,15 +1,19 @@
 #!/usr/bin/env bun
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { Database } from "bun:sqlite";
 import { openDb } from "./db.ts";
+import { appendEpisodicTurn, getEpisodicStats, searchEpisodicTurns } from "./episodic.ts";
 import { appendEvent } from "./events.ts";
+import { hybridSearch, indexDocumentVectors, rerankTexts } from "./hybrid.ts";
 import { indexDir } from "./indexer.ts";
 import { indexExtDir, resolveExtDbPath } from "./indexer-ext.ts";
+import { buildKnowledgeGraph, getKgStats, listKgCommunities, queryKnowledgeGraph } from "./kg.ts";
 import { isUnsafeDbRoot, runMcpServer } from "./mcp.ts";
+import { hasIndexedFiles } from "./query.ts";
 import { multiImpact, multiSearch, multiStats, multiWhatCalls, multiWhereDefined, multiWhoCalls } from "./query-multi.ts";
 
-const HELP = `jeo-mem <build|index|reindex|who-calls|what-calls|where-defined|impact|scope|query|status|stats|mcp> [arg] [--root|--repo DIR] [--db FILE] [-g GLOB] [--limit N] [--depth N] [--strict] [--full] [--json]`;
+const HELP = `jeo-mem <build|index|reindex|who-calls|what-calls|where-defined|impact|scope|query|search|status|stats|kg|vectors|episodic|mcp> [arg] [--root|--repo DIR] [--db FILE] [-g GLOB] [--limit N] [--depth N] [--strict] [--full] [--refresh] [--hybrid] [--lexical] [--rerank|--no-rerank] [--json]`;
 
 function resolveDbPath(root: string, explicit?: string): string {
   if (explicit) return explicit;
@@ -28,7 +32,10 @@ export async function runCli(argv: string[], out: (s: string) => void = console.
     const a = argv[i]!;
     if (a === "--strict") flags.strict = "1";
     else if (a === "--full") flags.full = "1";
+    else if (a === "--refresh") flags.refresh = "1";
     else if (a === "--json") flags.json = "1";
+    else if (a === "--hybrid") flags.hybrid = "1";
+    else if (a === "--lexical") flags.lexical = "1";
     else if (a === "--rerank") flags.rerank = "1";
     else if (a === "--no-rerank") flags.rerank = "0";
     else if (a === "-g" || a === "--glob") globs.push(argv[++i] ?? "");
@@ -65,13 +72,27 @@ export async function runCli(argv: string[], out: (s: string) => void = console.
     return 1;
   }
 
+  const sub = rest[0] ?? "";
   if ((cmd === "status" || cmd === "stats") && !existsSync(dbPath) && !existsSync(extDbPath) && dbPath !== ":memory:") {
     out(JSON.stringify({ repo: root, db: dbPath, exists: false, files: 0, nodes: 0, edges: 0, chunks: 0 }));
     return 0;
   }
+  if (cmd === "kg" && sub === "stats" && !existsSync(dbPath) && dbPath !== ":memory:") {
+    out(JSON.stringify({ repo: root, db: dbPath, exists: false, entities: 0, relations: 0, communities: 0 }));
+    return 0;
+  }
+  if (cmd === "episodic" && sub === "stats" && !existsSync(dbPath) && dbPath !== ":memory:") {
+    out(JSON.stringify({ repo: root, db: dbPath, exists: false, total: 0, undistilled: 0, distilled: 0, latestTs: null }));
+    return 0;
+  }
 
   const isBuildCmd = cmd === "build" || cmd === "index" || cmd === "reindex";
-  const db = openDb(dbPath, isBuildCmd ? { readOnly: false } : undefined);
+  const isWriteCmd =
+    isBuildCmd ||
+    (cmd === "kg" && sub === "build") ||
+    cmd === "vectors" ||
+    (cmd === "episodic" && sub === "append");
+  const db = openDb(dbPath, isWriteCmd ? { readOnly: false } : undefined);
   let extDb: Database | null = null;
   const j = (o: unknown) => out(JSON.stringify(o));
   const emitRows = <T,>(rows: T[]) => {
@@ -79,13 +100,34 @@ export async function runCli(argv: string[], out: (s: string) => void = console.
     else rows.forEach(j);
   };
   try {
-    extDb = isBuildCmd || existsSync(extDbPath) ? openDb(extDbPath, isBuildCmd ? { readOnly: false } : undefined) : null;
+    const shouldOpenExt = isBuildCmd || flags.refresh === "1" || existsSync(extDbPath);
+    extDb = shouldOpenExt ? openDb(extDbPath, isBuildCmd || flags.refresh === "1" ? { readOnly: false } : undefined) : null;
     const dbs = extDb ? [db, extDb] : [db];
     const ensureIndexed = () => {
+      if (flags.refresh !== "1") {
+        const hasMain = hasIndexedFiles(db);
+        const hasExt = extDb ? hasIndexedFiles(extDb) : false;
+        if (hasMain || hasExt) return;
+      }
       try { indexDir(db, root, { wikiRoot: flags["wiki-root"] || undefined }); } catch { /* best-effort incremental refresh */ }
       if (extDb) {
         try { indexExtDir(extDb, root); } catch { /* best-effort incremental refresh */ }
       }
+    };
+    const runLexicalSearch = async (queryText: string) => {
+      const hits = multiSearch(dbs, queryText, limit, globs.length > 0 ? globs : undefined);
+      if (flags.rerank === "1" && hits.length > 0) {
+        const rr = await rerankTexts(queryText, hits.map((h) => `${h.label}\n${h.path}`));
+        if (!("error" in rr) && rr.scores.length > 0) {
+          const scoreMap = new Map<number, number>();
+          for (const s of rr.scores) scoreMap.set(s.index, s.relevanceScore);
+          return hits
+            .map((h, i) => ({ h, score: scoreMap.get(i) ?? -Infinity }))
+            .sort((a, b) => b.score - a.score)
+            .map((x) => x.h);
+        }
+      }
+      return hits;
     };
     switch (cmd) {
       case "build":
@@ -118,14 +160,123 @@ export async function runCli(argv: string[], out: (s: string) => void = console.
       case "query":
       case "search":
         ensureIndexed();
-        emitRows(multiSearch(dbs, arg, limit, globs.length > 0 ? globs : undefined));
+        if (flags.hybrid === "1" && flags.lexical !== "1") {
+          const res = await hybridSearch(db, arg, {
+            limit,
+            rerank: flags.rerank !== "0",
+            globs: globs.length > 0 ? globs : undefined,
+          });
+          j(res);
+        } else {
+          emitRows(await runLexicalSearch(arg));
+        }
         return 0;
       case "scope": {
         ensureIndexed();
-        const hits = multiSearch(dbs, arg, limit, globs.length > 0 ? globs : undefined);
-        j({ meta: { task: arg, hits: hits.length, preview: "none" } });
-        hits.forEach(j);
+        if (flags.hybrid === "1" && flags.lexical !== "1") {
+          const res = await hybridSearch(db, arg, {
+            limit,
+            rerank: flags.rerank !== "0",
+            globs: globs.length > 0 ? globs : undefined,
+          });
+          j({
+            meta: {
+              task: arg,
+              hits: res.hits.length,
+              mode: "hybrid",
+              channelsUsed: res.channelsUsed,
+              degraded: res.degraded,
+              ...(res.offlineReason ? { offlineReason: res.offlineReason } : {}),
+            },
+          });
+          res.hits.forEach(j);
+        } else {
+          const hits = await runLexicalSearch(arg);
+          j({ meta: { task: arg, hits: hits.length, preview: "none" } });
+          hits.forEach(j);
+        }
         return 0;
+      }
+      case "vectors": {
+        ensureIndexed();
+        const maxItems = flags.limit ? Number(flags.limit) : undefined;
+        const vecStats = await indexDocumentVectors(db, {
+          ...(maxItems && Number.isFinite(maxItems) && maxItems > 0 ? { maxItems } : {}),
+        });
+        j({ repo: root, db: dbPath, ...vecStats });
+        return 0;
+      }
+      case "kg": {
+        const kgSub = rest[0] ?? "stats";
+        if (kgSub === "build") {
+          ensureIndexed();
+          const st = buildKnowledgeGraph(db, root, { rebuild: flags.full === "1" });
+          j({ repo: root, db: dbPath, ...st });
+          return 0;
+        }
+        if (kgSub === "communities") {
+          emitRows(listKgCommunities(db, Number(flags.limit ?? 20)));
+          return 0;
+        }
+        if (kgSub === "stats") {
+          j({ repo: root, db: dbPath, ...getKgStats(db) });
+          return 0;
+        }
+        const kgQuery = kgSub === "query" ? rest.slice(1).join(" ") : arg;
+        j(queryKnowledgeGraph(db, kgQuery, { hops: Number(flags.hops ?? flags.depth ?? 2), limit }));
+        return 0;
+      }
+      case "episodic": {
+        const epSub = rest[0] ?? "stats";
+        if (epSub === "stats") {
+          j({ repo: root, db: dbPath, ...getEpisodicStats(db) });
+          return 0;
+        }
+        if (epSub === "search") {
+          emitRows(searchEpisodicTurns(db, rest.slice(1).join(" "), limit));
+          return 0;
+        }
+        if (epSub === "append") {
+          const rawJson = rest.slice(1).join(" ").trim();
+          let input: {
+            ts?: number;
+            host?: string;
+            sessionId?: string;
+            project?: string;
+            role?: string;
+            promptText: string;
+            outputText?: string;
+            distilled?: boolean | number;
+          };
+          if (rawJson.startsWith("{")) {
+            const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+            input = {
+              ts: typeof parsed.ts === "number" ? parsed.ts : undefined,
+              host: typeof parsed.host === "string" ? parsed.host : undefined,
+              sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : (typeof parsed.session_id === "string" ? parsed.session_id : undefined),
+              project: typeof parsed.project === "string" ? parsed.project : undefined,
+              role: typeof parsed.role === "string" ? parsed.role : undefined,
+              promptText: String(parsed.promptText ?? parsed.prompt_text ?? ""),
+              outputText: String(parsed.outputText ?? parsed.output_text ?? ""),
+              distilled: Boolean(parsed.distilled),
+            };
+          } else {
+            input = {
+              ts: flags.ts ? Number(flags.ts) : undefined,
+              host: flags.host,
+              sessionId: flags.session,
+              project: flags.project ?? basename(root),
+              role: flags.role ?? "user",
+              promptText: flags.prompt ?? rawJson,
+              outputText: flags.output ?? "",
+              distilled: flags.distilled === "1",
+            };
+          }
+          j(appendEpisodicTurn(db, input));
+          return 0;
+        }
+        out(HELP);
+        return 1;
       }
       case "status":
       case "stats":

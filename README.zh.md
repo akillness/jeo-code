@@ -598,11 +598,11 @@ CI 通过 `.github/workflows/npm-publish.yml` 发布 — GitHub 发布 release �
 ## 更新日志 (Changelog)
 
 <!-- CHANGELOG:START (auto-generated from CHANGELOG.md — run `bun run changelog:sync`) -->
+- **[1.0.23]** (2026-12-22) — Unify `jeox` / `jeo-mem` into Schema v2 with 3-channel hybrid RAG (`FTS5` + `bge-m3` + KG + `bge-reranker-v2-m3`), incremental knowledge graph communities, O(1) episodic store, Korean/Unicode OKF memory with frontmatter `links:`, and workflow hook/`doctor` fixes.
 - **[1.0.22]** (2026-12-22) — Add the Orca-inspired Rust `jeo-botd` sidecar daemon, `/bot` slash command, `jeo bot` CLI, Discord slash command (`/jeo`) integration, and hardened Gateway v10 / REST v10 rate-limiting.
 - **[1.0.21]** (2026-12-09) — Select default mid-tier models dynamically from authenticated and live-discovered provider catalogs instead of hardcoded tables, and harden Antigravity CLI (`agy`) worker error/timeout handling.
 - **[1.0.20]** (2026-12-08) — Add compounding API agent self-improvement: full GoalFlow/API harness parity, structured 5-slot briefs, `.jeo/taste.md` with two-stage Jev/cross-lab editor critique, binary PASS/FAIL eval ratchets with holdout/cost gates, and nightly `jeo dream` proposals with 10-streak trust promotion.
 - **[1.0.19]** (2026-12-03) — Deliver verified Discord images and multi-source media to models over `jeo messenger` (`--literal-worker`) and `/discord live` without requiring `artifactDir`, and deduplicate identical project/`~/.agents` rule files.
-- **[1.0.18]** (2026-12-02) — Deliver verified Discord images and multi-source media (attachments, embeds, stickers, replies, forwards) to models over `/discord control on`, and skip nested skill/mex `AGENTS.md` files during context discovery.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 <!-- CHANGELOG:END -->

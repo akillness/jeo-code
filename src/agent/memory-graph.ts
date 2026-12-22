@@ -27,8 +27,10 @@ export interface GraphConcept {
   relPath: string;
   /** Markdown body; scanned for `](target)` links. */
   body: string;
-  /** Optional concept title (for duplicate-title lint). */
+  /** Optional concept title (for duplicate-title lint and frontmatter link resolution). */
   title?: string;
+  /** Optional YAML frontmatter cross-links (paths, IDs, slugs, or titles). */
+  links?: string[];
 }
 
 /** A directed cross-link graph over concept IDs. */
@@ -79,14 +81,60 @@ export function resolveLinkTarget(fromId: string, rawTarget: string): string | n
   return id || null;
 }
 
-/** Build the cross-link graph from a set of concepts. Broken links are kept
- *  (in `broken`) rather than dropped, so lint can surface them. */
+/** Resolve a frontmatter link entry against real nodes by path/ID, unique slug
+ *  (basename), or unique lowercased title. Falls back to `resolveLinkTarget` so
+ *  truly broken non-external links are still surfaced by lint. */
+function resolveFrontmatterLink(
+  fromId: string,
+  rawTarget: string,
+  nodes: Set<string>,
+  bySlug: Map<string, string | null>,
+  byTitle: Map<string, string | null>,
+): string | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return null;
+  const resolved = resolveLinkTarget(fromId, trimmed);
+  if (resolved && nodes.has(resolved)) return resolved;
+  const direct = conceptId(trimmed.split("#")[0]!.split("?")[0]!.trim());
+  if (direct && nodes.has(direct)) return direct;
+  const slugKey = posix.basename(direct || trimmed).toLowerCase();
+  const slugHit = bySlug.get(slugKey);
+  if (slugHit) return slugHit;
+  const titleHit = byTitle.get(trimmed.toLowerCase());
+  if (titleHit) return titleHit;
+  return resolved;
+}
+
+/** Build the cross-link graph from a set of concepts, traversing both YAML
+ *  frontmatter `links` and inline markdown `](target)` links. Broken links are
+ *  kept (in `broken`) rather than dropped, so lint can surface them. */
 export function buildConceptGraph(concepts: GraphConcept[]): ConceptGraph {
-  const nodes = new Set(concepts.map(c => conceptId(c.relPath)));
+  const nodes = new Set<string>();
+  const bySlug = new Map<string, string | null>();
+  const byTitle = new Map<string, string | null>();
+  for (const c of concepts) {
+    const id = conceptId(c.relPath);
+    nodes.add(id);
+    const slug = posix.basename(id).toLowerCase();
+    bySlug.set(slug, bySlug.has(slug) ? null : id);
+    const titleKey = (c.title ?? "").trim().toLowerCase();
+    if (titleKey) {
+      byTitle.set(titleKey, byTitle.has(titleKey) ? null : id);
+    }
+  }
   const edges = new Map<string, Set<string>>();
   const broken = new Map<string, Set<string>>();
   for (const c of concepts) {
     const from = conceptId(c.relPath);
+    if (Array.isArray(c.links)) {
+      for (const rawLink of c.links) {
+        if (typeof rawLink !== "string") continue;
+        const to = resolveFrontmatterLink(from, rawLink, nodes, bySlug, byTitle);
+        if (!to || to === from) continue;
+        if (nodes.has(to)) addEdge(edges, from, to);
+        else addEdge(broken, from, to);
+      }
+    }
     LINK_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = LINK_RE.exec(c.body)) !== null) {

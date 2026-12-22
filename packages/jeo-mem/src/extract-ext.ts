@@ -1224,7 +1224,7 @@ function extractShell(text: string): Extracted {
   const srcRe = /^\s*(?:source|\.)\s+["']?([^\s"';#]+)["']?/;
   const fnKeywordRe = /^\s*function\s+([A-Za-z_][\w-]*)\s*(?:\(\s*\))?\s*\{/;
   const fnPosixRe = /^\s*([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{/;
-  const cmdStartRe = /(?:^|[;&|]\s*|&&\s*|\|\|\s*|\$\(\s*)(?:[A-Za-z_]\w*=\S*\s+)*([A-Za-z_][\w-]*)(?=\s|$|;|&|\||\))/g;
+  const cmdStartRe = /(?:^\s*|[;&|]\s*|&&\s*|\|\|\s*|\$\(\s*)(?:[A-Za-z_]\w*=\S*\s+)*([A-Za-z_][\w-]*)(?=\s|$|;|&|\||\))/g;
 
   for (let i = 0; i < codeLines.length; i++) {
     const raw = codeLines[i]!;

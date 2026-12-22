@@ -397,6 +397,29 @@ function jsonHookContext(json: Record<string, unknown>): string {
   return "";
 }
 
+/** Structured advisory fields from an exit-0 post-turn hook JSON payload:
+ *  `additionalContext` (via `jsonHookContext`), `warning`, and `message`
+ *  (top-level or under `hookSpecificOutput`). Empty for plain stdout or
+ *  neutral JSON objects so normal clean hooks stay silent. */
+function jsonPostTurnAdvisory(json: Record<string, unknown>): string {
+  const specific = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const text = raw.trim();
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    parts.push(text);
+  };
+  add(jsonHookContext(json));
+  add(specific.warning);
+  add(json.warning);
+  add(specific.message);
+  add(json.message);
+  return parts.length ? clampContext(parts.join("\n")) : "";
+}
+
 /** A deny decision a hook returned with exit 0 (Claude `permissionDecision: deny|ask`,
  *  legacy `decision: block`, or `continue: false`). jeo has no approval prompt for hooks,
  *  so `ask` is treated as deny — the safe reading. */
@@ -547,6 +570,15 @@ export async function runPostTurnHooksForBatch(
         if (text) diags.push({ run: hook.run, exitCode: result.exitCode ?? -1, output: text });
       } else {
         ran++;
+        // Exit 0 can still carry structured advisory JSON (`additionalContext`,
+        // `warning`, `message`) — e.g. prompt-injection/moderation warnings from
+        // post-tool hooks. Plain text and neutral JSON stay silent.
+        const json = parseHookJson(result.stdout);
+        const advisory = json ? jsonPostTurnAdvisory(json) : "";
+        if (advisory) {
+          onNotice?.(`Post-turn hook "${hook.run}" advisory: ${advisory}`);
+          diags.push({ run: hook.run, exitCode: 0, output: advisory });
+        }
       }
     }
   } catch (err: any) {

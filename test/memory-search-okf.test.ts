@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   loadConcepts,
+  invalidateConceptCache,
   scoreConcept,
   searchConcepts,
   buildCorpusStats,
@@ -381,5 +382,89 @@ test("graph proximity lifts a hub linked from multiple query hits ahead of an un
   expect(section).toContain("release step");
   // The hub linked from BOTH seeds rode in via graph proximity (no query keyword of its own).
   expect(section).toContain("undo a bad release");
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test("Unicode/Korean tokenization preserves 2-char tokens, Hangul single chars, and compound-word bigrams", () => {
+  const concepts = [
+    concept({ title: "메모리 설정", description: "저장 규칙", relPath: "facts/mem.md" }),
+    concept({ title: "관리 도구", description: "권한 확인", relPath: "facts/admin.md" }),
+    concept({ title: "db index", description: "sqlite db tuning", relPath: "facts/db.md" }),
+    concept({ title: "AI 봇", description: "봇 라우팅", relPath: "facts/bot.md" }),
+    concept({ title: "unrelated", description: "nothing here", relPath: "facts/u.md" }),
+  ];
+
+  // Compound Korean noun matches both constituent Korean concepts via 2-char bigrams.
+  const compoundHits = searchConcepts(concepts, "메모리관리");
+  const compoundPaths = compoundHits.map(r => r.concept.relPath);
+  expect(compoundPaths).toContain("facts/mem.md");
+  expect(compoundPaths).toContain("facts/admin.md");
+  expect(compoundPaths).not.toContain("facts/u.md");
+
+  // 2-char ASCII token `db` and 1-char Hangul token `봇` are preserved.
+  expect(searchConcepts(concepts, "db").map(r => r.concept.relPath)).toEqual(["facts/db.md"]);
+  expect(searchConcepts(concepts, "봇").map(r => r.concept.relPath)).toEqual(["facts/bot.md"]);
+});
+
+test("query-relevant medium/low concepts beat unqueried high-confidence concepts, and stale concepts decay softly", async () => {
+  const dir = await tmp();
+  const oldDate = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().split("T")[0]!;
+  const freshDate = new Date().toISOString().split("T")[0]!;
+  const filler = "w ".repeat(1400);
+
+  // Unqueried high-confidence concepts must NOT crowd out a direct query match.
+  await writeConcept(dir, "facts", "core-a", { type: "RepoFact", title: "Unrelated Core A", confidence: "high", last_verified: freshDate }, filler);
+  await writeConcept(dir, "facts", "core-b", { type: "RepoFact", title: "Unrelated Core B", confidence: "high", last_verified: freshDate }, filler);
+  // Stale vs fresh matching the same query — fresh wins when budget fits only one.
+  await writeConcept(dir, "commands", "deploy-old", { type: "Command", title: "deploy legacy", confidence: "medium", last_verified: oldDate }, filler);
+  await writeConcept(dir, "commands", "deploy-new", { type: "Command", title: "deploy current", confidence: "medium", last_verified: freshDate }, filler);
+
+  const section = await memoryPromptSection(dir, "deploy");
+  expect(section).toContain("deploy current");
+  expect(section).not.toContain("Unrelated Core A");
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test("frontmatter links activate RRF Channel 2 graph proximity in memoryPromptSection", async () => {
+  const dir = await tmp();
+  await writeConcept(dir, "commands", "deploy", { type: "Command", title: "deploy step", description: "ship", confidence: "low", links: "[rollback]" }, "Run deploy.");
+  await writeConcept(dir, "commands", "release", { type: "Command", title: "release step", description: "cut", confidence: "low", links: '["commands/rollback"]' }, "Cut release.");
+  await writeConcept(dir, "commands", "rollback", { type: "Command", title: "undo bad ship", description: "revert", confidence: "low" }, "Revert steps.");
+  const big = "w ".repeat(900);
+  for (let i = 0; i < 8; i++) {
+    await writeConcept(dir, "facts", `noise-${i}`, { type: "RepoFact", title: `Noise ${i}`, description: "filler", confidence: "low" }, big);
+  }
+  const section = await memoryPromptSection(dir, "deploy release");
+  expect(section).toContain("deploy step");
+  expect(section).toContain("release step");
+  expect(section).toContain("undo bad ship");
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test("loadConcepts LRU cache keeps >512 entries cached without clear-all thrashing", async () => {
+  const dir = await tmp();
+  invalidateConceptCache();
+  const factsDir = path.join(dir, ".jeo", "memory", "facts");
+  await fs.mkdir(factsDir, { recursive: true });
+  const writes: Promise<void>[] = [];
+  for (let i = 0; i < 530; i++) {
+    writes.push(fs.writeFile(
+      path.join(factsDir, `c-${i}.md`),
+      `---\ntype: RepoFact\ntitle: Concept ${i}\ndescription: item ${i}\n---\nbody ${i}\n`,
+      "utf-8",
+    ));
+  }
+  await Promise.all(writes);
+
+  const first = await loadConcepts(dir);
+  expect(first.length).toBe(530);
+  const firstByPath = new Map(first.map(c => [c.relPath, c]));
+
+  // Re-loading without any edits must hit the LRU cache for ALL 530 items (same object refs).
+  const second = await loadConcepts(dir);
+  expect(second.length).toBe(530);
+  for (const c of second) {
+    expect(c).toBe(firstByPath.get(c.relPath)!);
+  }
   await fs.rm(dir, { recursive: true, force: true });
 });

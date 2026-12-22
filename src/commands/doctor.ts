@@ -1,7 +1,7 @@
 import { readGlobalConfig } from "../agent/state";
 import { describeHooks, type HookReport } from "../agent/hooks";
 import { findRetiredPins } from "../ai/model-retirements";
-import { resolveCredential, snapshotProvider, OAUTH_PROVIDERS, type AuthProvider, type Credential } from "../auth";
+import { apiKeyFor, oauthEntryAccess, snapshotProvider, OAUTH_PROVIDERS, type AuthProvider, type Credential } from "../auth";
 import { isPerplexityJweToken, verifyPerplexitySessionToken } from "../auth/flows/perplexity";
 import { resolveProvider, describeProvider } from "../ai";
 import { describeSearchProviders } from "../ai/provider-status";
@@ -29,6 +29,43 @@ interface ProbeResult {
 
 const APP_NAME = "jeo";
 const PROBE_TIMEOUT_MS = 4000;
+
+/** Read a provider credential directly from already-loaded config without ever
+ *  auto-importing, refreshing, writing, or deleting stored OAuth entries. */
+function readOnlyCredential(
+  provider: AuthProvider,
+  config: Awaited<ReturnType<typeof readGlobalConfig>>,
+  opts?: { preferKind?: "oauth" | "api_key" },
+): { credential: Credential; oauthExpired: boolean; oauthHasRefresh: boolean } {
+  const entry = config.oauth?.[provider];
+  const access = oauthEntryAccess(entry);
+  const hasOAuth = typeof access === "string" && access.trim().length > 0;
+  const storedObj = typeof entry === "object" && entry !== null ? entry : undefined;
+  const oauthExpired = Boolean(hasOAuth && storedObj?.expires && storedObj.expires <= Date.now());
+  const oauthHasRefresh = Boolean(hasOAuth && storedObj?.refresh);
+
+  if (opts?.preferKind !== "api_key" && hasOAuth && access) {
+    return {
+      credential: {
+        kind: "oauth",
+        provider,
+        token: access,
+        ...(storedObj?.projectId ? { projectId: storedObj.projectId } : {}),
+      },
+      oauthExpired,
+      oauthHasRefresh,
+    };
+  }
+  const key = apiKeyFor(provider, config);
+  if (key) {
+    return {
+      credential: { kind: "api_key", provider, token: key },
+      oauthExpired,
+      oauthHasRefresh,
+    };
+  }
+  return { credential: { kind: "none", provider }, oauthExpired, oauthHasRefresh };
+}
 
 async function timedFetch(url: string, init: RequestInit): Promise<{ res: Response; latencyMs: number }> {
   const start = performance.now();
@@ -450,17 +487,24 @@ export async function runDoctorCommand(args: string[] = [], deps: DoctorDeps = {
   const cloud = ["anthropic", "openai", "gemini"] as AuthProvider[];
   const cloudProbes = await Promise.all(
     cloud.map(async provider => {
-      const rawCredential = await resolveCredential(provider);
-      let credential = rawCredential;
+      const raw = readOnlyCredential(provider, config);
+      let credential = raw.credential;
       let result: ProbeResult;
       try {
         credential = effectiveCredentialForProvider(
           provider,
-          rawCredential,
+          raw.credential,
           config,
           provider === defaultProvider ? config.defaultModel : provider,
         );
-        if (provider === "openai") result = await probeOpenAi(credential, config.openaiBaseUrl);
+        if (credential.kind === "oauth" && raw.oauthExpired) {
+          result = {
+            status: "fail",
+            detail: raw.oauthHasRefresh
+              ? `OAuth token expired (refreshable; left untouched by read-only doctor — run a request or 'jeo auth login ${provider}')`
+              : `OAuth token expired (no refresh token — run 'jeo auth login ${provider}')`,
+          };
+        } else if (provider === "openai") result = await probeOpenAi(credential, config.openaiBaseUrl);
         else if (provider === "gemini") result = await probeGemini(credential);
         else result = await probeAnthropic(credential);
       } catch (err) {
@@ -508,9 +552,17 @@ export async function runDoctorCommand(args: string[] = [], deps: DoctorDeps = {
     await Promise.all(
       searchStatuses.map(async s => {
         if (s.name === "perplexity" && s.ready && s.kind === "oauth") {
-          const cred = await resolveCredential("perplexity", { preferKind: "oauth" }).catch(() => null);
-          if (cred?.kind === "oauth" && isPerplexityJweToken(cred.token)) {
-            const verified = await verifyPerplexitySessionToken(cred.token);
+          const perp = readOnlyCredential("perplexity", config, { preferKind: "oauth" });
+          if (perp.credential.kind === "oauth" && perp.oauthExpired) {
+            return {
+              name: s.name,
+              credential: s.kind,
+              status: "fail" as const,
+              detail: "OAuth session expired (left untouched by read-only doctor) — run 'jeo auth login perplexity' to re-authenticate",
+            };
+          }
+          if (perp.credential.kind === "oauth" && isPerplexityJweToken(perp.credential.token)) {
+            const verified = await verifyPerplexitySessionToken(perp.credential.token);
             if (!verified.valid) {
               return {
                 name: s.name,

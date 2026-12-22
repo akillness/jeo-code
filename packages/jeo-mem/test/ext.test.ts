@@ -356,6 +356,11 @@ deploy_service
 
   const mod = ex.nodes.find((n) => n.kind === "module");
   expect(mod?.refs.map((r) => r.name)).toContain("deploy_service");
+
+  const indentedSh = `deploy_bot() {\n  restart_service\n    notify_channel && cleanup_tmp\n}\n`;
+  const indentedEx = extractExtScript("scripts/bot.sh", indentedSh);
+  const deployBot = indentedEx.nodes.find((n) => n.name === "deploy_bot");
+  expect(deployBot?.refs.map((r) => r.name)).toEqual(["restart_service", "notify_channel", "cleanup_tmp"]);
 });
 
 test("indexExtDir populates jeo-ext.db schema/FTS5, handles incremental .cpp edits, and ON DELETE CASCADE cleans deleted .go files", () => {

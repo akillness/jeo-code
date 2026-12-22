@@ -176,6 +176,15 @@ export const COMMANDS: readonly CommandSpec[] = [
     },
   },
   {
+    name: "bot",
+    summary: "Manage the Rust-backed jeo-botd multi-bot daemon, Discord slash commands, and live worker bridge.",
+    usage: "bot [status|start|stop|restart|list|add|remove|discord|serve|daemon|logs|build|doctor|version] [--json]",
+    loader: async () => {
+      const m = await import("../commands/bot");
+      return args => m.runBotCommand(args);
+    },
+  },
+  {
     name: "routine",
     summary: "Generate a GitHub Actions workflow that runs jeo headlessly on a schedule or repo event.",
     usage: 'routine init --trigger <schedule|issues|pull_request> --prompt "<task>" [--cron <expr>] [--name <name>] [--out <path>] [--no-pr] [--force] [--dry-run] [--json]',

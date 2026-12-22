@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.22] - 2026-12-22
+_Add the Orca-inspired Rust `jeo-botd` sidecar daemon, `/bot` slash command, `jeo bot` CLI, Discord slash command (`/jeo`) integration, and hardened Gateway v10 / REST v10 rate-limiting._
+
+### Added
+- **Rust Sidecar Bot Daemon (`native/jeo-botd/`):** Introduce a lean 1.78 MiB stripped LTO Rust daemon (~3.5 MiB idle RSS, zero `tokio`/OpenSSL) speaking framed `jeo-botd-v1` binary IPC over `0o600` Unix domain sockets with peer-UID (`getpeereid`/`SO_PEERCRED`) and constant-time token auth, compiled allowlist fast-drop, direct Discord Gateway v10 WebSocket (`THREAD_CREATE`/`GUILD_CREATE` parent-channel cache, resumable close code `4000`, jittered backoff, boot retries, leading mention stripping), `INTERACTION_CREATE` auto-defer (`type: 5`) + `resolvedAttachments`, REST v10 per-bucket/global `429` rate-limiter (`allowed_mentions: { parse: [] }`), coalesced `discord.progress` with `cancel: true` & TTL, PID-reuse-safe process-group worker supervision (`kill(-1)` guard, secret-env stripping, crash-loop detection), bounded `EventHub` queues, per-client disconnect tracking without event loss, and CSPRNG fenced live handover + replay.
+- **TypeScript Client, `/bot` Slash Command & `jeo bot` CLI (`src/bot/*`, `src/commands/bot.ts`, `src/commands/launch/bot-slash.ts`, `src/cli/runner.ts`, `src/commands/launch.ts`, `src/tui/components/{slash,autocomplete}.ts`):** Add `jeo bot` (`status|start|stop|restart|list|add|remove|discord|serve|daemon|logs|build|doctor|version`), interactive `/bot` slash command (`/bot attach --allow-full-control`, `/bot detach`, emergency stop), `/jeo status|run|stop|model|reset` Discord slash command support with `SUB_COMMAND_GROUP` parsing and surrogate-safe chunking, per-channel turn serialization, dynamic `getModel` updates, `agy/*` image-attachment pre-flight guard, `launchd` (`dev.jeo.botd`) management, fleet auto-discovery from `~/.jeo/discord/messenger.json` (zero raw tokens stored), and TS fallback mode.
+- **Test Suites (`native/jeo-botd/tests/botd_integration.rs`, `test/bot-{protocol,fleet-and-cli,boundary}.test.ts`):** Add Rust unit/integration tests and TypeScript protocol, boundary, CLI, slash, and rate-limiter tests.
+
+### Fixed
+- **Discord Reconnect Backoff & Rate-Limit Route Key (`src/messenger/discord.ts`):** Fix established-connection backoff reset and add ±20% jittered exponential reconnect backoff; include HTTP method and preserve major `channel_id` in `DiscordRateLimiter.routeKey` while keeping all `discord-jeopi` parity invariants intact.
+
 ## [1.0.21] - 2026-12-09
 _Select default mid-tier models dynamically from authenticated and live-discovered provider catalogs instead of hardcoded tables, and harden Antigravity CLI (`agy`) worker error/timeout handling._
 

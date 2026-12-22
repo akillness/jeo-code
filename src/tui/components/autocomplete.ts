@@ -336,6 +336,31 @@ export function complete(line: string, ctx: CompletionContext): CompletionResult
       return argIndex === 0 ? finish(OAUTH_CLOUD_PROVIDERS, "provider") : { completions: [], token, kind: "none" };
     case "/export":
       return argIndex <= 1 ? finish(["json", "markdown"], "subcommand") : { completions: [], token, kind: "none" };
+    case "/discord": {
+      if (argIndex === 0) {
+        return finish(["live", "stop", "status", "relay", "control"], "subcommand");
+      }
+      if (argIndex === 1 && tokens[1]?.toLowerCase() === "control") {
+        return finish(["on", "off"], "subcommand");
+      }
+      return { completions: [], token, kind: "none" };
+    }
+    case "/bot": {
+      if (argIndex === 0) {
+        return finish(
+          ["status", "start", "stop", "restart", "list", "add", "remove", "attach", "detach", "discord", "serve", "daemon", "logs", "build", "doctor", "version", "help"],
+          "subcommand",
+        );
+      }
+      const botSub = tokens[1]?.toLowerCase();
+      if (argIndex === 1 && botSub === "discord") {
+        return finish(["status", "setup", "commands", "test", "relay"], "subcommand");
+      }
+      if (argIndex === 1 && botSub === "daemon") {
+        return finish(["status", "install", "uninstall", "start", "stop", "restart"], "subcommand");
+      }
+      return { completions: [], token, kind: "none" };
+    }
     case "/orch": {
       if (argIndex === 0) {
         return finish(

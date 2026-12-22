@@ -1,0 +1,36 @@
+[package]
+name = "jeo-botd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+
+[lib]
+name = "jeo_botd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jeo-botd"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

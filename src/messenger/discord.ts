@@ -76,6 +76,127 @@ const defaultClock: DiscordClock = {
 	random: Math.random,
 };
 
+/**
+ * Compute reconnect backoff with optional ±20% jitter, never dropping below
+ * a server-directed `retryAfterMs`. Pass `jitterRandom` in `[0, 1)` to jitter.
+ */
+export function computeDiscordReconnectDelay(
+	baseDelayMs: number,
+	retryAfterMs?: number,
+	jitterRandom?: number,
+): number {
+	const jittered =
+		jitterRandom === undefined
+			? baseDelayMs
+			: Math.round(baseDelayMs * (0.8 + Math.min(Math.max(jitterRandom, 0), 1) * 0.4));
+	return retryAfterMs !== undefined ? Math.max(jittered, retryAfterMs) : jittered;
+}
+
+/**
+ * Lightweight per-bucket + global Discord REST rate-limit cooldown tracker.
+ * Honors `X-RateLimit-Bucket`, `X-RateLimit-Remaining`, `X-RateLimit-Reset-After`,
+ * `X-RateLimit-Global`, and `Retry-After`.
+ */
+export class DiscordRateLimiter {
+	private globalResetAtMs = 0;
+	private readonly routeBuckets = new Map<string, string>();
+	private readonly buckets = new Map<string, { remaining: number; resetAtMs: number }>();
+
+	static routeKey(url: string, method = "GET"): string {
+		const verb = method.toUpperCase();
+		try {
+			const pathname = new URL(url).pathname;
+			const segs = pathname.split("/").filter(Boolean);
+			const normalized: string[] = [];
+			for (let i = 0; i < segs.length; i++) {
+				const seg = segs[i]!;
+				normalized.push(seg);
+				if (seg === "channels" || seg === "guilds" || seg === "webhooks") {
+					if (i + 1 < segs.length) normalized.push(segs[++i]!);
+					if (seg === "webhooks" && i + 1 < segs.length) {
+						normalized.push(":token");
+						i++;
+					}
+				} else if (seg === "messages" || seg === "interactions" || seg === "applications") {
+					if (i + 1 < segs.length) {
+						const next = segs[++i]!;
+						normalized.push(seg === "messages" && next === "@original" ? "@original" : ":id");
+					}
+					if (seg === "interactions" && i + 1 < segs.length) {
+						normalized.push(":token");
+						i++;
+					}
+				} else if (seg === "reactions" && i + 1 < segs.length) {
+					normalized.push(":emoji");
+					i++;
+				}
+			}
+			return `${verb} /${normalized.join("/")}`;
+		} catch {
+			return `${verb} ${url}`;
+		}
+	}
+
+	waitMs(routeKey: string, nowMs = Date.now()): number {
+		let wait = Math.max(0, this.globalResetAtMs - nowMs);
+		const bucketId = this.routeBuckets.get(routeKey);
+		if (bucketId) {
+			const bucket = this.buckets.get(bucketId);
+			if (bucket && bucket.remaining <= 0 && bucket.resetAtMs > nowMs) {
+				wait = Math.max(wait, bucket.resetAtMs - nowMs);
+			}
+		}
+		return Math.min(wait, 60_000);
+	}
+
+	record(routeKey: string, headers: Headers, status: number, nowMs = Date.now()): void {
+		const isGlobal = headers.get("x-ratelimit-global")?.toLowerCase() === "true";
+		const retryAfterSec = Number(headers.get("retry-after"));
+		const resetAfterSec = Number(headers.get("x-ratelimit-reset-after"));
+		const remainingRaw = headers.get("x-ratelimit-remaining");
+		const bucketId = headers.get("x-ratelimit-bucket") || routeKey;
+
+		if (status === 429 && isGlobal) {
+			const sec = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : resetAfterSec;
+			if (Number.isFinite(sec) && sec > 0) {
+				this.globalResetAtMs = Math.max(this.globalResetAtMs, nowMs + Math.min(sec * 1000, 60_000));
+			}
+			return;
+		}
+
+		if (bucketId) {
+			this.routeBuckets.set(routeKey, bucketId);
+			if (this.routeBuckets.size > 1_024) {
+				const oldest = this.routeBuckets.keys().next().value;
+				if (oldest !== undefined) this.routeBuckets.delete(oldest);
+			}
+		}
+
+		if (remainingRaw !== null) {
+			const remaining = Number(remainingRaw);
+			const delaySec =
+				status === 429 && Number.isFinite(retryAfterSec) && retryAfterSec > 0
+					? retryAfterSec
+					: resetAfterSec;
+			if (Number.isFinite(remaining) && Number.isFinite(delaySec) && delaySec > 0) {
+				this.buckets.set(bucketId, {
+					remaining,
+					resetAtMs: nowMs + Math.min(delaySec * 1000, 60_000),
+				});
+				if (this.buckets.size > 1_024) {
+					const oldest = this.buckets.keys().next().value;
+					if (oldest !== undefined) this.buckets.delete(oldest);
+				}
+			}
+		} else if (status === 429 && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+			this.buckets.set(bucketId, {
+				remaining: 0,
+				resetAtMs: nowMs + Math.min(retryAfterSec * 1000, 60_000),
+			});
+		}
+	}
+}
+
 function waitForReconnect(delayMs: number, signal: AbortSignal, clock: DiscordClock): Promise<void> {
 	if (signal.aborted) return Promise.resolve();
 	const result = Promise.withResolvers<void>();
@@ -369,6 +490,21 @@ export function createDiscordAdapter(
 ): MessengerAdapter {
 	const token = resolveMessengerToken(config.tokenEnv, env)?.trim();
 	const clock = deps.clock ?? defaultClock;
+	const rateLimiter = new DiscordRateLimiter();
+	const baseFetch: typeof fetch = deps.fetch ?? fetch;
+	const rateLimitedFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		const key = DiscordRateLimiter.routeKey(url, method);
+		const waitMs = rateLimiter.waitMs(key);
+		if (waitMs > 0 && init?.signal && !init.signal.aborted && !deps.clock) {
+			await waitForReconnect(waitMs, init.signal, clock);
+		}
+		const response = await baseFetch(input, init);
+		rateLimiter.record(key, response.headers, response.status);
+		return response;
+	}) as typeof fetch;
+	deps = { ...deps, fetch: rateLimitedFetch };
 	interface KnownThread {
 		accountId: string;
 		guildId?: string;
@@ -459,6 +595,7 @@ export function createDiscordAdapter(
 			let delay = 5_000;
 			while (!signal.aborted) {
 				let retryDelay = delay;
+				let retryAfterMs: number | undefined;
 				let establishedThisAttempt = false;
 				try {
 					if (!accountId) {
@@ -701,18 +838,26 @@ export function createDiscordAdapter(
 							: "Discord connection failed",
 					);
 					if (error instanceof MessengerHttpError && error.retryAfterMs !== undefined) {
-						retryDelay = Math.max(retryDelay, error.retryAfterMs);
+						retryAfterMs = error.retryAfterMs;
 					}
 				}
 				if (signal.aborted) return;
-				if (establishedThisAttempt) retryDelay = 5_000;
+				if (establishedThisAttempt) {
+					delay = 5_000;
+					retryDelay = 5_000;
+				}
+				const waitMs = computeDiscordReconnectDelay(
+					retryDelay,
+					retryAfterMs,
+					deps.clock ? undefined : clock.random(),
+				);
 				try {
-					await waitForReconnect(retryDelay, signal, clock);
+					await waitForReconnect(waitMs, signal, clock);
 				} catch {
 					if (signal.aborted) return;
 					throw new Error("Discord reconnect wait failed");
 				}
-				delay = Math.min(delay * 2, 30_000);
+				delay = establishedThisAttempt ? 5_000 : Math.min(delay * 2, 30_000);
 			}
 			};
 			try {

@@ -1,6 +1,7 @@
 # Dependencies & build output
 node_modules/
 dist/
+native/jeo-botd/target/
 
 # Image-generation scratch dir (mascot/hero iteration; never published)
 gen/

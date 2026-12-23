@@ -22,6 +22,8 @@ export interface LaunchFlags {
   provider?: ProviderName;
   modelRole?: ModelRole;
   thinking?: ThinkLevel;
+  /** Optional session override for prompt routing (`--route` / `--no-route`). Undefined = follow config (off by default). */
+  route?: boolean;
   errors: string[];
   print?: boolean;
   literalPrompt?: boolean;
@@ -96,6 +98,10 @@ export function parseFlags(args: string[], cwd: string = process.cwd()): LaunchF
       flags.noSession = true;
     } else if (a === "--no-tui") {
       flags.noTui = true;
+    } else if (a === "--route") {
+      flags.route = true;
+    } else if (a === "--no-route") {
+      flags.route = false;
     } else if (a === "--max-steps" || a.startsWith("--max-steps=")) {
       const { value, nextIndex } = takeValue(args, i, "--max-steps=");
       const n = parseInt(value ?? "", 10);

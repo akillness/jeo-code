@@ -1249,8 +1249,8 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   let sessionModel: string | undefined = initialSessionModel;
   // Session thinking-level override (`/thinking`); falls back to the config level.
   let sessionThinking: ThinkLevel | undefined = flags.thinking ?? cfg.thinkingLevel;
-  // PromptRouter session override: undefined = follow config.routing.enabled, true/false = /route on|off wins this session.
-  let sessionRouteOverride: boolean | undefined;
+  // PromptRouter session override: undefined = follow config.routing.enabled (off by default), true/false = --route/--no-route or /route on|off wins this session.
+  let sessionRouteOverride: boolean | undefined = flags.route;
   // Last model that actually served a completed turn (routed or pinned) — the idle
   // status bar (`statusBarLine`) and `/compact`/`/handoff` read THIS instead of
   // recomputing `sessionModel || defaultModel`, which ignored routing entirely and
@@ -2153,7 +2153,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     // that write silently switch THIS running session's model mid-run. Per-session model
     // selection must stay session-local: running sessions never influence each other.
     const routingEnabled = flags.literalWorker && process.env.JEO_MESSENGER_FIXED_MODEL === "1"
-      ? false : sessionRouteOverride ?? !!turnConfig.routing?.enabled;
+      ? false : sessionRouteOverride ?? (turnConfig.routing?.enabled === true);
     let routeCredentialNotice: string | undefined;
     let routeVetoNote: string | undefined;
     // Credential SCOPES that have shown an ACCOUNT-LEVEL failure (rate limit,

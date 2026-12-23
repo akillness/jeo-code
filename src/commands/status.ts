@@ -57,6 +57,7 @@ export interface StatusDto {
   version: string;
   cwd: string;
   defaultModel?: string;
+  routingEnabled: boolean;
   providers: StatusProviderSummary[];
   searchProviders: StatusProviderSummary[];
   sessions: {
@@ -205,6 +206,7 @@ export async function buildStatusDto(
     version: pkg.version,
     cwd,
     ...(config.defaultModel ? { defaultModel: config.defaultModel } : {}),
+    routingEnabled: config.routing?.enabled === true,
     providers,
     searchProviders,
     sessions: {
@@ -257,6 +259,7 @@ export async function runStatusCommand(args: string[] = [], cwd: string = proces
   console.log(chalk.bold(`\n=== jeo Status (v${dto.version}) ===`));
   console.log(`Workspace:     ${dto.cwd}`);
   console.log(`Default Model: ${dto.defaultModel ?? "(not set)"}`);
+  console.log(`Routing:       ${dto.routingEnabled ? "on" : "off (default)"}`);
 
   const readyProviders = dto.providers.filter(p => p.ready).map(p => `${p.name} (${p.authKind})`);
   console.log(`Ready Auth:    ${readyProviders.length > 0 ? readyProviders.join(", ") : "none"}`);

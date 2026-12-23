@@ -656,11 +656,11 @@ CI는 `.github/workflows/npm-publish.yml`로 배포합니다 — GitHub 릴리�
 ## 변경 이력 (Changelog)
 
 <!-- CHANGELOG:START (auto-generated from CHANGELOG.md — run `bun run changelog:sync`) -->
+- **[1.0.26]** (2026-12-23) — Enforce routing default-off everywhere (including `ralplan` consensus critic failover, fresh `jeo setup` configs, `jeo status`, and explicit `--route`/`--no-route` launch flags).
 - **[1.0.25]** (2026-12-23) — Eliminate empty `done` summaries (`(done in N steps — the model returned no summary)`) across native tool providers and the agent loop, and exclude ambient indexer/daemon/lock churn (such as `.zvec-grep/locks/daemon.json`, `.second-brain/`, `.mex/*.db-wal`, `.harness2/traces`) from workspace snapshots so read-only shell turns complete cleanly.
 - **[1.0.24]** (2026-12-23) — Fix completion-gate false-positive `UNVERIFIED` / `Stopped` halts for standalone scripts (including Windows PowerShell `.ps1`), net-zero scratch cleanups, and external temp scratch files while preserving strict verification for real project code.
 - **[1.0.23]** (2026-12-22) — Unify `jeox` / `jeo-mem` into Schema v2 with 3-channel hybrid RAG (`FTS5` + `bge-m3` + KG + `bge-reranker-v2-m3`), incremental knowledge graph communities, O(1) episodic store, Korean/Unicode OKF memory with frontmatter `links:`, and workflow hook/`doctor` fixes.
 - **[1.0.22]** (2026-12-22) — Add the Orca-inspired Rust `jeo-botd` sidecar daemon, `/bot` slash command, `jeo bot` CLI, Discord slash command (`/jeo`) integration, and hardened Gateway v10 / REST v10 rate-limiting.
-- **[1.0.21]** (2026-12-09) — Select default mid-tier models dynamically from authenticated and live-discovered provider catalogs instead of hardcoded tables, and harden Antigravity CLI (`agy`) worker error/timeout handling.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 <!-- CHANGELOG:END -->

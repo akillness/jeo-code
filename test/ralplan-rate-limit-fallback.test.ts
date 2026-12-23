@@ -63,7 +63,7 @@ async function writeConfig(config: Record<string, unknown>): Promise<void> {
   process.env.JEO_CONFIG_DIR = cfgDir;
 }
 
-test("runConsensusCriticGate: 429 with a genuinely different-credential-scope fallback available switches models and completes", async () => {
+test("runConsensusCriticGate: 429 with routing.enabled=true and a genuinely different-credential-scope fallback available switches models and completes", async () => {
   await withRoutingProviderEnvCleared(async () => {
     const config = {
       // anthropic served via OAuth subscription (one shared rate-limit window);
@@ -72,6 +72,7 @@ test("runConsensusCriticGate: 429 with a genuinely different-credential-scope fa
       providers: { openai: "sk-test-openai" },
       oauth: { anthropic: OAUTH_STAMP },
       defaultModel: "claude-sonnet-4-6",
+      routing: { enabled: true },
       subagents: { critic: { model: "claude-sonnet-4-6" } },
     };
     await writeConfig(config);
@@ -126,6 +127,43 @@ test("runConsensusCriticGate: 429 with a genuinely different-credential-scope fa
   });
 });
 
+test("runConsensusCriticGate: routing defaults to off — 429 stays fixed on critic model with no failover reroute", async () => {
+  await withRoutingProviderEnvCleared(async () => {
+    await writeConfig({
+      providers: { openai: "sk-test-openai" },
+      oauth: { anthropic: OAUTH_STAMP },
+      defaultModel: "claude-sonnet-4-6",
+      subagents: { critic: { model: "claude-sonnet-4-6" } },
+      // no `routing` key -> default off
+    });
+
+    const modelsCalled: (string | undefined)[] = [];
+    const onRetryReturns: (void | false)[] = [];
+    await mock.module("../src/agent/loop", () => ({
+      callLlm: async (_msgs: unknown, opts: { model?: string; onRetry?: (attempt: number, err: unknown, delayMs: number) => void | false }) => {
+        modelsCalled.push(opts.model);
+        onRetryReturns.push(opts.onRetry?.(1, { status: 429, message: "rate limited" }, 2000));
+        throw { status: 429, message: "Rate limited by Anthropic (HTTP 429)." };
+      },
+    }));
+
+    const { runConsensusCriticGate } = await import("../src/commands/ralplan");
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "jeo-ralplan-route-off-"));
+    const res = await runConsensusCriticGate({
+      cwd,
+      seedContent: "goal: build a thing\nacceptance_criteria:\n  - it works\n",
+      plan: 'name: "demo"\nsteps:\n  - name: "do it"\n    role: executor\n    target: "src/x.ts"\n',
+    });
+
+    expect(onRetryReturns).toEqual([undefined]);
+    expect(modelsCalled).toEqual(["claude-sonnet-4-6"]);
+    expect(res.verdict).toBe("unverified");
+    expect(res.detail).toContain("HTTP 429");
+
+    await fs.rm(cwd, { recursive: true, force: true }).catch(() => {});
+  });
+});
+
 test("runConsensusCriticGate: 429 with NO fallback available (single-provider config) still rides the normal retry ladder (regression guard)", async () => {
   await withRoutingProviderEnvCleared(async () => {
     await writeConfig({
@@ -135,6 +173,7 @@ test("runConsensusCriticGate: 429 with NO fallback available (single-provider co
       providers: {},
       oauth: { anthropic: OAUTH_STAMP },
       defaultModel: "claude-sonnet-4-6",
+      routing: { enabled: true },
       subagents: { critic: { model: "claude-sonnet-4-6" } },
     });
 

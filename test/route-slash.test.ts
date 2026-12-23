@@ -252,3 +252,10 @@ test("/route on (no save) never touches ~/.jeo/config.json", async () => {
   const saved = await readGlobalConfig();
   expect(saved.routing?.enabled).toBeUndefined();
 });
+
+test("launch flags default route to undefined (off by default) and support --route / --no-route", async () => {
+  const { parseFlags } = await import("../src/commands/launch/flags");
+  expect(parseFlags([]).route).toBeUndefined();
+  expect(parseFlags(["--route"]).route).toBe(true);
+  expect(parseFlags(["--no-route"]).route).toBe(false);
+});

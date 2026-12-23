@@ -302,6 +302,8 @@ export async function runSetupCommand(): Promise<void> {
 
   // Drop empty oauth/providers to keep config tidy.
   if (next.oauth && Object.keys(next.oauth).length === 0) delete next.oauth;
+  // Prompt routing defaults to off unless explicitly enabled by the user.
+  next.routing = { ...(next.routing ?? {}), enabled: next.routing?.enabled === true };
 
   await saveGlobalConfig(next);
   console.log("\n[SUCCESS] Configuration saved to ~/.jeo/config.json");

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.26] - 2026-12-23
+_Enforce routing default-off everywhere (including `ralplan` consensus critic failover, fresh `jeo setup` configs, `jeo status`, and explicit `--route`/`--no-route` launch flags)._
+
+### Fixed
+- **Consistent Default-Off Routing (`src/commands/ralplan.ts`, `src/commands/setup.ts`, `src/commands/launch.ts`, `src/commands/launch/flags.ts`, `src/commands/status.ts`):** Gate `runConsensusCriticGate` rate-limit failover on `config.routing?.enabled === true` (matching `launch.ts` and `task-tool.ts` so routing-off sessions keep a fixed model with no silent failover), explicitly persist `routing.enabled: false` by default during `jeo setup`, add `--route`/`--no-route` CLI override flags to `jeo launch`, and expose `routingEnabled` (`off (default)` / `on`) in `jeo status`.
+
 ## [1.0.25] - 2026-12-23
 _Eliminate empty `done` summaries (`(done in N steps — the model returned no summary)`) across native tool providers and the agent loop, and exclude ambient indexer/daemon/lock churn (such as `.zvec-grep/locks/daemon.json`, `.second-brain/`, `.mex/*.db-wal`, `.harness2/traces`) from workspace snapshots so read-only shell turns complete cleanly._
 

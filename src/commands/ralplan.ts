@@ -73,7 +73,8 @@ export async function runConsensusCriticGate(args: {
         return !excludedCredentialScopes.has(scope.key);
       });
   };
-  const rateLimitFallbackAvailable = (): boolean => fallbackCandidates().length > 0;
+  const failoverEnabled = config.routing?.enabled === true;
+  const rateLimitFallbackAvailable = (): boolean => failoverEnabled && fallbackCandidates().length > 0;
 
   let activeModel = initialModel;
   // Evidence tracking (mirrors task-tool.ts's runSubagentOnce readOnlyEvidenceCalls
@@ -91,7 +92,7 @@ export async function runConsensusCriticGate(args: {
     budget: { maxExtensions: 1 },
     signal: args.signal,
     tools: subagentToolset(role),
-    rateLimitFallbackAvailable,
+    ...(failoverEnabled ? { rateLimitFallbackAvailable } : {}),
     events: {
       onBeforeDone: reason => {
         if (evidenceCalls === 0 || contractCorrections >= 1) return null;
@@ -111,7 +112,7 @@ export async function runConsensusCriticGate(args: {
     },
   });
   let result = await runOnce();
-  for (let attempt = 0; attempt < MAX_SUBAGENT_REROUTES; attempt++) {
+  for (let attempt = 0; failoverEnabled && attempt < MAX_SUBAGENT_REROUTES; attempt++) {
     if (result.done || !isRateLimitError(new Error(result.doneReason ?? ""))) break;
     const failedScope = credentialScopeFor(activeModel, config);
     if (failedScope) excludedCredentialScopes.add(failedScope.key);

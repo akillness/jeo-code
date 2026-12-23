@@ -394,7 +394,7 @@ test("launch completion blocks running monitors, preserves monitor mutation evid
     expect(runningMonitorVerifiedReason).toContain("Cannot finish while background monitor(s) are still running:");
     expect(postSettlementSawMutation).toBe(true);
     expect(postSettlementReason).toContain("Cannot finish: a workspace mutation from this session still lacks a successful, non-stale verification.");
-    expect(finalEvidence).toEqual({ sawMutation: true, sawVerification: true, verificationStale: false });
+    expect(finalEvidence).toMatchObject({ sawMutation: true, sawVerification: true, verificationStale: false });
     expect(completionResult?.done).toBe(true);
   } finally {
     await cleanupMonitor?.();

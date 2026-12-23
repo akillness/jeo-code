@@ -782,7 +782,8 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     { createInterface },
     { emitKeypressEvents },
     { PassThrough },
-    { MUTATION_NUDGE_PREFIX },
+    { MUTATION_NUDGE_PREFIX, formatSuggestedCommandsHint },
+    { detectWorkspaceManifests, suggestVerificationCommands },
     { runAgentLoop, DEFAULT_TOOLS, SANDBOX_MEDIATED_TOOLS, TOOL_PROTOCOL, WORKING_DISCIPLINE, KARPATHY_DISCIPLINE, OUTPUT_DISCIPLINE, VERIFICATION_DIRECTIVE, isSafetyFallbackBail, stripSafetyFallbackTag },
     { jeoxScopePromptSection },
     { withUsageScope },
@@ -921,6 +922,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     import("node:readline"),
     import("node:stream"),
     import("../agent/loop-guards"),
+    import("../agent/workspace-verifiers"),
     import("../agent/engine"),
     import("../agent/jeox-tool"),
     import("../agent/usage-ledger"),
@@ -2841,30 +2843,75 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
         // Per-turn todo snapshot: drives the done-time reconciliation gate (the
         // Todos checklist used to end a finished turn stuck at "v0 ◐1 ·4 / 5"
         // because nothing ever forced the model to update item statuses).
+        let preTurnPendingMutation = pendingMutationVerification;
+        let preTurnGoalPending = false;
         let turnPendingMutation = false;
         try {
-          turnPendingMutation = (await readGoalState(cwd)) !== null && pendingMutationVerification;
+          const initialGoal = await readGoalState(cwd);
+          preTurnGoalPending = initialGoal?.pendingMutationVerification === true;
+          turnPendingMutation = initialGoal !== null && pendingMutationVerification;
         } catch (error) {
           if (!(error instanceof GoalStateCorruptError)) throw error;
           turnPendingMutation = pendingMutationVerification;
         }
         const onEvidence = async (
-          evidence: { sawMutation: boolean; sawVerification: boolean; verificationStale: boolean },
+          evidence: {
+            sawMutation: boolean;
+            sawVerification: boolean;
+            verificationStale: boolean;
+            scopedVerification?: boolean;
+            netZero?: boolean;
+            fromTurnLoop?: boolean;
+            unverifiedPaths?: string[];
+          },
         ): Promise<void> => {
-          if (evidence.sawVerification && !evidence.verificationStale) {
-            pendingMutationVerification = false;
-            turnPendingMutation = false;
-          } else if (evidence.sawMutation) {
-            pendingMutationVerification = true;
-            turnPendingMutation = true;
-          }
-
+          const currentVerified = evidence.sawVerification && !evidence.verificationStale;
+          const projectVerified = currentVerified && evidence.scopedVerification !== true;
           let goalState: GoalState | null;
           try {
             goalState = await readGoalState(cwd);
           } catch (error) {
+            if (projectVerified) {
+              pendingMutationVerification = false;
+              turnPendingMutation = false;
+              preTurnPendingMutation = false;
+              preTurnGoalPending = false;
+            } else if ((evidence.netZero && !evidence.sawMutation) || (currentVerified && evidence.scopedVerification === true)) {
+              if (!turnPendingMutation) pendingMutationVerification = preTurnPendingMutation;
+            } else if (evidence.sawMutation) {
+              pendingMutationVerification = true;
+              if (evidence.fromTurnLoop !== true) turnPendingMutation = true;
+            }
             if (error instanceof GoalStateCorruptError) return;
             throw error;
+          }
+
+          if (projectVerified) {
+            pendingMutationVerification = false;
+            turnPendingMutation = false;
+            preTurnPendingMutation = false;
+            preTurnGoalPending = false;
+            if (!goalState) return;
+            const updatedState = applyPendingEvidence({ ...goalState, pendingMutationVerification }, evidence);
+            pendingMutationVerification = updatedState.pendingMutationVerification === true;
+            await writeGoalState(updatedState, cwd);
+            return;
+          }
+
+          if ((evidence.netZero && !evidence.sawMutation) || (currentVerified && evidence.scopedVerification === true)) {
+            if (!turnPendingMutation) pendingMutationVerification = preTurnPendingMutation;
+            if (!goalState) return;
+            if (!turnPendingMutation) {
+              const restored = { ...goalState, pendingMutationVerification: preTurnGoalPending };
+              pendingMutationVerification = preTurnGoalPending;
+              await writeGoalState(restored, cwd);
+            }
+            return;
+          }
+
+          if (evidence.sawMutation) {
+            pendingMutationVerification = true;
+            if (evidence.fromTurnLoop !== true) turnPendingMutation = true;
           }
           if (!goalState) return;
           const updatedState = applyPendingEvidence(
@@ -2877,7 +2924,15 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
 
         const onBeforeDone = async (
           reason: string,
-          evidence: { sawMutation: boolean; sawVerification: boolean; verificationStale: boolean },
+          evidence: {
+            sawMutation: boolean;
+            sawVerification: boolean;
+            verificationStale: boolean;
+            scopedVerification?: boolean;
+            netZero?: boolean;
+            fromTurnLoop?: boolean;
+            unverifiedPaths?: string[];
+          },
         ): Promise<string | null> => {
           const liveJobs = jobRegistry.running();
           if (liveJobs.length > 0) {
@@ -2933,10 +2988,15 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             throw error;
           }
           const carriedPending = turnPendingMutation || (goalState !== null && pendingMutationVerification);
-          if ((carriedPending || evidence.sawMutation) && !(evidence.sawVerification && !evidence.verificationStale)) {
+          const currentTurnVerified = evidence.sawVerification && !evidence.verificationStale;
+          const projectVerified = currentTurnVerified && evidence.scopedVerification !== true;
+          if ((carriedPending && !projectVerified) || (evidence.sawMutation && !currentTurnVerified)) {
+            const manifests = detectWorkspaceManifests(cwd);
+            const suggested = suggestVerificationCommands(cwd, evidence.unverifiedPaths);
+            const hint = formatSuggestedCommandsHint(suggested, manifests.hasProjectRunner);
             return (
               `${MUTATION_NUDGE_PREFIX} ` +
-              `Run a relevant test/build/typecheck/lint after the last change (e.g. 'bun test', 'bun run typecheck', 'tsc --noEmit', 'npm test', 'pytest', 'cargo test', or 'go test ./...'), then call done again.`
+              `Run a relevant verification command after the last change ${hint}, then call done again.`
             );
           }
 
@@ -2949,7 +3009,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
             // IMPOSSIBLE pass through unchanged; this only ever tightens MET.
             const effectiveEvidence = {
               ...evidence,
-              pendingMutation: goalState.pendingMutationVerification === true,
+              pendingMutation: turnPendingMutation || preTurnGoalPending,
             };
             const verdict = applyEvidenceGate(llmVerdict, effectiveEvidence);
 

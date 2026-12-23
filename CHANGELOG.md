@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.24] - 2026-12-23
+_Fix completion-gate false-positive `UNVERIFIED` / `Stopped` halts for standalone scripts (including Windows PowerShell `.ps1`), net-zero scratch cleanups, and external temp scratch files while preserving strict verification for real project code._
+
+### Added
+- **Workspace-Aware Verification Helpers (`src/agent/workspace-verifiers.ts`):** Add `detectWorkspaceManifests` (12 ecosystems, ignoring `.git` and `.jeo`), `isStandaloneScriptEligible` (strict ecosystem, protected-dir, and `createdThisTurn` enforcement), `isManifestOrConfigPath`, `suggestVerificationCommands`, and symlink-safe `realOrResolved` / `isExternalTempScratchPath` (including dangling symlink resolution and all ecosystem markers).
+- **Standalone Script & Scoped Syntax Verification (`src/agent/loop-guards.ts`, `test/completion-gate-standalone.test.ts`):** Add pure `parseStandaloneScriptExecution` (direct-only PowerShell `.ps1`, Python, Node, Bun, Deno, tsx, POSIX shell, Ruby, Perl, PHP, and Batch — rejecting pipes, `; echo ok`, `; $true`, `|| true`, `-EncodedCommand`, `try/catch`, inline `-c`/`-e`, and backslash operator smuggling), `parseScopedSyntaxCheck` (file-scoped `bash -n`, `shellcheck`, and `jq empty` rejecting `/dev/null` and `-V`), and `standaloneScriptOutputClean` (catching PS 5.1 English/Korean, PS 7 `ConciseView`, Python, Shell, and Batch error records exiting `0` while allowing benign prose headlines). Add 30+ unit, integration, and adversarial regression tests.
+
+### Fixed
+- **Per-Path Completion Ledger, Net-Zero Cleanup & Windows Verifier Support (`src/agent/engine.ts`, `src/agent/loop-guards.ts`, `src/agent/goal-verifier.ts`, `src/commands/launch.ts`):** Replace scalar mutation flags with a per-path mutation/verification ledger supporting net-zero create+delete and byte-identical revert cleanup, `git commit` safety in git-fallback mode, symlink-safe realpath/alias tracking, per-script manifest root detection, safe `skipNewDataOutputs` (excluding manifests, CI workflows, `.html`/`.xml`, and protected dirs), scoped verification isolation (`scopedVerification` never clears unrelated files or cross-turn `/goal` pending mutations), `preTurnGoalPending` reset on project pass, net-zero + failing verifier non-lockout, Windows `.exe`/`.cmd`/`.bat`/Unicode/`Program Files (x86)` path normalization, quote-aware `2>&1` stripping, `POWERSHELL_C_RE` wrapper unwrapping, and workspace-aware `classifyDoneGate` / `launch.ts` feedback (`formatSuggestedCommandsHint`).
+
 ## [1.0.23] - 2026-12-22
 _Unify `jeox` / `jeo-mem` into Schema v2 with 3-channel hybrid RAG (`FTS5` + `bge-m3` + KG + `bge-reranker-v2-m3`), incremental knowledge graph communities, O(1) episodic store, Korean/Unicode OKF memory with frontmatter `links:`, and workflow hook/`doctor` fixes._
 

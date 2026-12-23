@@ -36,13 +36,23 @@ import { StepBudget, dynamicStepBudgetConfig, resolveStepBudgetConfig, hashSigna
 
 import { historyTokens, trimToolResultsInPlace, stripReasoningArtifactsInPlace } from "./compaction";
 import { jeoEnv } from "../util/env";
-import { GUARD_LIMITS, MUTATION_NUDGE_PREFIX, isVerificationSignal, verificationProducedEvidence, repeatHint, classifyDoneGate, formatRejectedCompletion } from "./loop-guards";
+import { GUARD_LIMITS, MUTATION_NUDGE_PREFIX, isVerificationSignal, verificationProducedEvidence, parseStandaloneScriptExecution, parseScopedSyntaxCheck, standaloneScriptOutputClean, repeatHint, classifyDoneGate, formatRejectedCompletion } from "./loop-guards";
 import {
   defaultWorkspaceSnapshotter, formatSnapshotChange, isSharedScratchRoot, snapshotChangedPaths,
   snapshotGitWorkspace, WORKSPACE_SNAPSHOT_LIMITS, workspaceSnapshotChanged,
-  type WorkspaceSnapshot, type WorkspaceSnapshotter,
+  type SnapshotPathChange, type WorkspaceSnapshot, type WorkspaceSnapshotter,
 } from "./workspace-snapshot";
 import { describeSnapshotTarget, hasProjectMarker, snapshotTarget, snapshotTargetLabel } from "./snapshot-target";
+import {
+  detectWorkspaceManifests,
+  isExternalTempScratchPath,
+  isManifestOrConfigPath,
+  isStandaloneScriptEligible,
+  realOrResolved,
+  SCRIPT_DATA_OUTPUT_EXTENSIONS,
+  suggestVerificationCommands,
+} from "./workspace-verifiers";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { stripLeakedReasoningTags } from "../ai/think-tags";
 
 const MID_TASK_PROSE_RE =
@@ -428,10 +438,26 @@ export interface AgentLoopEvents {
    *  transcript-only success claims. */
   onBeforeDone?(
     reason: string,
-    evidence: { sawMutation: boolean; sawVerification: boolean; verificationStale: boolean }
+    evidence: {
+      sawMutation: boolean;
+      sawVerification: boolean;
+      verificationStale: boolean;
+      scopedVerification?: boolean;
+      netZero?: boolean;
+      fromTurnLoop?: boolean;
+      unverifiedPaths?: string[];
+    }
   ): Promise<string | null> | string | null;
   /** Updated after each executed tool batch so callers can persist mutation evidence across turns. */
-  onEvidence?(evidence: { sawMutation: boolean; sawVerification: boolean; verificationStale: boolean }): Promise<void> | void;
+  onEvidence?(evidence: {
+    sawMutation: boolean;
+    sawVerification: boolean;
+    verificationStale: boolean;
+    scopedVerification?: boolean;
+    netZero?: boolean;
+    fromTurnLoop?: boolean;
+    unverifiedPaths?: string[];
+  }): Promise<void> | void;
 
   /** Fired when a mid-turn steering message (an additional user query typed while
    *  the turn is running) is injected into the live history. `text` is the raw
@@ -708,7 +734,6 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   const snapshotCandidate = (tool: string, args: Record<string, any> | undefined): boolean =>
     (tool === "bash" && !isVerificationSignal(String(args?.command ?? args?.cmd ?? ""))) ||
     (tool === "computer" && computerActionMayAffectState(args));
-  let definiteMutation = false;
   const shellChanges: string[] = [];
   const sandbox = currentSandboxExecution();
   const parentTools: Record<string, true> = { task: true, subagent: true, irc: true, todo: true, sandbox_request: true };
@@ -857,14 +882,72 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   const MAX_FAILURES = GUARD_LIMITS.MAX_FAILURES;
   let consecutiveFailures = 0;
   // Completion requires fresh passing verification after a successful mutation.
-  let sawMutation = false;
-  let sawVerification = false;
-  // Monotonic ordering of mutation vs. verification events so the done gate can
-  // tell a STALE verification (passing test/build that predates the last edit)
-  // from a fresh one. A single counter captures intra-batch order too.
+  // Per-path ledger tracks exact mutated files, pre-turn disk state (for net-zero
+  // create+delete and byte-identical revert detection), and scoped standalone
+  // script verifications separately from project-wide verifiers.
+  interface PreTurnFileState {
+    existed: boolean;
+    size?: number;
+    contentHash?: bigint;
+    unhashable?: boolean;
+  }
+  interface TrackedFileMutation {
+    key: string;
+    absPath: string;
+    displayPath: string;
+    lastMutatedSeq: number;
+    lastVerifiedSeq: number;
+    createdThisTurn: boolean;
+    observedOnDisk: boolean;
+    source: "builtin" | "shell";
+    bracketDir?: string;
+    shellChangeText?: string;
+    /** Raw link/alias path when a symlink was used, so protected-dir checks cover both link and target. */
+    aliasPath?: string;
+  }
+  const PRE_TURN_HASH_MAX_BYTES = 1024 * 1024;
+  const canonicalPathKey = (absPath: string): string => {
+    const resolved = realOrResolved(absPath.replace(/\\/g, path.sep));
+    const posix = resolved.replace(/\\/g, "/");
+    return process.platform === "win32" ? posix.toLowerCase() : posix;
+  };
+  const displayPathFor = (absPath: string, baseDir: string = cwd): string => {
+    const realTarget = realOrResolved(absPath);
+    const realBase = realOrResolved(baseDir);
+    const rel = path.relative(realBase, realTarget);
+    if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+      return rel.replace(/\\/g, "/");
+    }
+    return realTarget.replace(/\\/g, "/");
+  };
+  const isSymlinkOnDisk = (absPath: string): boolean => {
+    try { return lstatSync(absPath).isSymbolicLink(); } catch { return false; }
+  };
+  const probeFileState = (absPath: string): PreTurnFileState => {
+    try {
+      const st = lstatSync(absPath);
+      if (st.isFile() && st.size <= PRE_TURN_HASH_MAX_BYTES) {
+        const bytes = readFileSync(absPath);
+        return { existed: true, size: st.size, contentHash: BigInt(Bun.hash.wyhash(bytes)) };
+      }
+      return { existed: true, size: st.size, unhashable: true };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { existed: false };
+      return { existed: true, unhashable: true };
+    }
+  };
+  const preTurnFileStates = new Map<string, PreTurnFileState>();
+  const trackedMutations = new Map<string, TrackedFileMutation>();
+  const turnBaselineSnapshots = new Map<string, Extract<WorkspaceSnapshot, { ok: true }>>();
+  let opaqueMutationSeq = 0;
+  let opaqueDefinite = false;
+  let lastProjectVerificationSeq = 0;
+  let projectVerificationValid = false;
+  let everMutatedThisTurn = false;
+  let clearedByProjectDefinite = false;
+  // Monotonic ordering of mutation vs. verification events.
   let mutVerSeq = 0;
-  let lastMutationSeq = 0;
-  let lastVerificationSeq = 0;
   let verificationCycles = 0;
   let completionGraceUsed = false;
   let doneCorrections = 0;
@@ -873,6 +956,214 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   let shellOnlyCorrections = 0;
   // Most recent non-empty completion candidate, kept so an exhausted gate still shows it.
   let lastCompletionCandidate = "";
+
+  const deriveEvidence = () => {
+    const entries = [...trackedMutations.values()];
+    const opaqueUnverified = opaqueMutationSeq > 0 && !(projectVerificationValid && lastProjectVerificationSeq > opaqueMutationSeq);
+    if (entries.length === 0 && !opaqueUnverified) {
+      if (projectVerificationValid && lastProjectVerificationSeq > 0) {
+        return {
+          sawMutation: everMutatedThisTurn,
+          sawVerification: true,
+          verificationStale: false,
+          scopedVerification: false,
+          netZero: false,
+          unverifiedPaths: [] as string[],
+          hasDefinite: false,
+          activeShellChanged: undefined as string | undefined,
+        };
+      }
+      if (everMutatedThisTurn) {
+        return {
+          sawMutation: false,
+          sawVerification: false,
+          verificationStale: false,
+          scopedVerification: false,
+          netZero: true,
+          unverifiedPaths: [] as string[],
+          hasDefinite: false,
+          activeShellChanged: undefined as string | undefined,
+        };
+      }
+      return {
+        sawMutation: false,
+        sawVerification: false,
+        verificationStale: false,
+        scopedVerification: false,
+        netZero: false,
+        unverifiedPaths: [] as string[],
+        hasDefinite: false,
+        activeShellChanged: undefined as string | undefined,
+      };
+    }
+
+    const unverifiedEntries = entries.filter(e => {
+      const coveredByProject = projectVerificationValid && lastProjectVerificationSeq > e.lastMutatedSeq;
+      const coveredByScript = e.lastVerifiedSeq > e.lastMutatedSeq;
+      return !coveredByProject && !coveredByScript;
+    });
+
+    if (unverifiedEntries.length === 0 && !opaqueUnverified) {
+      const allCoveredByProject = projectVerificationValid && entries.every(e => lastProjectVerificationSeq > e.lastMutatedSeq);
+      return {
+        sawMutation: true,
+        sawVerification: true,
+        verificationStale: false,
+        scopedVerification: !allCoveredByProject,
+        netZero: false,
+        unverifiedPaths: [] as string[],
+        hasDefinite: false,
+        activeShellChanged: undefined as string | undefined,
+      };
+    }
+
+    const staleEntry = unverifiedEntries.some(e => e.lastVerifiedSeq > 0);
+    const staleProject =
+      projectVerificationValid &&
+      lastProjectVerificationSeq > 0 &&
+      (unverifiedEntries.some(e => e.lastMutatedSeq > lastProjectVerificationSeq) ||
+        (opaqueUnverified && opaqueMutationSeq > lastProjectVerificationSeq));
+    const isStale = staleEntry || staleProject;
+    const hasDefinite = (opaqueUnverified && opaqueDefinite) || unverifiedEntries.some(e => e.source === "builtin");
+    const unverifiedPaths = unverifiedEntries.map(e => e.displayPath);
+    const shellTexts: string[] = [];
+    for (const e of unverifiedEntries) {
+      if (e.source === "shell" && e.shellChangeText && !shellTexts.includes(e.shellChangeText)) {
+        shellTexts.push(e.shellChangeText);
+      }
+    }
+    const activeShellChanged = !hasDefinite
+      ? (shellTexts.length ? shellTexts.slice(-3).join(" | ") : (opaqueUnverified && shellChanges.length ? shellChanges.slice(-3).join(" | ") : undefined))
+      : undefined;
+    return {
+      sawMutation: true,
+      sawVerification: isStale,
+      verificationStale: isStale,
+      scopedVerification: false,
+      netZero: false,
+      unverifiedPaths,
+      hasDefinite,
+      activeShellChanged,
+    };
+  };
+  const publicEvidence = () => {
+    const e = deriveEvidence();
+    const out: {
+      sawMutation: boolean;
+      sawVerification: boolean;
+      verificationStale: boolean;
+      scopedVerification?: boolean;
+      netZero?: boolean;
+      fromTurnLoop?: boolean;
+      unverifiedPaths?: string[];
+    } = {
+      sawMutation: e.sawMutation,
+      sawVerification: e.sawVerification,
+      // Match legacy engine invariant (`lastMutationSeq > lastVerificationSeq`): an unverified
+      // mutation has verificationStale: true (classifyDoneGate & applyEvidenceGate check !sawVerification first).
+      verificationStale: e.verificationStale || (e.sawMutation && !e.sawVerification),
+      ...(e.scopedVerification ? { scopedVerification: true } : {}),
+      ...(e.netZero ? { netZero: true } : {}),
+      ...(e.unverifiedPaths.length ? { unverifiedPaths: e.unverifiedPaths } : {}),
+    };
+    Object.defineProperty(out, "fromTurnLoop", { value: true, enumerable: false });
+    return out;
+  };
+  const hasAnyPendingMutation = (): boolean => {
+    const e = deriveEvidence();
+    return e.sawMutation && !(e.sawVerification && !e.verificationStale);
+  };
+  const applyShellChangeToLedger = (
+    bracketDir: string,
+    change: SnapshotPathChange,
+    before: Extract<WorkspaceSnapshot, { ok: true }> | undefined,
+    after: Extract<WorkspaceSnapshot, { ok: true }> | undefined,
+    options?: {
+      executedScriptKeys?: ReadonlySet<string>;
+      skipNewDataOutputs?: boolean;
+      nestedTarget?: string;
+      formattedChange?: string;
+    },
+  ): void => {
+    const baseline = turnBaselineSnapshots.get(bracketDir);
+    const suffix = options?.nestedTarget ? ` (in ${options.nestedTarget})` : "";
+    const batchChangeText = options?.formattedChange
+      ? `${options.formattedChange}${suffix}`
+      : undefined;
+    const applyRel = (kind: "added" | "modified" | "removed", rel: string) => {
+      const abs = path.resolve(bracketDir, rel);
+      const isLink = isSymlinkOnDisk(abs);
+      const realAbs = realOrResolved(abs);
+      const key = canonicalPathKey(abs);
+      const dirManifests = options?.skipNewDataOutputs
+        ? detectWorkspaceManifests(path.dirname(realAbs), opts.scratchRoots)
+        : null;
+      if (
+        options?.skipNewDataOutputs &&
+        kind === "added" &&
+        !isLink &&
+        !options.executedScriptKeys?.has(key) &&
+        SCRIPT_DATA_OUTPUT_EXTENSIONS.has(path.extname(rel).toLowerCase()) &&
+        !isManifestOrConfigPath(rel) &&
+        !isManifestOrConfigPath(displayPathFor(realAbs, dirManifests?.rootDir ?? bracketDir)) &&
+        !dirManifests?.hasProjectRunner &&
+        !baseline?.paths?.has(rel)
+      ) {
+        return;
+      }
+      const existing = trackedMutations.get(key);
+      const headMoved = change.modified.includes(".git/HEAD");
+      if (kind === "removed") {
+        // In git-fallback mode, `git commit` removes a file from `git status` while `.git/HEAD` moves;
+        // never mistake a committed file (still existing on disk) for a net-zero deletion.
+        if (existing && existing.createdThisTurn && existing.observedOnDisk && !headMoved && !existsSync(abs)) {
+          trackedMutations.delete(key);
+          return;
+        }
+      } else if (baseline?.paths && after?.paths) {
+        const baseHash = baseline.paths.get(rel);
+        const afterHash = after.paths.get(rel);
+        if (baseHash !== undefined && afterHash !== undefined && baseHash === afterHash && existing?.observedOnDisk) {
+          trackedMutations.delete(key);
+          return;
+        }
+      }
+      everMutatedThisTurn = true;
+      const seq = ++mutVerSeq;
+      // Never let adding a symlink claim `createdThisTurn = true` for a pre-existing target file.
+      const preTarget = isLink ? preTurnFileStates.get(key) : undefined;
+      const createdThisTurn = existing
+        ? existing.createdThisTurn
+        : (!isLink && kind === "added" && (!baseline?.paths || !baseline.paths.has(rel))
+          ? true
+          : (preTarget !== undefined ? !preTarget.existed : false));
+      const realDisplay = displayPathFor(realAbs, bracketDir);
+      trackedMutations.set(key, {
+        key,
+        absPath: realAbs,
+        displayPath: realDisplay,
+        lastMutatedSeq: seq,
+        lastVerifiedSeq: existing?.lastVerifiedSeq ?? 0,
+        createdThisTurn,
+        observedOnDisk: true,
+        source: existing?.source === "builtin" ? "builtin" : "shell",
+        bracketDir,
+        shellChangeText: batchChangeText ?? `${kind} ${rel}${suffix}`,
+        ...(isLink ? { aliasPath: rel } : (existing?.aliasPath ? { aliasPath: existing.aliasPath } : {})),
+      });
+    };
+    for (const rel of change.modified) applyRel("modified", rel);
+    for (const rel of change.added) applyRel("added", rel);
+    for (const rel of change.removed) applyRel("removed", rel);
+    if (baseline && after && !workspaceSnapshotChanged(baseline, after)) {
+      for (const [key, entry] of [...trackedMutations.entries()]) {
+        if (entry.source === "shell" && entry.observedOnDisk && entry.bracketDir === bracketDir) {
+          trackedMutations.delete(key);
+        }
+      }
+    }
+    void before;
+  };
   // F1 (round 4): the run-command of the most recent post-turn hook FAILURE whose
   // diagnostics the model saw but has not yet resolved (a later clean hook run
   // clears it). The done guard treats this as "verification missing" — the hook
@@ -966,7 +1257,8 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     if (step > budget.limit()) {
       const decision = budget.tryExtend();
       if (!decision.extend) {
-        if (!completionGraceUsed && sawMutation && sawVerification && lastMutationSeq < lastVerificationSeq && !pendingHookFailure) {
+        const evState = deriveEvidence();
+        if (!completionGraceUsed && evState.sawMutation && evState.sawVerification && !evState.verificationStale && !pendingHookFailure) {
           completionGraceUsed = true;
         } else {
           budgetStopReason = decision.reason;
@@ -1314,18 +1606,14 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       const hasTools = Object.keys(tools).length > 0;
       const midTurnInProgress =
         (step > 1 && hasTools) ||
-        sawMutation ||
+        hasAnyPendingMutation() ||
         pendingHookFailure !== null ||
         (hasTools && looksLikeMidTaskProse(trimmed));
       if (trimmed && (parseFailures > MAX_PARSE_BOUNCES || (!trimmed.includes("{") && !midTurnInProgress))) {
         const candidateReason = stripLeakedReasoningTags(trimmed) || trimmed;
         if (candidateReason.trim()) lastCompletionCandidate = candidateReason;
         if (parseFailures <= MAX_PARSE_BOUNCES && ev.onBeforeDone) {
-          const preCheck = await ev.onBeforeDone(candidateReason, {
-            sawMutation,
-            sawVerification,
-            verificationStale: sawMutation && lastMutationSeq > lastVerificationSeq,
-          });
+          const preCheck = await ev.onBeforeDone(candidateReason, publicEvidence());
           if (preCheck) {
             if (doneCorrections >= GUARD_LIMITS.MAX_DONE_CORRECTIONS) {
               return finish({
@@ -1419,18 +1707,29 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     ev.onAssistant?.(responseText, salvagedAnswer ? null : toolCalls[0]);
 
     if (toolCalls.length === 1 && toolCalls[0].tool === "done") {
-      const evidence = {
-        sawMutation,
-        sawVerification,
-        verificationStale: sawMutation && lastMutationSeq > lastVerificationSeq,
-      };
+      const evState = deriveEvidence();
+      const evidence = publicEvidence();
       const candidate = stripLeakedReasoningTags(String(toolCalls[0].arguments?.reason ?? ""));
       if (candidate.trim()) lastCompletionCandidate = candidate;
+      const manifests = evState.sawMutation && (!evState.sawVerification || evState.verificationStale || pendingHookFailure !== null)
+        ? detectWorkspaceManifests(cwd, opts.scratchRoots)
+        : undefined;
+      const unverifiedHints = [...trackedMutations.values()]
+        .filter(e => !(projectVerificationValid && lastProjectVerificationSeq > e.lastMutatedSeq) && !(e.lastVerifiedSeq > e.lastMutatedSeq))
+        .map(e => ({ path: e.displayPath, createdThisTurn: e.createdThisTurn }));
+      const suggestedCommands = manifests
+        ? suggestVerificationCommands(cwd, unverifiedHints.length ? unverifiedHints : evState.unverifiedPaths, opts.scratchRoots)
+        : undefined;
       const doneGate = classifyDoneGate({
-        ...evidence,
+        sawMutation: evState.sawMutation,
+        sawVerification: evState.sawVerification,
+        verificationStale: evState.verificationStale,
         pendingHookFailure,
         unmeasured: unmeasuredSnapshot ?? undefined,
-        shellChanged: !definiteMutation && shellChanges.length ? shellChanges.slice(-3).join(" | ") : undefined,
+        shellChanged: evState.activeShellChanged,
+        suggestedCommands,
+        unverifiedPaths: evState.unverifiedPaths,
+        hasProjectRunner: manifests?.hasProjectRunner,
       });
       const nudge = await ev.onBeforeDone?.((toolCalls[0].arguments?.reason as string) ?? "", evidence);
       // launch's onBeforeDone restates the mutation gate in its own words when the gate blocks; the engine's message
@@ -1440,7 +1739,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       if (rejection) {
         // Shell-only evidence (no built-in mutator succeeded) cannot tell the command's writes from an unrelated
         // process's, so it earns one correction naming the paths; every other block keeps the full budget.
-        const shellOnlyBlock = doneGate.block && doneGate.state !== "done_hook_failing" && !definiteMutation && !independentNudge;
+        const shellOnlyBlock = doneGate.block && doneGate.state !== "done_hook_failing" && !evState.hasDefinite && !independentNudge;
         const correctionLimit = shellOnlyBlock ? GUARD_LIMITS.MAX_SHELL_ONLY_DONE_CORRECTIONS : GUARD_LIMITS.MAX_DONE_CORRECTIONS;
         if (shellOnlyBlock ? shellOnlyCorrections >= correctionLimit : doneCorrections >= correctionLimit) {
           return finish({
@@ -1601,6 +1900,10 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       let workspace: import("../ai/types").ToolResultRecord["workspace"];
       let bracketed = false;
       let deduped = false;
+      let snapshotChange: SnapshotPathChange | null | undefined;
+      let snapshotDir: string | undefined;
+      let beforeSnapshot: WorkspaceSnapshot | undefined;
+      let afterSnapshot: WorkspaceSnapshot | undefined;
       if (tool === "done") {
         success = false;
         output = "Error: 'done' can only be called as the single tool invocation, not in a batch. Please send 'done' alone.";
@@ -1671,7 +1974,26 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
               }
             }
             // Taken after pre-tool hooks so hook writes are never attributed to the call.
+            const rawTargetPath =
+              tool === "write" || tool === "edit"
+                ? (args?.filePath ?? args?.path)
+                : tool === "delete"
+                  ? (args?.path ?? args?.filePath ?? args?.targetPath ?? args?.dirPath)
+                  : tool === "mkdir"
+                    ? (args?.dirPath ?? args?.path ?? args?.dir)
+                    : undefined;
+            if (typeof rawTargetPath === "string" && rawTargetPath.trim() !== "") {
+              const absTarget = path.resolve(cwd, rawTargetPath);
+              const key = canonicalPathKey(absTarget);
+              if (!preTurnFileStates.has(key)) {
+                preTurnFileStates.set(key, probeFileState(absTarget));
+              }
+            }
             const before = bracketDir !== undefined ? await takeSnapshot(bracketDir, "before") : undefined;
+            beforeSnapshot = before;
+            if (before?.ok && bracketDir !== undefined && !turnBaselineSnapshots.has(bracketDir)) {
+              turnBaselineSnapshots.set(bracketDir, before);
+            }
             try {
               const onProgress = ev.onToolProgress ? (partial: string) => ev.onToolProgress!(tool, partial) : undefined;
               const sandboxedHandler = sandbox && !Object.hasOwn(parentTools, tool) && !SANDBOX_MEDIATED_TOOLS.has(handler)
@@ -1754,6 +2076,9 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
                   mutationMayHaveOccurred = after ? workspaceSnapshotChanged(before, after) : true;
                   bracketed = true;
                   const change = after ? snapshotChangedPaths(before, after) : null;
+                  snapshotChange = change;
+                  snapshotDir = bracketDir;
+                  afterSnapshot = after;
                   workspace = {
                     mutation: mutationMayHaveOccurred,
                     // Paths stay relative to the bracketed directory; `target` says which directory that was.
@@ -1774,7 +2099,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       if (mutationMayHaveOccurred || (success && MUTATING_TOOL_NAMES[tool] === true)) {
         markJeoxDirty(cwd);
       }
-      return { success, output, images, mutationMayHaveOccurred, bracketed, workspace, deduped };
+      return { success, output, images, mutationMayHaveOccurred, bracketed, workspace, deduped, snapshotChange, snapshotDir, beforeSnapshot, afterSnapshot };
     };
 
     const WRITE_TOOLS = new Set(["write", "edit"]);
@@ -1816,7 +2141,20 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         groups.push({ kind: "exclusive", calls: [entry] });
       }
     }
-    const results: { success: boolean; output: string; executed: boolean; images?: import("../ai/types").ImageAttachment[]; mutationMayHaveOccurred?: boolean; bracketed?: boolean; workspace?: import("../ai/types").ToolResultRecord["workspace"]; deduped?: boolean }[] = Array.from(
+    const results: {
+      success: boolean;
+      output: string;
+      executed: boolean;
+      images?: import("../ai/types").ImageAttachment[];
+      mutationMayHaveOccurred?: boolean;
+      bracketed?: boolean;
+      workspace?: import("../ai/types").ToolResultRecord["workspace"];
+      deduped?: boolean;
+      snapshotChange?: SnapshotPathChange | null;
+      snapshotDir?: string;
+      beforeSnapshot?: WorkspaceSnapshot;
+      afterSnapshot?: WorkspaceSnapshot;
+    }[] = Array.from(
       { length: toolCalls.length },
       () => ({ success: false, output: "", executed: false })
     );
@@ -1969,39 +2307,58 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       if (results[i].executed) budget.record(callSigs[i], results[i].success, callTargets[i]);
 
     }
-    // Process calls in execution order: a successful verification supersedes
-    // mutation evidence before it, but anything after that verification remains
-    // stale. Verification commands are shell calls, so do not let a wrapper's
-    // mutationMayHaveOccurred flag turn the verifier itself into a later mutation.
-    // Non-verifier bash and state-changing computer calls carry an explicit
-    // mutationMayHaveOccurred from the workspace snapshot bracket in executeTool,
-    // which flows through the structured-mutation branch below.
+    // Process calls in execution order: a successful project verifier clears
+    // prior mutation evidence; a clean standalone script execution clears only
+    // the exact script file(s) it ran when eligible; net-zero scratch cleanups
+    // remove turn-created or byte-reverted entries without staling prior runs.
+    const resolveTrackedEntry = (scriptAbs: string): TrackedFileMutation | undefined => {
+      const exactKey = canonicalPathKey(scriptAbs);
+      const exact = trackedMutations.get(exactKey);
+      if (exact) return exact;
+      if (process.platform === "win32") {
+        const folded = exactKey.toLowerCase();
+        for (const [k, v] of trackedMutations) {
+          if (k.toLowerCase() === folded) return v;
+        }
+      }
+      return undefined;
+    };
     for (let i = 0; i < toolCalls.length; i++) {
       if (!results[i].executed) continue;
       const t = toolCalls[i].tool;
-      const command = String(toolCalls[i].arguments?.command ?? toolCalls[i].arguments?.cmd ?? "");
+      const callArgs = toolCalls[i].arguments ?? {};
+      const command = String(callArgs.command ?? callArgs.cmd ?? "");
       const verificationCall = t === "bash" && isVerificationSignal(command);
       if (verificationCall) {
-        if (sawMutation && verificationCycles < 4) verificationCycles++;
+        if (hasAnyPendingMutation() && verificationCycles < 4) verificationCycles++;
         if (results[i].success && verificationProducedEvidence(command, String(results[i].output ?? ""))) {
-          sawVerification = true;
-          lastVerificationSeq = ++mutVerSeq;
-          // A passing verification supersedes the evidence before it: what happens next is judged on its own.
-          definiteMutation = false;
+          lastProjectVerificationSeq = ++mutVerSeq;
+          projectVerificationValid = true;
+          trackedMutations.clear();
+          opaqueMutationSeq = 0;
+          opaqueDefinite = false;
+          clearedByProjectDefinite = false;
           shellChanges.length = 0;
           unmeasuredSnapshot = null;
           if (!pendingHookFailure) { doneCorrections = 0; shellOnlyCorrections = 0; }
         } else {
-          sawVerification = false;
-          if (results[i].mutationMayHaveOccurred === true) {
-            sawMutation = true;
-            definiteMutation = true; // a verifier is never snapshot-bracketed: this flag came from the handler itself
-            lastMutationSeq = ++mutVerSeq;
+          const hadActiveMutation =
+            results[i].mutationMayHaveOccurred === true ||
+            trackedMutations.size > 0 ||
+            opaqueMutationSeq > 0 ||
+            (projectVerificationValid && everMutatedThisTurn);
+          projectVerificationValid = false;
+          if (hadActiveMutation) {
+            opaqueMutationSeq = ++mutVerSeq;
+            if (results[i].mutationMayHaveOccurred === true || clearedByProjectDefinite) {
+              opaqueDefinite = true;
+            }
+            everMutatedThisTurn = true;
           }
         }
         continue;
       }
-      if (t === "todo" && results[i].success && doneCorrections > 0 && (!sawMutation || (sawVerification && lastMutationSeq < lastVerificationSeq)) && !pendingHookFailure) {
+      if (t === "todo" && results[i].success && doneCorrections > 0 && !hasAnyPendingMutation() && !pendingHookFailure) {
         doneCorrections = 0;
         shellOnlyCorrections = 0;
       }
@@ -2011,48 +2368,268 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         (t === "ast_edit" && (output.startsWith("0 matches for pattern") || output.startsWith("No TypeScript/JavaScript files matched"))) ||
         (t === "lsp_rename" && output === "No rename locations found.")
       );
-      const structuredMutation = results[i].mutationMayHaveOccurred === true && !noOpMutation;
-      const builtInMutation = MUTATING_TOOL_NAMES[t] === true &&
-        (t !== "lsp_rename" || toolCalls[i].arguments?.apply !== false) &&
-        !noOpMutation;
-      if (structuredMutation || builtInMutation) {
-        // Structured mutation evidence from a delegated/control tool is itself
-        // sufficient to invalidate prior verification, even when the wrapper
-        // tool name is not one of the engine's built-in mutators. Successful
-        // built-in mutators remain covered by the same branch.
-        if (results[i].success || results[i].mutationMayHaveOccurred === true) {
-          sawMutation = true;
-          lastMutationSeq = ++mutVerSeq;
-          if (results[i].bracketed !== true) definiteMutation = true;
-          else if (results[i].workspace?.changed) {
-            const w = results[i].workspace!;
-            // A nested bracket's paths are relative to that directory, so the gate message names it.
-            shellChanges.push(w.target ? `${w.changed} (in ${w.target})` : w.changed!);
+
+      // Standalone script execution & scoped syntax checks (always snapshot-bracketed!).
+      if (t === "bash") {
+        const scriptParse = parseStandaloneScriptExecution(command);
+        const syntaxCheck = !scriptParse ? parseScopedSyntaxCheck(command) : null;
+        const argSubdir = typeof callArgs.cwd === "string" ? callArgs.cwd : (typeof callArgs.subdir === "string" ? callArgs.subdir : undefined);
+        const baseRunDir = argSubdir ? path.resolve(cwd, argSubdir.replace(/\\/g, path.sep)) : cwd;
+        const resolvedScripts = scriptParse
+          ? scriptParse.scripts.map(s => {
+              const effDir = s.cdPath ? path.resolve(baseRunDir, s.cdPath.replace(/\\/g, path.sep)) : baseRunDir;
+              const abs = path.resolve(effDir, s.rawPath.replace(/\\/g, path.sep));
+              const realAbs = realOrResolved(abs);
+              const manifests = detectWorkspaceManifests(path.dirname(realAbs), opts.scratchRoots);
+              return { ...s, abs, realAbs, key: canonicalPathKey(abs), manifests };
+            })
+          : [];
+        const executedScriptKeys = new Set(resolvedScripts.map(s => s.key));
+        const res = results[i];
+        const snapDir = res.snapshotDir;
+        const beforeSnap = res.beforeSnapshot?.ok ? res.beforeSnapshot : undefined;
+        const afterSnap = res.afterSnapshot?.ok ? res.afterSnapshot : undefined;
+
+        let selfModified = false;
+        if (scriptParse && snapDir && res.snapshotChange) {
+          const allChanged = [...res.snapshotChange.modified, ...res.snapshotChange.added, ...res.snapshotChange.removed];
+          for (const rel of allChanged) {
+            const k = canonicalPathKey(path.resolve(snapDir, rel));
+            if (executedScriptKeys.has(k)) {
+              selfModified = true;
+              break;
+            }
           }
         }
-      } else if (t === "debug" && MUTATING_DEBUG_ACTIONS[String(toolCalls[i].arguments?.action ?? "")] === true) {
-        sawMutation = true;
-        definiteMutation = true;
-        lastMutationSeq = ++mutVerSeq;
-      } else if (t === "monitor" && String(toolCalls[i].arguments?.action ?? "").trim().toLowerCase() === "start") {
+
+        const allScriptsManifestless = resolvedScripts.length > 0 && resolvedScripts.every(s => !s.manifests.hasProjectRunner);
+        if (res.bracketed === true) {
+          if (res.workspace?.inconclusive) {
+            everMutatedThisTurn = true;
+            opaqueMutationSeq = ++mutVerSeq;
+          } else if (res.snapshotChange && snapDir) {
+            if (res.mutationMayHaveOccurred === true) {
+              applyShellChangeToLedger(snapDir, res.snapshotChange, beforeSnap, afterSnap, {
+                executedScriptKeys,
+                skipNewDataOutputs: Boolean(scriptParse && res.success && !selfModified && allScriptsManifestless),
+                nestedTarget: res.workspace?.target,
+                formattedChange: res.workspace?.changed,
+              });
+              if (res.workspace?.changed) {
+                const w = res.workspace;
+                shellChanges.push(w.target ? `${w.changed} (in ${w.target})` : w.changed!);
+              }
+            }
+          } else if (res.mutationMayHaveOccurred === true) {
+            // Mocked or path-less snapshot that reported a change: treat conservatively as opaque shell mutation.
+            everMutatedThisTurn = true;
+            opaqueMutationSeq = ++mutVerSeq;
+            if (res.workspace?.changed) {
+              const w = res.workspace;
+              shellChanges.push(w.target ? `${w.changed} (in ${w.target})` : w.changed!);
+            }
+          }
+        } else if (res.mutationMayHaveOccurred === true && !noOpMutation) {
+          everMutatedThisTurn = true;
+          opaqueMutationSeq = ++mutVerSeq;
+          opaqueDefinite = true;
+        }
+
+        if (scriptParse) {
+          const scriptClean = res.success && !res.workspace?.inconclusive && resolvedScripts.every(s => standaloneScriptOutputClean(s.runner, s.ext, String(res.output ?? "")));
+          for (const s of resolvedScripts) {
+            const entry = resolveTrackedEntry(s.realAbs);
+            if (!entry) continue;
+            if (!scriptClean || selfModified) {
+              entry.lastVerifiedSeq = 0;
+              continue;
+            }
+            const relFromRoot = displayPathFor(s.realAbs, s.manifests.rootDir ?? cwd);
+            if (isStandaloneScriptEligible(relFromRoot, s.ext, entry.createdThisTurn, s.manifests, entry.aliasPath)) {
+              const seq = ++mutVerSeq;
+              if (seq > entry.lastMutatedSeq) entry.lastVerifiedSeq = seq;
+            }
+          }
+          if (!pendingHookFailure && !hasAnyPendingMutation()) {
+            doneCorrections = 0;
+            shellOnlyCorrections = 0;
+          }
+        } else if (syntaxCheck) {
+          const syntaxOk = res.success && !res.workspace?.inconclusive;
+          const effDir = syntaxCheck.cdPath ? path.resolve(baseRunDir, syntaxCheck.cdPath.replace(/\\/g, path.sep)) : baseRunDir;
+          for (const f of syntaxCheck.files) {
+            const absFile = path.resolve(effDir, f.replace(/\\/g, path.sep));
+            const realFile = realOrResolved(absFile);
+            const entry = resolveTrackedEntry(realFile);
+            if (!entry) continue;
+            if (!syntaxOk) {
+              entry.lastVerifiedSeq = 0;
+              continue;
+            }
+            const fileManifests = detectWorkspaceManifests(path.dirname(realFile), opts.scratchRoots);
+            const ext = path.extname(realFile).toLowerCase();
+            if (syntaxCheck.kind === "json_syntax") {
+              if (ext === ".json" && !fileManifests.hasProjectRunner && !isManifestOrConfigPath(displayPathFor(realFile, cwd))) {
+                const seq = ++mutVerSeq;
+                if (seq > entry.lastMutatedSeq) entry.lastVerifiedSeq = seq;
+              }
+            } else {
+              const relFromRoot = displayPathFor(realFile, fileManifests.rootDir ?? cwd);
+              if (isStandaloneScriptEligible(relFromRoot, ext, entry.createdThisTurn, fileManifests, entry.aliasPath)) {
+                const seq = ++mutVerSeq;
+                if (seq > entry.lastMutatedSeq) entry.lastVerifiedSeq = seq;
+              }
+            }
+          }
+          if (!pendingHookFailure && !hasAnyPendingMutation()) {
+            doneCorrections = 0;
+            shellOnlyCorrections = 0;
+          }
+        }
+        continue;
+      }
+
+      // Built-in single-path mutators (`write`, `edit`, `delete`, `mkdir`).
+      if (t === "write" || t === "edit" || t === "delete" || t === "mkdir") {
+        const builtInOk = results[i].success || results[i].mutationMayHaveOccurred === true;
+        if (!builtInOk) continue;
+        const rawTargetPath =
+          t === "write" || t === "edit"
+            ? (callArgs.filePath ?? callArgs.path)
+            : t === "delete"
+              ? (callArgs.path ?? callArgs.filePath ?? callArgs.targetPath ?? callArgs.dirPath)
+              : (callArgs.dirPath ?? callArgs.path ?? callArgs.dir);
+        if (typeof rawTargetPath === "string" && rawTargetPath.trim() !== "") {
+          const absTarget = path.resolve(cwd, rawTargetPath);
+          if (isExternalTempScratchPath(absTarget, cwd)) {
+            continue;
+          }
+          const isLink = isSymlinkOnDisk(absTarget);
+          const realTarget = realOrResolved(absTarget);
+          const key = canonicalPathKey(absTarget);
+          const preTurn = preTurnFileStates.get(key);
+          const existing = trackedMutations.get(key);
+          const nowExists = existsSync(realTarget);
+          const nowState = probeFileState(realTarget);
+          if (
+            t === "delete" &&
+            results[i].success &&
+            existing?.createdThisTurn &&
+            existing.observedOnDisk &&
+            !nowExists
+          ) {
+            trackedMutations.delete(key);
+            if (trackedMutations.size === 0 && opaqueMutationSeq === 0 && !projectVerificationValid) {
+              shellChanges.length = 0;
+            }
+            continue;
+          }
+          if (
+            (t === "write" || t === "edit") &&
+            results[i].success &&
+            preTurn?.existed === true &&
+            preTurn.contentHash !== undefined &&
+            nowState.existed &&
+            nowState.contentHash !== undefined &&
+            nowState.contentHash === preTurn.contentHash &&
+            existing?.observedOnDisk
+          ) {
+            trackedMutations.delete(key);
+            if (trackedMutations.size === 0 && opaqueMutationSeq === 0 && !projectVerificationValid) {
+              shellChanges.length = 0;
+            }
+            continue;
+          }
+          const diskChanged = preTurn
+            ? (preTurn.existed !== nowState.existed ||
+              (preTurn.contentHash !== undefined && nowState.contentHash !== undefined && preTurn.contentHash !== nowState.contentHash) ||
+              (preTurn.size !== undefined && nowState.size !== undefined && preTurn.size !== nowState.size))
+            : false;
+          everMutatedThisTurn = true;
+          clearedByProjectDefinite = true;
+          const seq = ++mutVerSeq;
+          const relAlias = isLink ? displayPathFor(absTarget, cwd) : undefined;
+          trackedMutations.set(key, {
+            key,
+            absPath: realTarget,
+            displayPath: displayPathFor(realTarget, cwd),
+            lastMutatedSeq: seq,
+            lastVerifiedSeq: existing?.lastVerifiedSeq ?? 0,
+            createdThisTurn: existing ? existing.createdThisTurn : (!isLink && preTurn?.existed === false && nowExists),
+            observedOnDisk: (existing?.observedOnDisk ?? false) || diskChanged,
+            source: "builtin",
+            ...(relAlias ? { aliasPath: relAlias } : (existing?.aliasPath ? { aliasPath: existing.aliasPath } : {})),
+          });
+          continue;
+        }
+        // Fallback when no target path was provided.
+        everMutatedThisTurn = true;
+        opaqueMutationSeq = ++mutVerSeq;
+        opaqueDefinite = true;
+        clearedByProjectDefinite = true;
+        continue;
+      }
+
+      const structuredMutation = results[i].mutationMayHaveOccurred === true && !noOpMutation;
+      const builtInMutation = MUTATING_TOOL_NAMES[t] === true &&
+        (t !== "lsp_rename" || callArgs.apply !== false) &&
+        !noOpMutation;
+      if (structuredMutation || builtInMutation) {
+        if (results[i].success || results[i].mutationMayHaveOccurred === true) {
+          const res = results[i];
+          if (res.bracketed === true) {
+            if (res.workspace?.inconclusive) {
+              everMutatedThisTurn = true;
+              opaqueMutationSeq = ++mutVerSeq;
+            } else if (res.snapshotChange && res.snapshotDir) {
+              applyShellChangeToLedger(
+                res.snapshotDir,
+                res.snapshotChange,
+                res.beforeSnapshot?.ok ? res.beforeSnapshot : undefined,
+                res.afterSnapshot?.ok ? res.afterSnapshot : undefined,
+                { nestedTarget: res.workspace?.target, formattedChange: res.workspace?.changed },
+              );
+              if (res.workspace?.changed) {
+                const w = res.workspace;
+                shellChanges.push(w.target ? `${w.changed} (in ${w.target})` : w.changed!);
+              }
+            } else {
+              everMutatedThisTurn = true;
+              opaqueMutationSeq = ++mutVerSeq;
+              if (res.workspace?.changed) {
+                const w = res.workspace;
+                shellChanges.push(w.target ? `${w.changed} (in ${w.target})` : w.changed!);
+              }
+            }
+          } else {
+            everMutatedThisTurn = true;
+            opaqueMutationSeq = ++mutVerSeq;
+            opaqueDefinite = true;
+            clearedByProjectDefinite = true;
+          }
+        }
+      } else if (t === "debug" && MUTATING_DEBUG_ACTIONS[String(callArgs.action ?? "")] === true) {
+        everMutatedThisTurn = true;
+        opaqueMutationSeq = ++mutVerSeq;
+        opaqueDefinite = true;
+        clearedByProjectDefinite = true;
+      } else if (t === "monitor" && String(callArgs.action ?? "").trim().toLowerCase() === "start") {
         // Starting a background monitor can mutate the workspace asynchronously;
         // read-only monitor controls (list/tail/await/cancel) do not invalidate verification.
-        sawMutation = true;
-        definiteMutation = true;
-        lastMutationSeq = ++mutVerSeq;
-      } else if (t === "job" && String(toolCalls[i].arguments?.action ?? "").trim().toLowerCase() === "start") {
+        everMutatedThisTurn = true;
+        opaqueMutationSeq = ++mutVerSeq;
+        opaqueDefinite = true;
+        clearedByProjectDefinite = true;
+      } else if (t === "job" && String(callArgs.action ?? "").trim().toLowerCase() === "start") {
         // Starting a background shell may mutate the workspace asynchronously;
         // read-only job controls (list/tail/await/cancel) do not invalidate verification.
-        sawMutation = true;
-        definiteMutation = true;
-        lastMutationSeq = ++mutVerSeq;
+        everMutatedThisTurn = true;
+        opaqueMutationSeq = ++mutVerSeq;
+        opaqueDefinite = true;
+        clearedByProjectDefinite = true;
       }
     }
-    await ev.onEvidence?.({
-      sawMutation,
-      sawVerification,
-      verificationStale: sawMutation && lastMutationSeq > lastVerificationSeq,
-    });
+    await ev.onEvidence?.(publicEvidence());
     if (aborted) return finish({ done: false, steps: step, doneReason: "Cancelled." });
     // F6 (round 4 architect, Low): judge the step by its NON-TRIVIAL calls — a
     // batch of read(ok)+edit(fail) repeated with varying targets previously

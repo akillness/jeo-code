@@ -96,6 +96,14 @@ export interface TurnEvidence {
   verificationStale: boolean;
   /** Mutation evidence persisted from an earlier user turn. */
   pendingMutation?: boolean;
+  /** True when passing verification only covered specific standalone script file(s), not project-wide. */
+  scopedVerification?: boolean;
+  /** True when every mutation observed this turn was cleanly reverted or deleted (net-zero). */
+  netZero?: boolean;
+  /** True when emitted by `engine.ts` for intra-turn state (vs external carry-over callers). */
+  fromTurnLoop?: boolean;
+  /** Remaining unverified paths for workspace-aware feedback. */
+  unverifiedPaths?: string[];
 }
 
 /**
@@ -106,13 +114,17 @@ export interface TurnEvidence {
  */
 export function applyEvidenceGate(verdict: GoalVerdict, evidence: TurnEvidence): GoalVerdict {
   if (verdict.verdict !== "MET") return verdict;
-  const sawMutation = evidence.sawMutation || evidence.pendingMutation === true;
+  const hasPending = evidence.pendingMutation === true;
+  const sawMutation = evidence.sawMutation || hasPending;
   if (!sawMutation) return verdict;
-  if (evidence.sawVerification && !evidence.verificationStale) return verdict;
+  const fresh = evidence.sawVerification && !evidence.verificationStale;
+  if (fresh && (!hasPending || evidence.scopedVerification !== true)) return verdict;
 
   const gap = !evidence.sawVerification
     ? "workspace changes are pending but no test/build/typecheck/lint run was observed"
-    : "the only verification run predates the last workspace modification (stale evidence)";
+    : evidence.verificationStale
+      ? "the only verification run predates the last workspace modification (stale evidence)"
+      : "scoped standalone script verification does not satisfy an earlier pending project mutation";
   return {
     verdict: "NOT_MET",
     reason:
@@ -197,7 +209,8 @@ function parseGoalState(data: string, filePath: string): GoalState {
 
 /** Apply this turn's evidence to the persisted pending-mutation flag. */
 export function applyPendingEvidence(state: GoalState, evidence: TurnEvidence): GoalState {
-  const pendingMutationVerification = evidence.sawVerification && !evidence.verificationStale
+  const projectVerified = evidence.sawVerification && !evidence.verificationStale && evidence.scopedVerification !== true;
+  const pendingMutationVerification = projectVerified
     ? false
     : state.pendingMutationVerification === true || evidence.sawMutation;
   return { ...state, pendingMutationVerification };

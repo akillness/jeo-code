@@ -85,9 +85,12 @@ export const GUARD_LIMITS = Object.freeze({
  * corroborate them; SILENT_CORES (type checkers, linters, formatters in check mode, builds) report only through
  * their exit status and print little or nothing on success.
  */
-// Argument tail: plain tokens or balanced quoted strings (`pytest -k "foo and bar"`); `$`, backticks and
-// backslashes never appear inside it, so nothing in a quoted argument can expand or escape.
-const ARG = String.raw`(?:\s+(?:[A-Za-z0-9_./:@+*?,=-]+|"[^"$\x60\\\r\n]*"|'[^'$\x60\\\r\n]*'))*`;
+// Argument tail: plain tokens (including safe Windows path backslashes in non-flag tokens) or balanced quoted
+// strings (`pytest -k "foo and bar"`); `$`, backticks and escape backslashes never appear inside it.
+const WIN_PATH_TOKEN = String.raw`(?:[A-Za-z]:)?[\p{L}\p{N}_.:@+*?,=-]+(?:\\[\p{L}\p{N}_.~()-]+)+`;
+const PLAIN_ARG_TOKEN = String.raw`(?:${WIN_PATH_TOKEN}|[\p{L}\p{N}_./:@+*?,=-]+)`;
+const QUOTED_PATH_SAFE = String.raw`(?:"(?:[^"$\x60\\\r\n]|\\[\p{L}\p{N}_.~()-])*"|'(?:[^'$\x60\\\r\n]|\\[\p{L}\p{N}_.~()-])*')`;
+const ARG = String.raw`(?:\s+(?:${PLAIN_ARG_TOKEN}|${QUOTED_PATH_SAFE}))*`;
 const PM_VALUE = String.raw`[A-Za-z0-9_./:@+*?,~^-]+`;
 // Workspace / directory selection that may sit between a package manager and its script.
 const PM_OPT = String.raw`(?:\s+(?:-r|--recursive|--workspaces|--silent|-s|--quiet|-q)|\s+(?:--filter|-F|--prefix|--cwd|-C|--workspace|-w|--dir)(?:=|\s+)${PM_VALUE})*`;
@@ -200,9 +203,9 @@ const STRICT_SILENT_CORES: readonly string[] = [
 // Loose cores match case-insensitively; the task-runner cores stay case-sensitive because their flags differ by case
 // (`mvn -B` batch vs `-b` builder, `-P` profile vs `-p`, `make -C` vs `-c`): `i` would let one swallow the target.
 /** Anchored match of every recognized verifier core (test runners and silent checkers) with its tail. */
-export const VERIFY_SIGNAL_RE = new RegExp(`^(?:(?i:${[...TEST_CORES, ...SILENT_CORES].join("|")})${ARG}|${[...STRICT_TEST_CORES, ...STRICT_SILENT_CORES].join("|")})$`);
+export const VERIFY_SIGNAL_RE = new RegExp(`^(?:(?i:${[...TEST_CORES, ...SILENT_CORES].join("|")})${ARG}|${[...STRICT_TEST_CORES, ...STRICT_SILENT_CORES].join("|")})$`, "u");
 /** Cores that run tests and print a pass summary: the only ones whose output can stand in for a trustworthy exit status. */
-const TEST_CORE_RE = new RegExp(`^(?:(?i:${TEST_CORES.join("|")})${ARG}|${STRICT_TEST_CORES.join("|")})$`);
+const TEST_CORE_RE = new RegExp(`^(?:(?i:${TEST_CORES.join("|")})${ARG}|${STRICT_TEST_CORES.join("|")})$`, "u");
 // `-x test` (gradle skip) and `-u` (jest update) are lowercase-only: mvn's `-X` (debug) and `-U` (update dependencies) are not them.
 const NONEXECUTING_VERIFY_FLAG_RE = /(?:^|\s)(?:--help|-h|--version|-version|--list(?:-tests|Tests)?|-list|--collect-only|--co|--show-?config|--show-settings|--show-files|--init|--dry(?:=\S+)?|--dry-run|--no-run|--passWithNoTests|--if-present|-DskipTests|-Dmaven\.test\.skip|-Dmaven\.test\.failure\.ignore|-Dtest\.failure\.ignore|-DfailIfNoTests|-Dsurefire\.failIfNoSpecifiedTests|(?-i:-x)\s+test)(?=$|\s|=)/i;
 const MUTATING_VERIFY_FLAG_RE = /(?:^|\s)(?:--fix|--fix-only|--unsafe-fixes|--add-noqa|--install-types|--apply(?:-unsafe)?|--createstub|-fix|--write|--update|(?-i:-u)|--update[-_]snapshots?|--updateSnapshots?|--snapshot[-_]updates?)(?=$|\s|=)/i;
@@ -252,10 +255,40 @@ const TIMEOUT_PREFIX_RE = /^timeout\s+\d+[sm]?\s+/;
 const RUNNER_PREFIX_RE = /^(?:uv|poetry|pipenv)\s+run\s+/;
 const RTK_PREFIX_RE = /^rtk\s+(?:test\s+)?/;
 const TIME_PREFIX_RE = /^time\s+(?:-p\s+)?/;
-const CD_SEGMENT_RE = /^cd\s+(?:[A-Za-z0-9_./:@+,=~-]+|"[^"$`\\]*"|'[^'$`\\]*')$/;
+const CD_SEGMENT_RE = /^cd\s+(?:(?:[A-Za-z]:)?[\p{L}\p{N}_./:@+,=~-]+(?:\\[\p{L}\p{N}_.~-]+)*\\?|"(?:[^"$`\\\r\n]|\\[\p{L}\p{N}_.~()\s-])*"|'(?:[^'$`\\\r\n]|\\[\p{L}\p{N}_.~()\s-])*')$/u;
 const SET_STMT_RE = /^set(?:\s+(?:-[A-Za-z]+|-o\s+pipefail|pipefail))+$/;
-const BINARY_PATH_RE = /^([A-Za-z0-9_.@+-]*\/[A-Za-z0-9_./@+-]*)(?=\s|$)/;
+const BINARY_PATH_RE = /^((?:[A-Za-z]:)?[\p{L}\p{N}_.@+\\/-]*[\\/][\p{L}\p{N}_.@+/-]*|[\p{L}\p{N}_.@+-]+\.(?:exe|cmd|bat))(?=\s|$)/iu;
 const SHELL_C_RE = /^(?:ba|z|da)?sh\s+(?:-o\s+pipefail\s+)?-[elux]*c\s+(?:"([^"]*)"|'([^']*)')$/;
+const POWERSHELL_C_RE = /^(?:powershell|pwsh)(?:\.exe)?(?:\s+(?:-NoProfile|-NoP|-NoLogo|-NoL|-NonInteractive|-NonI|-Sta|-Mta|-(?:ExecutionPolicy|EP|Exec)\s+[A-Za-z]+))*\s+-(?:Command|c)\s+(?:"([^"]*)"|'([^']*)')$/i;
+
+/** Strip `2>&1` ONLY when it appears outside single or double quotes. */
+function stripStderrMergeOutsideQuotes(cmd: string): string {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote) {
+      if (ch === quote) quote = "";
+      out += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (
+      cmd.startsWith("2>&1", i) &&
+      (i === 0 || /\s/.test(cmd[i - 1]!)) &&
+      (i + 4 === cmd.length || /\s/.test(cmd[i + 4]!))
+    ) {
+      i += 3;
+      continue;
+    }
+    out += ch;
+  }
+  return out.trim();
+}
 // `head` is not display-only (it closes the pipe early, hiding a later failure) and `tee <file>` could overwrite a
 // tracked file through a symlink: a verified call is never snapshot-bracketed, so that write would be invisible.
 const DISPLAY_STAGE_RE = /^(?:tail(?:\s+(?:-\d+|-n\s*\d+))?|tee(?:\s+-a)?)$/;
@@ -283,7 +316,7 @@ interface Chain { cores: string[]; weak: boolean; echoed: string | null }
  * accepted and which forms are weak (`trusted: false`).
  */
 export function parseVerifier(cmd: string): VerifierParse | null {
-  let command = cmd.trim().replace(STDERR_MERGE_RE, "$1").trim();
+  let command = stripStderrMergeOutsideQuotes(cmd.trim());
   if (!command) return null;
   let wrapped = false;
   if (command.startsWith("(") && command.endsWith(")")) {
@@ -307,8 +340,29 @@ export function verifierCores(cmd: string): string[] | null {
 }
 
 /**
+ * Return true if the backslash at `index` inside `command` is part of a safe Windows
+ * path token (supports Unicode filenames and spaces/parens inside quotes; never inside
+ * a flag starting with `-`, never escaping a shell operator, quote, newline, or expansion char).
+ */
+function isSafeWindowsPathBackslash(command: string, index: number, insideQuote = false): boolean {
+  const next = command[index + 1];
+  if (!next) return false;
+  const prev = command[index - 1];
+  if (!prev) return false;
+  if (!/[\p{L}\p{N}_.~()-]/u.test(next)) return false;
+  if (!/[\p{L}\p{N}_.:\\()-]/u.test(prev) && !(insideQuote && prev === " ")) return false;
+  let tokenStart = index;
+  while (tokenStart > 0 && !/[\s"'&|;<>()]/.test(command[tokenStart - 1]!)) {
+    tokenStart--;
+  }
+  if (command[tokenStart] === "-") return false;
+  return true;
+}
+
+/**
  * Split on top-level `&&`, `||`, `|` and `;` while leaving quoted text intact. Rejects anything that could change
- * what runs: expansion, escapes, newlines, redirections, grouping and a lone `&` outside quotes.
+ * what runs: expansion, escapes (other than safe Windows path separators), newlines, redirections, grouping and a
+ * lone `&` outside quotes.
  */
 function splitShell(command: string): { stages: string[]; ops: string[] } | null {
   const stages: string[] = [];
@@ -317,7 +371,8 @@ function splitShell(command: string): { stages: string[]; ops: string[] } | null
   let quote = "";
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
-    if (ch === "$" || ch === "`" || ch === "\\") return null;
+    if (ch === "$" || ch === "`") return null;
+    if (ch === "\\" && !isSafeWindowsPathBackslash(command, i, quote !== "")) return null;
     if (quote) {
       if (ch === "\n" || ch === "\r") return null;
       if (ch === quote) quote = "";
@@ -393,10 +448,21 @@ function parseChain(command: string, nested: boolean): Chain | null {
 function parseStage(segment: string, nested: boolean): Chain | null {
   const rest = unwrap(segment);
   if (rest === null) return null;
-  const shell = SHELL_C_RE.exec(rest);
+  const shell = SHELL_C_RE.exec(rest) ?? POWERSHELL_C_RE.exec(rest);
   if (shell) return nested ? null : parseChain(shell[1] ?? shell[2], true);
   const core = verifierCore(rest);
   return core ? { cores: [core], weak: false, echoed: null } : null;
+}
+
+/** Normalize a binary path token (POSIX `/` or Windows `\`) and strip `.exe`/`.cmd`/`.bat` suffix. */
+function normalizeBinaryPrefix(rest: string): string {
+  const bin = BINARY_PATH_RE.exec(rest);
+  if (!bin) return rest;
+  const raw = bin[1]!;
+  const sep = Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\"));
+  let base = sep >= 0 ? raw.slice(sep + 1) : raw;
+  base = base.replace(/\.(?:exe|cmd|bat)$/i, "");
+  return base + rest.slice(raw.length);
 }
 
 /** Strip exit-code-propagating wrapper prefixes and normalize a path-qualified binary; null on a mutating env. */
@@ -422,8 +488,7 @@ function unwrap(segment: string): string | null {
     }
     break;
   }
-  const bin = BINARY_PATH_RE.exec(rest);
-  return bin ? bin[1].slice(bin[1].lastIndexOf("/") + 1) + rest.slice(bin[1].length) : rest;
+  return normalizeBinaryPrefix(rest);
 }
 
 function verifierCore(rest: string): string | null {
@@ -534,6 +599,633 @@ export function verificationProducedEvidence(cmd: string, output: string): boole
   return !(cores.some(c => TEST_CORE_RE.test(c)) && !hasPassSummary(text) && NO_TESTS_RE.test(text));
 }
 
+// ── Standalone script execution recognition ──────────────────────────────────
+// Kept strictly separate from `parseVerifier` / `isVerificationSignal`:
+//   - `isVerificationSignal("./run.sh")` stays `false`.
+//   - Standalone script executions remain snapshot-bracketed in `engine.ts` so side effects are detected.
+//   - A clean, direct execution only ever verifies the EXACT script file(s) it ran (never project-wide).
+//   - Weak forms (pipes, `;` trailers, `||`, redirections, `-EncodedCommand`, PowerShell `try/catch` or `; $true`)
+//     are strictly rejected.
+
+export type StandaloneScriptRunner =
+  | "powershell"
+  | "python"
+  | "node"
+  | "bun"
+  | "deno"
+  | "tsx"
+  | "shell"
+  | "ruby"
+  | "perl"
+  | "php"
+  | "batch"
+  | "direct";
+
+export interface StandaloneScriptInvocation {
+  runner: StandaloneScriptRunner;
+  rawPath: string;
+  ext: string;
+  cdPath?: string;
+}
+
+export interface StandaloneScriptParse {
+  scripts: StandaloneScriptInvocation[];
+}
+
+const SCRIPT_KNOWN_EXT_RE = /\.(ps1|sh|bash|zsh|ksh|bat|cmd|py|pyw|js|jsx|mjs|cjs|ts|tsx|mts|cts|rb|pl|php)$/i;
+const DIRECT_PATH_PREFIX_RE = /^(?:\.\.?[\\/]|\/|[A-Za-z]:[\\/])/;
+const PS_SAFE_PRELUDE_RE = /^(?:\$ErrorActionPreference\s*=\s*(?:'Stop'|"Stop")|\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8|\$OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8)$/i;
+const PS_SET_LOCATION_RE = /^(?:Set-Location|cd)\s+(?:'([^']*)'|"([^"$`\\\r\n]*)"|([\p{L}\p{N}_./:\\~()-]+\\?))$/iu;
+
+/** Tokenize a single direct command segment, allowing quotes and safe Windows path backslashes. */
+function tokenizeDirect(segment: string, allowPowerShellCommandArg = false): { value: string; quoted: boolean }[] | null {
+  const tokens: { value: string; quoted: boolean }[] = [];
+  let i = 0;
+  const n = segment.length;
+  while (i < n) {
+    while (i < n && (segment[i] === " " || segment[i] === "\t")) i++;
+    if (i >= n) break;
+    const prevLower = tokens.length > 0 && !tokens[tokens.length - 1]!.quoted ? tokens[tokens.length - 1]!.value.toLowerCase() : "";
+    const isPsCmdBody = allowPowerShellCommandArg && (prevLower === "-command" || prevLower === "-c");
+    const ch = segment[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      const start = i;
+      while (i < n && segment[i] !== quote) {
+        const c = segment[i]!;
+        if (c === "\r" || c === "\n") return null;
+        if (c === "`") return null;
+        if (c === "$" && quote === '"' && !isPsCmdBody) return null;
+        if (c === "\\" && !isSafeWindowsPathBackslash(segment, i, true)) return null;
+        i++;
+      }
+      if (i >= n) return null;
+      tokens.push({ value: segment.slice(start, i), quoted: true });
+      i++;
+      if (i < n && segment[i] !== " " && segment[i] !== "\t") return null;
+      continue;
+    }
+    const start = i;
+    while (i < n && segment[i] !== " " && segment[i] !== "\t") {
+      const c = segment[i]!;
+      if (c === '"' || c === "'" || c === "$" || c === "`" || c === "\r" || c === "\n") return null;
+      if ("<>(){}|;".includes(c)) return null;
+      if (c === "&") return null;
+      if (c === "\\" && !isSafeWindowsPathBackslash(segment, i, false)) return null;
+      i++;
+    }
+    tokens.push({ value: segment.slice(start, i), quoted: false });
+  }
+  return tokens;
+}
+
+/** Check trailing script arguments contain no shell metacharacters, expansions, or batch/PS interpolation. */
+function safeScriptArgs(tokens: { value: string; quoted: boolean }[], runner?: StandaloneScriptRunner): boolean {
+  for (const tok of tokens) {
+    if (tok.value.includes("\r") || tok.value.includes("\n")) return false;
+    if (!tok.quoted && /[<>(){}|;&$`]/.test(tok.value)) return false;
+    if (tok.quoted) {
+      if (tok.value.includes("`") || tok.value.includes("$(")) return false;
+      if (runner === "batch" && /%[A-Za-z_][\w]*%/.test(tok.value)) return false;
+    }
+  }
+  return true;
+}
+
+function scriptExtOf(rawPath: string): string | null {
+  const m = SCRIPT_KNOWN_EXT_RE.exec(rawPath);
+  return m ? `.${m[1]!.toLowerCase()}` : null;
+}
+
+function stripRunnerBasename(token: string): string {
+  const sep = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+  const base = sep >= 0 ? token.slice(sep + 1) : token;
+  return base.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+}
+
+/**
+ * Split a direct `&&` chain for standalone script executions.
+ * Rejects `|`, `||`, `;`, `<`, `>`, `(`, `)`, `{`, `}`, `` ` ``, `\r`, `\n`, `$`,
+ * and lone `&` EXCEPT when `&` is a PowerShell call operator immediately after start / `&&`.
+ */
+function splitStrictAndChain(command: string): string[] | null {
+  const stages: string[] = [];
+  let start = 0;
+  let quote = "";
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "\r" || ch === "\n" || ch === "`") return null;
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if ("<>(){}|;".includes(ch)) return null;
+    if (ch === "$") return null;
+    if (ch === "\\" && !isSafeWindowsPathBackslash(command, i, false)) return null;
+    if (ch === "&") {
+      if (command[i + 1] === "&") {
+        const seg = command.slice(start, i).trim();
+        if (!seg) return null;
+        stages.push(seg);
+        i++;
+        start = i + 1;
+        continue;
+      }
+      // Allow a lone `&` ONLY as the leading PowerShell call operator of the current stage.
+      const before = command.slice(start, i).trim();
+      if (before !== "") return null;
+    }
+  }
+  if (quote) return null;
+  const tail = command.slice(start).trim();
+  if (!tail) return null;
+  stages.push(tail);
+  return stages;
+}
+
+/**
+ * Parse the inner string of PowerShell `-Command` / `-c`.
+ * Permits ONLY optional safe prelude statements separated by `;` followed by a single
+ * `[&] <path.ps1> [safe args]` invocation — nothing may follow the script invocation.
+ */
+function parsePowerShellCommandBody(body: string, baseCdPath?: string): StandaloneScriptInvocation | null {
+  const trimmed = stripStderrMergeOutsideQuotes(body.trim());
+  if (!trimmed || trimmed.includes("\r") || trimmed.includes("\n") || trimmed.includes("`")) return null;
+  const parts: string[] = [];
+  let start = 0;
+  let quote = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === ";") {
+      parts.push(trimmed.slice(start, i).trim());
+      start = i + 1;
+      continue;
+    }
+    if ("<>(){}|".includes(ch)) return null;
+    if (ch === "&") {
+      const before = trimmed.slice(start, i).trim();
+      if (before !== "" || trimmed[i + 1] === "&") return null;
+    }
+  }
+  if (quote) return null;
+  parts.push(trimmed.slice(start).trim());
+  if (parts.some(p => !p)) return null;
+
+  let cdPath = baseCdPath;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const stmt = parts[i]!;
+    if (PS_SAFE_PRELUDE_RE.test(stmt)) continue;
+    const loc = PS_SET_LOCATION_RE.exec(stmt);
+    if (loc) {
+      cdPath = loc[1] ?? loc[2] ?? loc[3];
+      continue;
+    }
+    return null;
+  }
+  let last = parts[parts.length - 1]!;
+  if (last.startsWith("&")) last = last.slice(1).trim();
+  if (!last) return null;
+  const tokens = tokenizeDirect(last);
+  if (!tokens || tokens.length === 0) return null;
+  const rawPath = tokens[0]!.value;
+  if (scriptExtOf(rawPath) !== ".ps1") return null;
+  if (!safeScriptArgs(tokens.slice(1), "powershell")) return null;
+  return { runner: "powershell", rawPath, ext: ".ps1", cdPath };
+}
+
+function parseSinglePowerShellWrapper(
+  tokens: { value: string; quoted: boolean }[],
+  cdPath?: string,
+): StandaloneScriptInvocation | null {
+  let i = 1;
+  let workDir = cdPath;
+  let explicitFile = false;
+  while (i < tokens.length) {
+    const tok = tokens[i]!.value;
+    const lower = tok.toLowerCase();
+    if (!tokens[i]!.quoted && tok.startsWith("-")) {
+      if (/^-(?:encodedcommand|ec|enc|e|encodedarguments|noexit|noe|whatif|help|h|\?|version|v|-help|-version)$/.test(lower)) {
+        return null;
+      }
+      if (/^-(?:noprofile|nop|nologo|nol|noninteractive|noni|sta|mta|login|l)$/.test(lower)) {
+        i++;
+        continue;
+      }
+      if (/^-(?:executionpolicy|ep|exec|outputformat|of|inputformat|if|windowstyle|w)$/.test(lower)) {
+        if (i + 1 >= tokens.length) return null;
+        i += 2;
+        continue;
+      }
+      if (/^-(?:workingdirectory|wd)$/.test(lower)) {
+        if (i + 1 >= tokens.length) return null;
+        workDir = tokens[i + 1]!.value;
+        i += 2;
+        continue;
+      }
+      if (lower === "-file" || lower === "-f") {
+        if (i + 1 >= tokens.length) return null;
+        explicitFile = true;
+        i++;
+        break;
+      }
+      if (lower === "-command" || lower === "-c") {
+        if (i + 1 !== tokens.length - 1) return null; // nothing may follow `-Command "..."`
+        return parsePowerShellCommandBody(tokens[i + 1]!.value, workDir);
+      }
+      return null;
+    }
+    break;
+  }
+  if (i >= tokens.length) return null;
+  const rawPath = tokens[i]!.value;
+  const ext = scriptExtOf(rawPath);
+  if (ext !== ".ps1") return null;
+  if (!explicitFile && !rawPath.toLowerCase().endsWith(".ps1")) return null;
+  if (!safeScriptArgs(tokens.slice(i + 1))) return null;
+  return { runner: "powershell", rawPath, ext: ".ps1", cdPath: workDir };
+}
+
+function parseStandaloneStage(segment: string, cdPath: string | undefined, nested: boolean): StandaloneScriptInvocation | null {
+  let trimmed = segment.trim();
+  if (!trimmed) return null;
+  // Direct PowerShell call operator `& .\fetch_rss.ps1 [args]`.
+  let hadCallOp = false;
+  if (trimmed.startsWith("&")) {
+    hadCallOp = true;
+    trimmed = trimmed.slice(1).trim();
+    if (!trimmed) return null;
+  }
+
+  // Strip safe exit-code-propagating wrapper prefixes (env, timeout, time, uv/poetry/pipenv run, rtk).
+  let rest = trimmed;
+  if (!hadCallOp) {
+    for (;;) {
+      const assign = ASSIGN_PREFIX_RE.exec(rest);
+      if (assign) {
+        if (MUTATING_VERIFY_ENV_RE.test(assign[1]!)) return null;
+        rest = rest.slice(assign[0].length);
+        continue;
+      }
+      const env = ENV_PREFIX_RE.exec(rest);
+      if (env) {
+        if ([...env[0].matchAll(ENV_ASSIGNMENT_NAME_RE)].some(m => MUTATING_VERIFY_ENV_RE.test(m[1]!))) return null;
+        rest = rest.slice(env[0].length);
+        continue;
+      }
+      const other = TIMEOUT_PREFIX_RE.exec(rest) ?? RUNNER_PREFIX_RE.exec(rest) ?? RTK_PREFIX_RE.exec(rest) ?? TIME_PREFIX_RE.exec(rest);
+      if (other) {
+        rest = rest.slice(other[0].length);
+        continue;
+      }
+      break;
+    }
+  }
+
+  // One level of `bash -c "..."` / `sh -c '...'`.
+  if (!hadCallOp && !nested) {
+    const shC = SHELL_C_RE.exec(rest);
+    if (shC) {
+      const inner = parseStandaloneScriptExecutionInner(shC[1] ?? shC[2] ?? "", cdPath, true);
+      return inner && inner.length === 1 ? inner[0]! : null;
+    }
+  }
+
+  const tokens = tokenizeDirect(rest, /^(?:powershell|pwsh)(?:\.exe)?\s/i.test(rest) || /[\\/](?:powershell|pwsh)(?:\.exe)?\s/i.test(rest));
+  if (!tokens || tokens.length === 0) return null;
+  const first = tokens[0]!.value;
+
+  if (hadCallOp) {
+    if (scriptExtOf(first) !== ".ps1") return null;
+    if (!safeScriptArgs(tokens.slice(1))) return null;
+    return { runner: "powershell", rawPath: first, ext: ".ps1", cdPath };
+  }
+
+  const bin = stripRunnerBasename(first);
+
+  // PowerShell wrapper (`powershell`, `powershell.exe`, `pwsh`, `pwsh.exe`).
+  if (bin === "powershell" || bin === "pwsh") {
+    return parseSinglePowerShellWrapper(tokens, cdPath);
+  }
+
+  // Python (`python`, `python3`, `python3.11`, `py`).
+  if (/^(?:python(?:3(?:\.\d+)?)?|py)$/.test(bin)) {
+    let i = 1;
+    while (i < tokens.length && !tokens[i]!.quoted && tokens[i]!.value.startsWith("-")) {
+      const f = tokens[i]!.value;
+      if (/^-(?:c|m|i|h|V|-help|-version)$/.test(f)) return null;
+      if (/^-(?:u|B|E|s|S|O|OO|I|3(?:\.\d+)?)$/.test(f)) { i++; continue; }
+      if (f === "-W" || f === "-X") { if (i + 1 >= tokens.length) return null; i += 2; continue; }
+      return null;
+    }
+    if (i >= tokens.length) return null;
+    const rawPath = tokens[i]!.value;
+    const ext = scriptExtOf(rawPath);
+    if (ext !== ".py" && ext !== ".pyw") return null;
+    if (!safeScriptArgs(tokens.slice(i + 1))) return null;
+    return { runner: "python", rawPath, ext, cdPath };
+  }
+
+  // Node.js.
+  if (bin === "node") {
+    let i = 1;
+    while (i < tokens.length && !tokens[i]!.quoted && tokens[i]!.value.startsWith("-")) {
+      const f = tokens[i]!.value;
+      if (/^(?:-e|--eval|-p|--print|-i|-v|-h|--help|--version|-c|--check|--test|--inspect.*)$/.test(f)) return null;
+      if (/^(?:--env-file=\S+|--experimental-[\w-]+|--no-warnings|--enable-source-maps)$/.test(f)) { i++; continue; }
+      if (f === "--env-file") { if (i + 1 >= tokens.length) return null; i += 2; continue; }
+      return null;
+    }
+    if (i >= tokens.length) return null;
+    const rawPath = tokens[i]!.value;
+    const ext = scriptExtOf(rawPath);
+    if (!ext || ![".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"].includes(ext)) return null;
+    if (!safeScriptArgs(tokens.slice(i + 1))) return null;
+    return { runner: "node", rawPath, ext, cdPath };
+  }
+
+  // Bun (`bun [run] <file.(ts|tsx|mts|cts|js|jsx|mjs|cjs)>`).
+  if (bin === "bun") {
+    let i = 1;
+    if (i < tokens.length && !tokens[i]!.quoted && tokens[i]!.value === "run") i++;
+    while (i < tokens.length && !tokens[i]!.quoted && tokens[i]!.value.startsWith("-")) {
+      const f = tokens[i]!.value;
+      if (/^(?:-e|--eval|-p|--print|-v|-h|--help|--version|--watch|--hot)$/.test(f)) return null;
+      if (/^(?:--env-file=\S+|--smol|--bun)$/.test(f)) { i++; continue; }
+      if (f === "--env-file") { if (i + 1 >= tokens.length) return null; i += 2; continue; }
+      return null;
+    }
+    if (i >= tokens.length) return null;
+    const rawPath = tokens[i]!.value;
+    const ext = scriptExtOf(rawPath);
+    if (!ext || ![".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) return null;
+    if (!safeScriptArgs(tokens.slice(i + 1))) return null;
+    return { runner: "bun", rawPath, ext, cdPath };
+  }
+
+  // Deno (`deno run ... <file>`).
+  if (bin === "deno" && tokens[1] && !tokens[1].quoted && tokens[1].value === "run") {
+    let i = 2;
+    while (i < tokens.length && !tokens[i]!.quoted && tokens[i]!.value.startsWith("-")) {
+      const f = tokens[i]!.value;
+      if (/^(?:--allow-[\w-]+(?:=\S+)?|-A|--no-prompt|-q|--quiet|--no-check|--env-file(?:=\S+)?)$/.test(f)) { i++; continue; }
+      return null;
+    }
+    if (i >= tokens.length) return null;
+    const rawPath = tokens[i]!.value;
+    const ext = scriptExtOf(rawPath);
+    if (!ext || ![".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) return null;
+    if (!safeScriptArgs(tokens.slice(i + 1))) return null;
+    return { runner: "deno", rawPath, ext, cdPath };
+  }
+
+  // tsx / ts-node (optionally via npx/bunx).
+  if ((bin === "npx" || bin === "bunx") && tokens[1] && !tokens[1].quoted && /^(?:tsx|ts-node)$/i.test(tokens[1].value)) {
+    const rawPath = tokens[2]?.value;
+    const ext = rawPath ? scriptExtOf(rawPath) : null;
+    if (!rawPath || !ext || ![".ts", ".tsx", ".mts", ".cts"].includes(ext)) return null;
+    if (!safeScriptArgs(tokens.slice(3))) return null;
+    return { runner: "tsx", rawPath, ext, cdPath };
+  }
+  if (bin === "tsx" || bin === "ts-node") {
+    const rawPath = tokens[1]?.value;
+    const ext = rawPath ? scriptExtOf(rawPath) : null;
+    if (!rawPath || !ext || ![".ts", ".tsx", ".mts", ".cts"].includes(ext)) return null;
+    if (!safeScriptArgs(tokens.slice(2))) return null;
+    return { runner: "tsx", rawPath, ext, cdPath };
+  }
+
+  // POSIX shell executing a script file (not `-c` / `-i` / `-v` / `-h`).
+  if (/^(?:ba|z|da|a)?sh$/.test(bin)) {
+    let i = 1;
+    while (i < tokens.length && !tokens[i]!.quoted && tokens[i]!.value.startsWith("-")) {
+      const f = tokens[i]!.value;
+      if (/^-[euxn]+$/.test(f)) { i++; continue; }
+      if (f === "-o" && tokens[i + 1]?.value === "pipefail") { i += 2; continue; }
+      return null;
+    }
+    if (i >= tokens.length) return null;
+    const rawPath = tokens[i]!.value;
+    const ext = scriptExtOf(rawPath);
+    if (!ext || ![".sh", ".bash", ".zsh", ".ksh"].includes(ext)) return null;
+    if (!safeScriptArgs(tokens.slice(i + 1))) return null;
+    return { runner: "shell", rawPath, ext, cdPath };
+  }
+
+  // Ruby / Perl / PHP.
+  if (bin === "ruby" || bin === "perl" || bin === "php") {
+    const expectedExt = bin === "ruby" ? ".rb" : bin === "perl" ? ".pl" : ".php";
+    const rawPath = tokens[1]?.value;
+    if (!rawPath || scriptExtOf(rawPath) !== expectedExt) return null;
+    if (!safeScriptArgs(tokens.slice(2))) return null;
+    return { runner: bin, rawPath, ext: expectedExt, cdPath };
+  }
+
+  // Windows batch via `cmd /c <file.(bat|cmd)>`.
+  if (bin === "cmd" && tokens[1] && !tokens[1].quoted && tokens[1].value.toLowerCase() === "/c") {
+    const rawPath = tokens[2]?.value;
+    const ext = rawPath ? scriptExtOf(rawPath) : null;
+    if (!rawPath || (ext !== ".bat" && ext !== ".cmd")) return null;
+    if (!safeScriptArgs(tokens.slice(3), "batch")) return null;
+    return { runner: "batch", rawPath, ext, cdPath };
+  }
+
+  // Direct executable script path (`./fetch_rss.ps1`, `.\fetch_rss.ps1`, `/path/run.sh`, `C:\dir\run.py`).
+  if (DIRECT_PATH_PREFIX_RE.test(first)) {
+    const ext = scriptExtOf(first);
+    if (!ext) return null;
+    if (!safeScriptArgs(tokens.slice(1))) return null;
+    const runner: StandaloneScriptRunner = ext === ".ps1"
+      ? "powershell"
+      : (ext === ".sh" || ext === ".bash" || ext === ".zsh" || ext === ".ksh")
+        ? "shell"
+        : (ext === ".py" || ext === ".pyw")
+          ? "python"
+          : (ext === ".bat" || ext === ".cmd")
+            ? "batch"
+            : "direct";
+    return { runner, rawPath: first, ext, cdPath };
+  }
+
+  return null;
+}
+
+function parseStandaloneScriptExecutionInner(
+  cmd: string,
+  baseCdPath: string | undefined,
+  nested: boolean,
+): StandaloneScriptInvocation[] | null {
+  const command = stripStderrMergeOutsideQuotes(cmd.trim());
+  if (!command) return null;
+  const stages = splitStrictAndChain(command);
+  if (!stages || stages.length === 0) return null;
+
+  let start = 0;
+  let cdPath = baseCdPath;
+  if (stages.length > 1) {
+    const cdStage = stages[0]!.replace(/\\(?=$)/, "");
+    const cdMatch = CD_SEGMENT_RE.exec(stages[0]!) ?? CD_SEGMENT_RE.exec(cdStage);
+    if (cdMatch) {
+      const cdToks = tokenizeDirect(cdStage);
+      if (!cdToks || cdToks.length !== 2) return null;
+      cdPath = cdToks[1]!.value;
+      start = 1;
+    }
+  }
+  const scripts: StandaloneScriptInvocation[] = [];
+  for (let i = start; i < stages.length; i++) {
+    const parsed = parseStandaloneStage(stages[i]!, cdPath, nested);
+    if (!parsed) return null;
+    scripts.push(parsed);
+  }
+  return scripts.length > 0 ? scripts : null;
+}
+
+/**
+ * Parse a direct standalone script execution (e.g. `pwsh -File fetch_rss.ps1`,
+ * `powershell -NoProfile -ExecutionPolicy Bypass -File .\fetch_rss.ps1`,
+ * `& .\fetch_rss.ps1`, `python3 fetch.py`, `node tool.mjs`, `bash helper.sh`).
+ *
+ * Returns null for any weak/chained/masked form (`; echo ok`, `; $true`, `|| true`,
+ * pipes, redirections, `-EncodedCommand`, `try/catch`, inline `-c`/`-e`).
+ */
+export function parseStandaloneScriptExecution(cmd: string): StandaloneScriptParse | null {
+  const scripts = parseStandaloneScriptExecutionInner(cmd, undefined, false);
+  return scripts ? { scripts } : null;
+}
+
+export interface ScopedSyntaxCheck {
+  kind: "shell_syntax" | "shellcheck" | "json_syntax";
+  files: string[];
+  cdPath?: string;
+}
+
+/**
+ * Parse a direct, read-only single-file syntax check (`bash -n <file>`, `shellcheck <file>`,
+ * `jq empty <file>`). Kept strictly separate from `parseVerifier` so checking one file
+ * (or `/dev/null`) can NEVER clear unrelated or project-wide mutations.
+ */
+export function parseScopedSyntaxCheck(cmd: string): ScopedSyntaxCheck | null {
+  const command = stripStderrMergeOutsideQuotes(cmd.trim());
+  if (!command) return null;
+  const stages = splitStrictAndChain(command);
+  if (!stages || stages.length > 2) return null;
+  let cdPath: string | undefined;
+  let target = stages[0]!;
+  if (stages.length === 2) {
+    const cdStage = stages[0]!.replace(/\\(?=$)/, "");
+    if (!CD_SEGMENT_RE.test(stages[0]!) && !CD_SEGMENT_RE.test(cdStage)) return null;
+    const cdToks = tokenizeDirect(cdStage);
+    if (!cdToks || cdToks.length !== 2) return null;
+    cdPath = cdToks[1]!.value;
+    target = stages[1]!;
+  }
+  const tokens = tokenizeDirect(target);
+  if (!tokens || tokens.length < 2) return null;
+  const bin = stripRunnerBasename(tokens[0]!.value);
+  const rejectNull = (f: string) => f === "/dev/null" || f.toLowerCase() === "nul";
+
+  if (/^(?:ba|z|da)?sh$/.test(bin) && !tokens[1]!.quoted && tokens[1]!.value === "-n") {
+    const files = tokens.slice(2).map(t => t.value);
+    if (files.length === 0 || tokens.slice(2).some(t => !t.quoted && t.value.startsWith("-"))) return null;
+    if (files.some(rejectNull)) return null;
+    return { kind: "shell_syntax", files, cdPath };
+  }
+
+  if (bin === "shellcheck") {
+    const files: string[] = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (!tok.quoted && tok.value.startsWith("-")) {
+        if (/^(?:-V|--version|-h|--help|--list-optional)$/.test(tok.value)) return null;
+        if (/^(?:-e|-s|-f|-S|-P|--exclude|--shell|--format|--severity|--source-path)$/.test(tok.value)) {
+          if (i + 1 >= tokens.length) return null;
+          i++;
+          continue;
+        }
+        if (/^(?:--(?:exclude|shell|format|severity|source-path)=[A-Za-z0-9_.,:/\\-]+|-[xao])$/.test(tok.value)) continue;
+        return null;
+      }
+      files.push(tok.value);
+    }
+    if (files.length === 0 || files.some(rejectNull)) return null;
+    return { kind: "shellcheck", files, cdPath };
+  }
+
+  if (bin === "jq" && !tokens[1]!.quoted && tokens[1]!.value === "empty") {
+    const files = tokens.slice(2).map(t => t.value);
+    if (files.length === 0 || tokens.slice(2).some(t => !t.quoted && t.value.startsWith("-"))) return null;
+    if (files.some(rejectNull)) return null;
+    return { kind: "json_syntax", files, cdPath };
+  }
+
+  return null;
+}
+
+const POWERSHELL_ERROR_RECORD_RES: readonly RegExp[] = [
+  /\bFullyQualifiedErrorId\s*:/,
+  /\bCategoryInfo\s*:/,
+  /^\s*At\s+.+\.ps1:\d+\s+char:\d+/m,
+  /^\s*위치\s+.+\.ps1:\d+\s+문자:\d+/m,
+  /용어가\s+cmdlet/i,
+  /\bLine\s+\|\s*\r?\n\s*\d+\s*\|/,
+  /^\s*(?:ParserError|RuntimeException|CommandNotFoundException|MethodInvocationException|ParameterBindingException):/m,
+  /The term '[^']+' is not recognized as (?:the name of a cmdlet|a name of a cmdlet)/i,
+  /cannot be loaded because running scripts is disabled on this system/i,
+  /^\s*Write-Error\s*:/m,
+];
+
+const PYTHON_ERROR_RES: readonly RegExp[] = [
+  /^Traceback \(most recent call last\):/m,
+  /^\s*(?:SyntaxError|IndentationError|ModuleNotFoundError|ImportError|FileNotFoundError|PermissionError|ZeroDivisionError|KeyError|ValueError|TypeError|AttributeError|NameError|RuntimeError|OSError):/m,
+];
+
+const SHELL_ERROR_RES: readonly RegExp[] = [
+  /syntax error near unexpected token/i,
+  /:\s*line \d+:.*(?:command not found|syntax error|No such file or directory|Permission denied)/i,
+];
+
+const BATCH_ERROR_RES: readonly RegExp[] = [
+  /is not recognized as an internal or external command/i,
+];
+
+/**
+ * Verify a standalone script's stdout/stderr (given exit code 0) did not contain
+ * structural interpreter error records (notably PowerShell non-terminating errors
+ * in both PS 5.1 NormalView/Korean and PS 7 ConciseView that exit 0).
+ * Intentionally avoids flagging generic prose words like "error" or "fail" in normal output.
+ */
+export function standaloneScriptOutputClean(
+  runner: StandaloneScriptRunner,
+  ext: string,
+  output: string,
+): boolean {
+  const text = output.replace(ANSI_RE, "");
+  const lowerExt = ext.toLowerCase();
+  if (runner === "powershell" || lowerExt === ".ps1") {
+    return !POWERSHELL_ERROR_RECORD_RES.some(re => re.test(text));
+  }
+  if (runner === "python" || lowerExt === ".py" || lowerExt === ".pyw") {
+    return !PYTHON_ERROR_RES.some(re => re.test(text));
+  }
+  if (runner === "shell" || [".sh", ".bash", ".zsh", ".ksh"].includes(lowerExt)) {
+    return !SHELL_ERROR_RES.some(re => re.test(text));
+  }
+  if (runner === "batch" || lowerExt === ".bat" || lowerExt === ".cmd") {
+    return !BATCH_ERROR_RES.some(re => re.test(text));
+  }
+  return true;
+}
+
 /** Marker that prefixes a candidate answer the completion gate never accepted. */
 export const UNVERIFIED_MARKER = "UNVERIFIED";
 
@@ -601,6 +1293,34 @@ export interface DoneGateInput {
    * came from a shell bracket. Lets the model and user judge whether the command or an unrelated process wrote them.
    */
   shellChanged?: string;
+  /** Workspace-detected verification commands to suggest (omit for legacy fallback list). */
+  suggestedCommands?: readonly string[];
+  /** Currently unverified file paths for context-aware messages. */
+  unverifiedPaths?: readonly string[];
+  /** Whether the workspace has a recognized build/test runner manifest. */
+  hasProjectRunner?: boolean;
+}
+
+const DEFAULT_SUGGESTED_HINT =
+  "(e.g. a standalone bash call such as 'bun test', 'bun run typecheck', 'tsc --noEmit', 'npm test', 'pytest', 'cargo test', or 'go test ./...')";
+
+/**
+ * Format verification command suggestions for completion-gate feedback.
+ * When `suggestedCommands` is omitted, keeps the legacy fallback list for backwards compatibility.
+ */
+export function formatSuggestedCommandsHint(
+  suggestedCommands?: readonly string[],
+  hasProjectRunner?: boolean,
+): string {
+  if (suggestedCommands === undefined) return DEFAULT_SUGGESTED_HINT;
+  if (suggestedCommands.length > 0) {
+    const list = suggestedCommands.map(c => `'${c}'`).join(", ");
+    const scratchNote = hasProjectRunner === false
+      ? ", or remove temporary scratch files created this turn if no workspace change was intended"
+      : "";
+    return `(e.g. ${list}${scratchNote})`;
+  }
+  return "that verifies your changes (or remove temporary scratch files created this turn if no workspace change was intended)";
 }
 
 /** Verdict from {@link classifyDoneGate}: whether to bounce `done`, and the message. */
@@ -624,6 +1344,7 @@ export function classifyDoneGate(input: DoneGateInput): DoneGateVerdict {
   const stale = input.sawVerification && input.verificationStale === true;
   const block = input.sawMutation && (!input.sawVerification || stale || hookFailing);
   if (!block) return { state: "done_ok", block: false, message: "" };
+  const hint = formatSuggestedCommandsHint(input.suggestedCommands, input.hasProjectRunner);
   // A reply alone never clears this gate: only a passing verification does, or the budget running out.
   const escape = "Only a passing verification command clears this check; if none applies, the answer is returned labelled UNVERIFIED once the correction budget is spent.";
   const changedNote = input.shellChanged
@@ -648,7 +1369,7 @@ export function classifyDoneGate(input: DoneGateInput): DoneGateVerdict {
       block: true,
       message:
         "You verified earlier, but then modified files again — your last passing test/build no longer reflects the current tree. " +
-        "Re-run the narrowest verification command against the latest changes (e.g. a standalone bash call such as 'bun test', 'bun run typecheck', 'tsc --noEmit', 'npm test', 'pytest', 'cargo test', or 'go test ./...'), then call done." +
+        `Re-run the narrowest verification command against the latest changes ${hint}, then call done.` +
         unmeasuredNote,
     };
   }
@@ -657,7 +1378,7 @@ export function classifyDoneGate(input: DoneGateInput): DoneGateVerdict {
     block: true,
     message:
       "You modified files this turn but have no passing verification (no test/build/typecheck command succeeded, or the latest recognized verification failed). " +
-      "Run the narrowest command that proves your change works (e.g. a standalone bash call such as 'bun test', 'bun run typecheck', 'tsc --noEmit', 'npm test', 'pytest', 'cargo test', or 'go test ./...'), then call done." +
+      `Run the narrowest command that proves your change works ${hint}, then call done.` +
       unmeasuredNote,
   };
 }

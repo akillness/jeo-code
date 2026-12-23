@@ -3415,7 +3415,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
     }
     // A completed turn with an empty done-reason must NOT masquerade as a step-limit
     // failure ("reached the 3-step limit" after the model called done at step 3).
-    const baseReply = stripSafetyFallbackTag(result.doneReason ?? "")
+    const baseReply = stripSafetyFallbackTag(result.doneReason ?? "").trim()
       || (result.done
         ? `(done in ${result.steps} step${result.steps === 1 ? "" : "s"} — the model returned no summary)`
         : `(reached the ${result.steps}-step limit without signaling done)`);

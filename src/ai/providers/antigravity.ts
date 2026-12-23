@@ -468,7 +468,7 @@ export const antigravityAdapter: ProviderAdapter = {
       throw new Error(`Antigravity Cloud Code Assist response incomplete (missing finishReason)${snippet ? `: ${snippet}` : "."}`);
     }
     // Prefer a native tool call (re-serialized to canonical JSON) over any stray text.
-    const envelope = serializeToolCalls(fnCalls);
+    const envelope = serializeToolCalls(fnCalls, out);
     if (envelope) return envelope;
     if (!out) throw new Error(`Antigravity Cloud Code Assist returned no content${lastEmptyReason ? ` (${lastEmptyReason})` : ""}.`);
     return out;
@@ -509,7 +509,7 @@ export const antigravityAdapter: ProviderAdapter = {
       throw new Error(`Antigravity Cloud Code Assist response incomplete (missing finishReason)${snippet ? `: ${snippet}` : "."}`);
     }
     // Native tool calls have no text deltas — yield the re-serialized envelope once at end.
-    const envelope = serializeToolCalls(fnCalls);
+    const envelope = serializeToolCalls(fnCalls, out);
     if (envelope) { yielded = true; yield envelope; }
     if (!yielded) throw new Error(`Antigravity Cloud Code Assist returned no content${lastEmptyReason ? ` (${lastEmptyReason})` : ""}.`);
   },

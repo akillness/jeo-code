@@ -169,9 +169,9 @@ export const ollamaAdapter: ProviderAdapter = {
         durationMs: result.total_duration ? Math.round(result.total_duration / 1e6) : undefined,
       });
       assertNormalDone(result.done_reason);
-      const toolEnvelope = serializeToolCalls(parseOllamaToolCalls(result.message?.tool_calls));
-      if (toolEnvelope) return toolEnvelope;
       const text = result.message?.content ?? "";
+      const toolEnvelope = serializeToolCalls(parseOllamaToolCalls(result.message?.tool_calls), text);
+      if (toolEnvelope) return toolEnvelope;
       if (!text) throw emptyCompletionError(result.done_reason);
       return text;
     }
@@ -212,6 +212,7 @@ export const ollamaAdapter: ProviderAdapter = {
 
     if (!response.body) return;
     let yieldedAny = false;
+    let streamedText = "";
     let doneReason: string | undefined;
     let terminal = false;
     let receivedContent = false;
@@ -240,6 +241,7 @@ export const ollamaAdapter: ProviderAdapter = {
         const visible = think.push(raw);
         if (visible) {
           yieldedAny = true;
+          streamedText += visible;
           yield visible;
         }
       }
@@ -263,9 +265,10 @@ export const ollamaAdapter: ProviderAdapter = {
     const trailing = think.flush();
     if (trailing) {
       yieldedAny = true;
+      streamedText += trailing;
       yield trailing;
     }
-    const toolEnvelope = serializeToolCalls(parseOllamaToolCalls(collectedToolCalls));
+    const toolEnvelope = serializeToolCalls(parseOllamaToolCalls(collectedToolCalls), streamedText);
     if (toolEnvelope) {
       yieldedAny = true;
       yield toolEnvelope;

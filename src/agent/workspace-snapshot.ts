@@ -60,16 +60,87 @@ export const WORKSPACE_SNAPSHOT_LIMITS: Readonly<WorkspaceSnapshotLimits> = Obje
   racyMaxTotalBytes: 8 * 1024 * 1024,
 });
 
-/** Directory NAMES skipped at any depth: VCS metadata, agent runtime state, dependency stores, and build caches. */
+/** Directory NAMES skipped at any depth: VCS metadata, agent/indexer runtime state, dependency stores, build caches, and OS metadata. */
 export const WORKSPACE_SNAPSHOT_EXCLUDED_DIRS: ReadonlySet<string> = new Set([
-  ".git", ".hg", ".svn",
+  ".git", ".hg", ".svn", ".jj", ".sl",
   ".jeo", ".omc", ".omx", ".gjc",
+  ".zvec-grep", ".zvec", ".mex", ".harness2", ".serena", ".ouroboros", ".semble", ".jev", ".jeopi",
+  ".second-brain", ".state", ".aside", ".context-mode", ".beads", ".memsearch", ".kiri", ".rtk",
+  ".claude-flow", ".pi", ".opencode", ".codex", ".aider.tags.cache.v3", ".aider.tags.cache.v4",
   "node_modules", ".pnpm-store", ".yarn", ".venv", "venv", "Pods", ".dart_tool", ".pub-cache",
-  "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
-  ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".cache",
+  "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".hypothesis",
+  ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".cache", ".nyc_output",
   ".gradle", ".zig-cache", "DerivedData", ".angular", ".vite", "target",
+  ".direnv", ".terraform", ".metals", ".bloop", ".bsp",
   "Library", "Temp", "Obj",
+  ".Spotlight-V100", ".fseventsd", ".Trashes", ".Trash", "$RECYCLE.BIN", "System Volume Information",
 ]);
+
+/** Ephemeral runtime subdirs ignored ONLY when nested under a dot-directory (e.g. `.custom-tool/locks/daemon.json`). */
+const DOTDIR_RUNTIME_SUBDIRS: ReadonlySet<string> = new Set([
+  "locks", "lock", "cache", "caches", "tmp", "temp", "logs", "traces", "run", "sockets", "state", "pid", "pids", "wal",
+]);
+
+const EXCLUDED_SNAPSHOT_FILE_NAMES: ReadonlySet<string> = new Set([
+  ".ds_store", "thumbs.db", "desktop.ini",
+]);
+
+/** Dependency lockfiles that must stay tracked even if placed inside a dot-directory. */
+const PROJECT_DEPENDENCY_LOCKFILES: ReadonlySet<string> = new Set([
+  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+  "cargo.lock", "uv.lock", "poetry.lock", "gemfile.lock", "composer.lock", "flake.lock", "podfile.lock",
+]);
+
+const isDotDirSegment = (seg: string): boolean => seg.startsWith(".") && seg !== "." && seg !== "..";
+
+const hasDotParentDir = (rel: string): boolean => {
+  const parts = rel.replace(/\\/g, "/").split("/").filter(Boolean);
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (isDotDirSegment(parts[i]!)) return true;
+  }
+  return false;
+};
+
+/** True when a directory entry should be excluded from workspace snapshots. */
+export function isExcludedSnapshotDir(rel: string, name: string, inHiddenDir = false): boolean {
+  if (WORKSPACE_SNAPSHOT_EXCLUDED_DIRS.has(name)) return true;
+  if (!DOTDIR_RUNTIME_SUBDIRS.has(name)) return false;
+  return inHiddenDir || hasDotParentDir(rel);
+}
+
+/** True when a non-symlink file is ambient OS/SQLite/editor-lock/IDE-focus or dot-dir daemon churn. */
+export function isExcludedSnapshotFile(rel: string, name: string, inHiddenDir = false): boolean {
+  const lower = name.toLowerCase();
+  if (EXCLUDED_SNAPSHOT_FILE_NAMES.has(lower)) return true;
+  if (name.startsWith("._") && name.length > 2) return true;
+  if (/\.(?:db|sqlite|sqlite3)-(?:wal|shm|journal)$/i.test(name)) return true;
+  if (/\.duckdb\.(?:wal|tmp)$/i.test(name) || /\.lmdb-lock$/i.test(name) || /-lock\.mdb$/i.test(name)) return true;
+  if (/\.sw[pon]$/i.test(name) || name.startsWith("~$") || name.startsWith(".#") || (name.startsWith("#") && name.endsWith("#") && name.length > 2)) return true;
+  const norm = rel.replace(/\\/g, "/");
+  if (/(?:^|\/)\.obsidian\/workspace(?:-mobile)?\.json$/i.test(norm)) return true;
+  if (/(?:^|\/)\.idea\/workspace\.xml$/i.test(norm)) return true;
+  if ((inHiddenDir || hasDotParentDir(norm)) && !PROJECT_DEPENDENCY_LOCKFILES.has(lower)) {
+    if (lower === "daemon.json" || lower === "heartbeat.json" || /\.(?:pid|sock|lck|lock)$/i.test(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when a relative path (directory or file) falls under snapshot exclusions. */
+export function isExcludedSnapshotPath(rel: string, isDir = false): boolean {
+  const segs = rel.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (segs.length === 0) return false;
+  const dirSegs = isDir ? segs : segs.slice(0, -1);
+  let sawDotDir = false;
+  for (const seg of dirSegs) {
+    if (WORKSPACE_SNAPSHOT_EXCLUDED_DIRS.has(seg)) return true;
+    if (sawDotDir && DOTDIR_RUNTIME_SUBDIRS.has(seg)) return true;
+    if (isDotDirSegment(seg)) sawDotDir = true;
+  }
+  if (!isDir) return isExcludedSnapshotFile(rel, segs[segs.length - 1]!, sawDotDir);
+  return false;
+}
 
 export type WorkspaceSnapshot =
   | {
@@ -145,6 +216,8 @@ export async function snapshotWorkspace(
   cwd: string,
   limits: WorkspaceSnapshotLimits = WORKSPACE_SNAPSHOT_LIMITS,
   racySinceMs?: number,
+  inHiddenDir = false,
+  relPrefix = "",
 ): Promise<WorkspaceSnapshot> {
   const startedAtMs = Date.now();
   const startedAt = performance.now();
@@ -155,12 +228,29 @@ export async function snapshotWorkspace(
   let degraded = 0;
 
   const paths = new Map<string, bigint>();
+  // Track dot-dirs separately so empty dot-dir containers (whether pre-existing empty or
+  // containing only excluded ambient runtime children such as `.custom-tool/locks/daemon.json`
+  // or `.obsidian/workspace.json`) are pruned consistently on both sides of a snapshot bracket.
+  // Non-dot empty dirs (e.g. `mkdir empty`) and unreadable `u:` dirs stay recorded.
+  const recordedDirs = new Set<string>();
+  const unreadableDirs = new Set<string>();
+  const parentRelOf = (rel: string): string => {
+    const slash = rel.lastIndexOf("/");
+    return slash === -1 ? "" : rel.slice(0, slash);
+  };
   const record = (entry: string, rel: string): void => {
     const hash = BigInt(Bun.hash.wyhash(entry));
     // A path recorded twice (the `u:` marker over its directory's `d:` entry) replaces the first, so
     // digest stays the sum of the path map. BigInt `&` on a negative value wraps as two's complement.
     digest = (digest - (paths.get(rel) ?? 0n) + hash) & DIGEST_MASK;
     paths.set(rel, hash);
+  };
+  const unrecord = (rel: string): void => {
+    const prev = paths.get(rel);
+    if (prev === undefined) return;
+    digest = (digest - prev) & DIGEST_MASK;
+    paths.delete(rel);
+    entries -= 1;
   };
   const checkCaps = (): void => {
     if (entries > limits.maxEntries) stop("cap", `workspace has more than ${limits.maxEntries} entries`);
@@ -198,9 +288,19 @@ export async function snapshotWorkspace(
     }
     if (stat.isDirectory()) {
       // Unreported or raced dirent type: a real directory is never fingerprinted by metadata.
-      if (WORKSPACE_SNAPSHOT_EXCLUDED_DIRS.has(leaf.dirent.name)) { entries -= 1; return; }
+      const fullRel = relPrefix ? `${relPrefix}/${leaf.rel}` : leaf.rel;
+      if (isExcludedSnapshotDir(fullRel, leaf.dirent.name, inHiddenDir)) {
+        entries -= 1;
+        return;
+      }
       record(`d:${leaf.rel}`, leaf.rel);
+      recordedDirs.add(leaf.rel);
       queue.push(leaf);
+      return;
+    }
+    const fullRel = relPrefix ? `${relPrefix}/${leaf.rel}` : leaf.rel;
+    if (!stat.isSymbolicLink() && isExcludedSnapshotFile(fullRel, leaf.dirent.name, inHiddenDir)) {
+      entries -= 1;
       return;
     }
     const kind = stat.isSymbolicLink() ? "l" : stat.isFile() ? "f" : "o";
@@ -234,6 +334,7 @@ export async function snapshotWorkspace(
           return stop("error", `cannot stat ${dir.rel}: ${errorMessage(statError)}`);
         }
         degraded += 1;
+        unreadableDirs.add(dir.rel);
         record(`u:${dir.rel}:${stat.mode}:${stat.ctimeNs}:${stat.ino}`, dir.rel);
         return;
       }
@@ -242,12 +343,15 @@ export async function snapshotWorkspace(
     for (const dirent of dirents) {
       const rel = dir.rel ? `${dir.rel}/${dirent.name}` : dirent.name;
       const child: Leaf = { rel, abs: path.join(dir.abs, dirent.name), dirent };
+      const fullRel = relPrefix ? `${relPrefix}/${rel}` : rel;
       if (dirent.isDirectory()) {
-        if (WORKSPACE_SNAPSHOT_EXCLUDED_DIRS.has(dirent.name)) continue;
+        if (isExcludedSnapshotDir(fullRel, dirent.name, inHiddenDir)) continue;
         entries += 1;
         record(`d:${rel}`, rel);
+        recordedDirs.add(rel);
         next.push(child);
       } else {
+        if (!dirent.isSymbolicLink() && isExcludedSnapshotFile(fullRel, dirent.name, inHiddenDir)) continue;
         entries += 1;
         leaves.push(child);
       }
@@ -273,6 +377,34 @@ export async function snapshotWorkspace(
       level = next;
     }
     await hashRacy();
+    if (recordedDirs.size > 0) {
+      // Bottom-up prune empty dot-dir containers (monotonic across empty <-> excluded-only writes).
+      const nonEmptyDirs = new Set<string>();
+      const markAncestors = (rel: string) => {
+        let cur = parentRelOf(rel);
+        while (cur) {
+          nonEmptyDirs.add(cur);
+          cur = parentRelOf(cur);
+        }
+      };
+      for (const rel of paths.keys()) {
+        if (!recordedDirs.has(rel) || unreadableDirs.has(rel)) markAncestors(rel);
+      }
+      const candidates = [...recordedDirs].sort((a, b) => b.split("/").length - a.split("/").length);
+      for (const dirRel of candidates) {
+        if (nonEmptyDirs.has(dirRel) || unreadableDirs.has(dirRel)) {
+          markAncestors(dirRel);
+          continue;
+        }
+        const base = dirRel.slice(dirRel.lastIndexOf("/") + 1);
+        const fullDirRel = relPrefix ? `${relPrefix}/${dirRel}` : dirRel;
+        if (isDotDirSegment(base) || inHiddenDir || hasDotParentDir(fullDirRel)) {
+          unrecord(dirRel);
+        } else {
+          markAncestors(dirRel);
+        }
+      }
+    }
     checkCaps();
     return { ok: true, digest, entries, degraded, elapsedMs: performance.now() - startedAt, startedAtMs, paths };
   } catch (error) {
@@ -386,7 +518,7 @@ export async function snapshotGitWorkspace(
     const abs = path.resolve(topReal, repoRel);
     const rel = path.relative(cwdReal, abs).split(path.sep).join("/");
     if (!rel || rel === ".." || rel.startsWith("../")) continue;
-    if (rel.split("/").some(seg => WORKSPACE_SNAPSHOT_EXCLUDED_DIRS.has(seg))) continue;
+    if (isExcludedSnapshotPath(rel, repoRel.endsWith("/"))) continue;
     items.push({ xy, rel, abs });
     if (items.length > limits.maxEntries) return null;
   }
@@ -404,7 +536,9 @@ export async function snapshotGitWorkspace(
       return null;
     }
     if (stat.isDirectory()) {
+      if (isExcludedSnapshotPath(item.rel, true)) continue;
       if (item.xy === "??") {
+        const itemHasDotSegment = item.rel.split("/").some(isDotDirSegment);
         const subSnap = await snapshotWorkspace(
           item.abs,
           {
@@ -413,8 +547,24 @@ export async function snapshotGitWorkspace(
             maxMs: remainingMs(),
           },
           anchorMs,
+          itemHasDotSegment,
+          item.rel,
         );
         if (!subSnap.ok) return null;
+        if (subSnap.entries === 0) continue;
+        // Skip untracked parent dirs that hold only excluded subdirs/files (e.g. `sub/.custom-daemon/locks/...`).
+        const hasRealFile = subSnap.paths
+          ? await (async () => {
+              for (const subRel of subSnap.paths!.keys()) {
+                try {
+                  const st = await fs.lstat(path.join(item.abs, subRel));
+                  if (!st.isDirectory()) return true;
+                } catch { /* ignore */ }
+              }
+              return false;
+            })()
+          : true;
+        if (!hasRealFile) continue;
         record(`d:${item.rel}`, item.rel);
         degraded += subSnap.degraded ?? 0;
         if (subSnap.paths) {
@@ -429,6 +579,7 @@ export async function snapshotGitWorkspace(
       }
       continue;
     }
+    if (!stat.isSymbolicLink() && isExcludedSnapshotPath(item.rel, false)) continue;
     const kind = stat.isSymbolicLink() ? "l" : stat.isFile() ? "f" : "o";
     let entry = `g:${kind}:${item.rel}:${item.xy}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
     if (kind === "l") {

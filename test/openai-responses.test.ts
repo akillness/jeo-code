@@ -82,3 +82,23 @@ test("codexResponsesRequest asks for streamed reasoning summaries when an effort
   const { body } = codexResponsesRequest([{ role: "user", content: "hi" }] as Message[], opts, cred);
   expect(JSON.parse(body).reasoning).toEqual({ effort: "medium", summary: "auto" });
 });
+
+test("parseResponsesEvent handles function_call_arguments.done and output_item.done arguments", () => {
+  expect(
+    parseResponsesEvent(JSON.stringify({ type: "response.function_call_arguments.done", output_index: 0, arguments: '{"reason":"done arg"}' })),
+  ).toEqual({ toolCallArgsDone: '{"reason":"done arg"}', toolCallIndex: 0 });
+  expect(
+    parseResponsesEvent(JSON.stringify({
+      type: "response.output_item.done",
+      output_index: 1,
+      item: { type: "function_call", name: "done", arguments: '{"reason":"item done"}' },
+    })),
+  ).toEqual({ toolCallName: "done", toolCallArgsDone: '{"reason":"item done"}', toolCallIndex: 1 });
+  expect(
+    parseResponsesEvent(JSON.stringify({
+      type: "response.output_item.added",
+      output_index: 2,
+      item: { type: "function_call", name: "done", arguments: '{"reason":"item added"}' },
+    })),
+  ).toEqual({ toolCallName: "done", toolCallArgsDone: '{"reason":"item added"}', toolCallIndex: 2 });
+});

@@ -760,6 +760,36 @@ for (const write of [
   });
 }
 
+test("runAgentLoop: ambient indexer/daemon lock churn during read-only bash does not block done", async () => {
+  await fs.mkdir(path.join(cwd, "진행업무_관리"), { recursive: true });
+  await fs.mkdir(path.join(cwd, ".custom-tool"), { recursive: true });
+  const llm = scripted([readOnlyBash, done]);
+  const history: Message[] = [{ role: "user", content: "show me status.txt" }];
+  const result = await runAgentLoop(history, {
+    cwd, maxSteps: 8, budget: { maxExtensions: 0 },
+    tools: {
+      bash: async () => {
+        for (const rel of [
+          "진행업무_관리/.zvec-grep/locks/daemon.json",
+          ".mex/graph.db-wal",
+          ".harness2/traces/2026-12-23.jsonl",
+          ".custom-tool/locks/daemon.json",
+        ]) {
+          const file = path.join(cwd, rel);
+          await fs.mkdir(path.dirname(file), { recursive: true });
+          await fs.writeFile(file, `{"ts":${Date.now()}}`);
+        }
+        return { success: true, output: "status ok" };
+      },
+    },
+  });
+  expect(result.done).toBe(true);
+  expect(result.completionRejected).toBeUndefined();
+  expect(result.doneReason).toBe("verified");
+  expect(userSaid(history, UNVERIFIED_TEXT)).toBe(false);
+  expect(llm.calls()).toBe(2);
+});
+
 for (const scenario of [
   { name: "a successful built-in edit", steps: [edit], tools: { edit: ok } },
   // The definite mutation must win in either order: a shell-bracket change never lowers the cap.

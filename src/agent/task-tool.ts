@@ -764,7 +764,10 @@ export async function runSubagentOnce(
     result = outcome.result;
   }
 
-  const reason = stripSafetyFallbackTag(result.doneReason?.trim() || "") || `(subagent reached the ${result.steps}-step limit without signaling done)`;
+  const reason = stripSafetyFallbackTag(result.doneReason?.trim() || "")
+    || (result.done
+      ? `(subagent finished in ${result.steps} step${result.steps === 1 ? "" : "s"} — no summary returned)`
+      : `(subagent reached the ${result.steps}-step limit without signaling done)`);
   const validation = validateSubagentDoneReason(role, reason);
   const complete = result.done && validation.ok;
   const finalRateLimited = !result.done && !result.completionRejected && isRateLimitError(new Error(result.doneReason ?? ""));

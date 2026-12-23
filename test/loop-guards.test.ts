@@ -977,6 +977,18 @@ test("classifyDoneGate: the shell-changed note never changes the verdict and is 
   }
 });
 
+test("classifyDoneGate: empty suggestedCommands avoids duplicate 'that proves ... that verifies' phrasing", () => {
+  const verdict = classifyDoneGate({
+    sawMutation: true,
+    sawVerification: false,
+    pendingHookFailure: null,
+    suggestedCommands: [],
+  });
+  expect(verdict.block).toBe(true);
+  expect(verdict.message).not.toContain("that proves your change works that verifies your changes");
+  expect(verdict.message).toContain("that proves your change works (or remove temporary scratch files");
+});
+
 test("formatRejectedCompletion pluralizes the correction count and keeps the UNVERIFIED marker rule", () => {
   // Fails against the old text, which said "after 1 corrections.".
   const rejection = "reason here";

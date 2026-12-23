@@ -232,6 +232,139 @@ test("excluded directories at any depth do not change the snapshot", async () =>
   expect(workspaceSnapshotChanged(withoutNestedGit, worktreePointer)).toBe(true);
 });
 
+test("ambient daemon/indexer dirs, dot-dir runtime subdirs, and volatile files are ignored in both walk and git modes", async () => {
+  for (const name of [".zvec-grep", ".mex", ".harness2", ".serena", ".ouroboros", ".semble", ".jev", ".jeopi", ".jj", ".sl"]) {
+    expect(WORKSPACE_SNAPSHOT_EXCLUDED_DIRS.has(name)).toBe(true);
+  }
+  const initGit = (args: string[]) => {
+    const r = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "ignore", stderr: "ignore" });
+    expect(r.exitCode).toBe(0);
+  };
+  await write("진행업무_관리/notes.md", "initial");
+  await write("src/locks/mutex.ts", "export const m = 1;");
+  await write("package-lock.json", "{}");
+  await write(".github/workflows/ci.yml", "name: ci");
+  await write("heartbeat.json", "{}");
+  await fs.mkdir(path.join(dir, ".obsidian"), { recursive: true });
+  await fs.mkdir(path.join(dir, ".idea"), { recursive: true });
+  await fs.mkdir(path.join(dir, "sub", ".custom-daemon"), { recursive: true });
+  initGit(["init"]);
+  initGit(["config", "user.email", "test@example.com"]);
+  initGit(["config", "user.name", "Test"]);
+  initGit(["add", "."]);
+  initGit(["commit", "-m", "init"]);
+
+  const beforeWalk = await snap();
+  const beforeGit = await snapshotGitWorkspace(dir, WORKSPACE_SNAPSHOT_LIMITS);
+  expect(beforeGit?.ok).toBe(true);
+  if (!beforeGit) throw new Error("expected git snapshot");
+
+  const ambientWrites = [
+    "진행업무_관리/.zvec-grep/locks/daemon.json",
+    ".zvec-grep/index.bin",
+    ".mex/graph.db-wal",
+    ".mex/graph.db-shm",
+    ".harness2/traces/2026-12-23.jsonl",
+    ".serena/cache.json",
+    ".ouroboros/state.json",
+    ".semble/index.bin",
+    ".jev/state.json",
+    ".jeopi/session.json",
+    "sub/.custom-daemon/locks/daemon.json",
+    "sub/.custom-daemon/logs/app.log",
+    ".DS_Store",
+    "진행업무_관리/Thumbs.db",
+    "진행업무_관리/._notes.md",
+    "data.db-wal",
+    "data.db-shm",
+    "app.sqlite3-journal",
+    "~$doc.docx",
+    "notes.md.swp",
+    ".obsidian/workspace.json",
+    ".obsidian/workspace-mobile.json",
+    ".idea/workspace.xml",
+  ];
+  for (const rel of ambientWrites) await write(rel, `churn-${rel}`);
+
+  const afterWalk = await snap(beforeWalk.startedAtMs);
+  const afterGit = await snapshotGitWorkspace(dir, WORKSPACE_SNAPSHOT_LIMITS, beforeGit.startedAtMs);
+  expect(afterGit?.ok).toBe(true);
+  if (!afterGit) throw new Error("expected git snapshot");
+  expect(snapshotChangedPaths(beforeWalk, afterWalk)).toEqual(NO_CHANGE);
+  expect(workspaceSnapshotChanged(beforeWalk, afterWalk)).toBe(false);
+  expect(snapshotChangedPaths(beforeGit, afterGit)).toEqual(NO_CHANGE);
+  expect(workspaceSnapshotChanged(beforeGit, afterGit)).toBe(false);
+
+  // Real user/project files MUST still trigger snapshot changes in both modes.
+  for (const realPath of [
+    "진행업무_관리/notes.md",
+    ".env",
+    ".github/workflows/ci.yml",
+    "src/locks/mutex.ts",
+    "package-lock.json",
+    "heartbeat.json",
+  ]) {
+    const prevW = await snap(beforeWalk.startedAtMs);
+    const prevG = await snapshotGitWorkspace(dir, WORKSPACE_SNAPSHOT_LIMITS, beforeGit.startedAtMs);
+    if (!prevG) throw new Error("expected git snapshot");
+    await write(realPath, `updated-${realPath}-${Date.now()}`);
+    const nextW = await snap(beforeWalk.startedAtMs);
+    const nextG = await snapshotGitWorkspace(dir, WORKSPACE_SNAPSHOT_LIMITS, beforeGit.startedAtMs);
+    if (!nextG) throw new Error("expected git snapshot");
+    expect(workspaceSnapshotChanged(prevW, nextW)).toBe(true);
+    expect(workspaceSnapshotChanged(prevG, nextG)).toBe(true);
+  }
+});
+
+test("dynamically created dot-dir daemon containers and dot-dir lock/pid/daemon files are ignored in both walk and git modes", async () => {
+  const initGit = (args: string[]) => {
+    const r = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "ignore", stderr: "ignore" });
+    expect(r.exitCode).toBe(0);
+  };
+  await write("진행업무_관리/notes.md", "initial");
+  await write("heartbeat.json", "{}");
+  initGit(["init"]);
+  initGit(["config", "user.email", "test@example.com"]);
+  initGit(["config", "user.name", "Test"]);
+  initGit(["add", "."]);
+  initGit(["commit", "-m", "init"]);
+
+  // None of these dot-dirs exist BEFORE the snapshot!
+  const beforeWalk = await snap();
+  const beforeGit = await snapshotGitWorkspace(dir, WORKSPACE_SNAPSHOT_LIMITS);
+  expect(beforeGit?.ok).toBe(true);
+  if (!beforeGit) throw new Error("expected git snapshot");
+
+  const dynamicAmbientWrites = [
+    "진행업무_관리/.zvec-grep/locks/daemon.json",
+    "진행업무_관리/.second-brain/.brain-schema-abc/index.db",
+    "진행업무_관리/.state/cursor.json",
+    "진행업무_관리/.brand-new-daemon/locks/daemon.json",
+    "진행업무_관리/.brand-new-daemon/nested/logs/worker.log",
+    "진행업무_관리/.another-agent/daemon.json",
+    "진행업무_관리/.another-agent/worker.pid",
+    "진행업무_관리/.another-agent/runtime.lock",
+    "진행업무_관리/analytics.duckdb.wal",
+    "진행업무_관리/.#notes.md",
+    "진행업무_관리/#notes.md#",
+  ];
+  for (const rel of dynamicAmbientWrites) await write(rel, `churn-${rel}`);
+
+  const afterWalk = await snap(beforeWalk.startedAtMs);
+  const afterGit = await snapshotGitWorkspace(dir, WORKSPACE_SNAPSHOT_LIMITS, beforeGit.startedAtMs);
+  expect(afterGit?.ok).toBe(true);
+  if (!afterGit) throw new Error("expected git snapshot");
+  expect(snapshotChangedPaths(beforeWalk, afterWalk)).toEqual(NO_CHANGE);
+  expect(workspaceSnapshotChanged(beforeWalk, afterWalk)).toBe(false);
+  expect(snapshotChangedPaths(beforeGit, afterGit)).toEqual(NO_CHANGE);
+  expect(workspaceSnapshotChanged(beforeGit, afterGit)).toBe(false);
+
+  // Genuine user-created empty dir and project-level heartbeat.json MUST still register!
+  await fs.mkdir(path.join(dir, "진행업무_관리", "empty-folder"), { recursive: true });
+  const afterEmptyDir = await snap(beforeWalk.startedAtMs);
+  expect(workspaceSnapshotChanged(afterWalk, afterEmptyDir)).toBe(true);
+});
+
 test("gitignored files such as .env still count", async () => {
   await write(".gitignore", ".env\n");
   const empty = await snap();

@@ -1,4 +1,6 @@
 import type { NativeToolSchema } from "../ai/types";
+import { tryExtractJsonObject } from "./json";
+import { stripLeakedReasoningTags } from "../ai/think-tags";
 
 /**
  * Native function-calling schemas for jeo's tools, keyed by canonical tool name.
@@ -205,10 +207,69 @@ const SCHEMAS: Record<string, NativeToolSchema> = {
   },
   done: {
     name: "done",
-    description: "Call when the task is fully implemented AND verified. The reason is shown to the user as your message.",
-    parameters: { type: "object", properties: { reason: STRING } },
+    description: "Call when the task is fully implemented AND verified. ALWAYS provide a non-empty `reason` — it is shown directly to the user as your final reply.",
+    parameters: {
+      type: "object",
+      properties: {
+        reason: { type: "string", description: "Complete final answer or summary for the user (required, non-empty)." },
+      },
+      required: ["reason"],
+    },
   },
 };
+
+const DONE_REASON_KEYS = ["reason", "summary", "message", "answer", "response", "output", "result", "text"] as const;
+
+/**
+ * Extract a non-empty user-facing summary string from a `done` arguments/envelope object.
+ * Deliberately excludes `"reasoning"` (internal planning narration is not a user summary).
+ */
+export function extractDoneReasonFromRecord(record: Record<string, unknown> | undefined, depth = 0): string {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return "";
+  for (const key of DONE_REASON_KEYS) {
+    const val = record[key];
+    if (typeof val === "string") {
+      const cleaned = stripLeakedReasoningTags(val);
+      if (cleaned) return cleaned;
+      continue;
+    }
+    if (Array.isArray(val)) {
+      const lines = val
+        .filter((item): item is string => typeof item === "string")
+        .map(item => stripLeakedReasoningTags(item))
+        .filter(Boolean);
+      if (lines.length > 0) return lines.join("\n");
+      continue;
+    }
+    if (depth < 1 && val && typeof val === "object") {
+      const nested = extractDoneReasonFromRecord(val as Record<string, unknown>, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return "";
+}
+
+/**
+ * Parse a tool-call arguments JSON string into a plain object. Tolerates minor model slips
+ * (trailing commas, raw newlines inside string values) via `tryExtractJsonObject` before
+ * degrading to `{}`.
+ */
+export function parseToolCallArgsJson(raw: string | undefined): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return {};
+  } catch {
+    const repaired = tryExtractJsonObject<Record<string, unknown>>(raw);
+    if (repaired && typeof repaired === "object" && !Array.isArray(repaired)) {
+      return repaired;
+    }
+    return {};
+  }
+}
 
 /**
  * Build the native tool-schema list for the ACTIVE toolset. Pass the real tool names the
@@ -235,7 +296,10 @@ export function nativeToolSchemasFor(toolNames: Iterable<string>): NativeToolSch
  * a batched `done` to a single envelope (the engine rejects done-in-batch). Returns null
  * when there are no calls. Shared by capable provider adapters (antigravity/openai/…).
  */
-export function serializeToolCalls(calls: { tool: string; arguments: Record<string, unknown> }[]): string | null {
+export function serializeToolCalls(
+  calls: { tool: string; arguments: Record<string, unknown> }[],
+  fallbackText?: string,
+): string | null {
   // Gemini (antigravity) intermittently namespaces native functions under `default_api`
   // (e.g. functionCall.name = "default_api.done" / "default_api:done") when handed raw
   // functionDeclarations, which the engine then rejects as an unknown tool. Strip that
@@ -245,7 +309,15 @@ export function serializeToolCalls(calls: { tool: string; arguments: Record<stri
     .filter(c => c.tool);
   if (valid.length === 0) return null;
   const done = valid.find(c => c.tool === "done");
-  if (done) return JSON.stringify(done);
+  if (done) {
+    if (!extractDoneReasonFromRecord(done.arguments) && fallbackText) {
+      const cleaned = stripLeakedReasoningTags(fallbackText);
+      if (cleaned) {
+        return JSON.stringify({ tool: "done", arguments: { ...(done.arguments ?? {}), reason: cleaned } });
+      }
+    }
+    return JSON.stringify(done);
+  }
   if (valid.length === 1) return JSON.stringify(valid[0]);
   return JSON.stringify({ tools: valid });
 }
@@ -258,15 +330,15 @@ export function normalizeNativeToolName(name: string): string {
 /**
  * Re-serialize a streamed native tool-call accumulator (name + raw-JSON-args string per
  * output index — the shape every streaming adapter builds) into the engine's canonical
- * JSON. Bad arg JSON degrades to `{}` rather than dropping the call. Returns null when empty.
+ * JSON. Tolerates minor JSON slips (trailing commas, raw control chars) before degrading
+ * to `{}`. Returns null when empty.
  */
-export function serializeAccumulatedToolCalls(acc: Map<number, { name: string; args: string }>): string | null {
-  const calls = [...acc.values()].map(b => {
-    let args: Record<string, unknown> = {};
-    try { args = b.args ? JSON.parse(b.args) : {}; } catch { args = {}; }
-    return { tool: b.name, arguments: args };
-  });
-  return serializeToolCalls(calls);
+export function serializeAccumulatedToolCalls(
+  acc: Map<number, { name: string; args: string }>,
+  fallbackText?: string,
+): string | null {
+  const calls = [...acc.values()].map(b => ({ tool: b.name, arguments: parseToolCallArgsJson(b.args) }));
+  return serializeToolCalls(calls, fallbackText);
 }
 
 /**

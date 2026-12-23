@@ -267,7 +267,7 @@ export function buildToolProtocol(allowedTools: Set<string>): string {
       num++;
     }
   }
-  lines.push(`${num}. done   {reason?}                   — call when the task is fully implemented AND verified`);
+  lines.push(`${num}. done   {reason}                     — REQUIRED: call when the task is fully implemented AND verified; always include a non-empty \`reason\` (shown directly to the user as your final reply)`);
   lines.push("");
   lines.push("Reply with STRICT JSON only — no code fences. You MAY include an optional leading");
   lines.push('"reasoning" string (one short sentence on your plan, shown live to the user) before "tool":');

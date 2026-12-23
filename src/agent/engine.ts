@@ -12,7 +12,7 @@ import { statSync } from "node:fs";
 import * as path from "node:path";
 import type { Message } from "./loop";
 import { extractJsonObjectWithSpan, tryExtractJsonObject } from "./json";
-import { nativeToolSchemasFor, normalizeNativeToolName } from "./tool-schemas";
+import { extractDoneReasonFromRecord, nativeToolSchemasFor, normalizeNativeToolName, parseToolCallArgsJson } from "./tool-schemas";
 import { readTool, writeTool, editTool, bashTool, findTool, searchTool, lsTool, mkdirTool, deleteTool, bisectTool, type ToolResult } from "./tools";
 import { calcTool } from "./calc-tool";
 import { webSearchTool, setWebSearchActiveModel } from "./web-search";
@@ -60,6 +60,44 @@ const MID_TASK_PROSE_RE =
 
 export function looksLikeMidTaskProse(text: string): boolean {
   return MID_TASK_PROSE_RE.test(text.trim());
+}
+
+/**
+ * Resolve the user-facing summary string for a `done` call:
+ * 1) `call.arguments` (`reason` or common synonym keys, excluding internal `reasoning`);
+ * 2) top-level keys on a single-call `invocation` envelope (e.g. `{"tool":"done","reason":"..."}`);
+ * 3) accompanying prose emitted outside the JSON envelope (unless it looks like brief mid-task narration).
+ */
+export function resolveDoneReason(
+  invocation: unknown,
+  call: { tool: string; arguments?: Record<string, unknown> | string },
+  surroundingProse?: string,
+): string {
+  if (typeof call.arguments === "string") {
+    const parsed = parseToolCallArgsJson(call.arguments);
+    const fromParsed = extractDoneReasonFromRecord(parsed);
+    if (fromParsed) return fromParsed;
+    const rawTrimmed = call.arguments.trim();
+    if (rawTrimmed && !rawTrimmed.startsWith("{")) {
+      const cleaned = stripLeakedReasoningTags(rawTrimmed);
+      if (cleaned && !(cleaned.length < 160 && looksLikeMidTaskProse(cleaned))) return cleaned;
+    }
+  } else {
+    const fromArgs = extractDoneReasonFromRecord(call.arguments);
+    if (fromArgs) return fromArgs;
+  }
+  if (invocation && typeof invocation === "object" && !Array.isArray(invocation) && typeof (invocation as { tool?: unknown }).tool === "string") {
+    const fromEnvelope = extractDoneReasonFromRecord(invocation as Record<string, unknown>);
+    if (fromEnvelope) return fromEnvelope;
+  }
+  if (surroundingProse) {
+    const defenced = surroundingProse.replace(/```(?:json|JSON)?/g, "").trim();
+    const cleaned = stripLeakedReasoningTags(defenced);
+    if (cleaned && !(cleaned.length < 160 && looksLikeMidTaskProse(cleaned))) {
+      return cleaned;
+    }
+  }
+  return "";
 }
 
 
@@ -222,7 +260,7 @@ export const TOOL_PROTOCOL = [
   "19. calc  {calculations:[{expression, prefix?, suffix?}]} — evaluate arithmetic expressions (+ - * / % **, parens, hex 0x/binary 0b/octal 0o literals, scientific notation); each result is prefix+value+suffix, one per line — use this instead of doing arithmetic in your head for anything beyond trivial",
   `20. ${JEOX_TOOL_PROTOCOL_LINE}`,
   `21. ${JEV_DECIDE_TOOL_PROTOCOL_LINE}`,
-  "22. done   {reason?}                  — call when the task is fully implemented AND verified",
+  "22. done   {reason}                   — REQUIRED: call when the task is fully implemented AND verified; always include a non-empty `reason` (shown directly to the user as your final reply)",
   "",
   "Reply with STRICT JSON only — no code fences. You MAY include an optional leading",
   '"reasoning" string (one short sentence on your plan) before "tool":',
@@ -251,7 +289,7 @@ export const READONLY_TOOL_PROTOCOL = [
   "8. calc   {calculations:[{expression, prefix?, suffix?}]} — evaluate arithmetic expressions (+ - * / % **, parens, hex/binary/octal literals)",
   `9. ${JEOX_TOOL_PROTOCOL_LINE}`,
   `10. ${JEV_DECIDE_TOOL_PROTOCOL_LINE}`,
-  "11. done   {reason?}                   — call when your review/analysis is complete",
+  "11. done   {reason}                   — REQUIRED: call when your review/analysis is complete; always include a non-empty `reason` (shown directly to the user as your final reply)",
   "",
   "Reply with STRICT JSON only — no prose, no code fences:",
   '{ "tool": "<name>", "arguments": { ... } }',
@@ -810,27 +848,50 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     return base;
   };
   const invokeWrapUp = async (messages: Message[]): Promise<string> => {
-    const raw = jeoEnv("WRAPUP_TIMEOUT_MS");
-    const timeoutMs = raw !== undefined && raw.trim() !== "" ? Number(raw) : 60_000;
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      return invokeCallLlm(messages, { jsonMode: false, model: opts.model, maxTokens: opts.maxTokens, signal: opts.signal, sessionKey: opts.sessionKey });
+    // Strip native toolUse/toolResults/reasoningArtifacts for no-tools wrap-up calls:
+    // providers (Antigravity/Gemini/OpenAI Responses/Anthropic) reject or misbehave when
+    // functionCall/tool_use parts appear in history without a `tools` declaration, and
+    // each message's plain `content` already holds the complete textual record.
+    const plainMessages: Message[] = messages.map(m => ({
+      role: m.role,
+      content: m.content,
+      ...(m.images?.length ? { images: m.images } : {}),
+    }));
+    if (historyTokens(plainMessages) > maxHistoryTokens) {
+      trimToolResultsInPlace(plainMessages, { budgetTokens: maxHistoryTokens, keepRecent: 4 });
     }
-    const ctrl = new AbortController();
-    const sig = composeAbortSignal(opts.signal, ctrl.signal);
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const callOnce = async (msgs: Message[]): Promise<string> => {
+      const raw = jeoEnv("WRAPUP_TIMEOUT_MS");
+      const timeoutMs = raw !== undefined && raw.trim() !== "" ? Number(raw) : 60_000;
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return invokeCallLlm(msgs, { jsonMode: false, model: opts.model, maxTokens: opts.maxTokens, signal: opts.signal, sessionKey: opts.sessionKey });
+      }
+      const ctrl = new AbortController();
+      const sig = composeAbortSignal(opts.signal, ctrl.signal);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          invokeCallLlm(msgs, { jsonMode: false, model: opts.model, maxTokens: opts.maxTokens, signal: sig, sessionKey: opts.sessionKey }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error(`wrap-up call timed out after ${timeoutMs}ms`);
+              ctrl.abort(err);
+              reject(err);
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
     try {
-      return await Promise.race([
-        invokeCallLlm(messages, { jsonMode: false, model: opts.model, maxTokens: opts.maxTokens, signal: sig, sessionKey: opts.sessionKey }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            const err = new Error(`wrap-up call timed out after ${timeoutMs}ms`);
-            ctrl.abort(err);
-            reject(err);
-          }, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+      return await callOnce(plainMessages);
+    } catch (err) {
+      if (isContextOverflowError(err) && !opts.signal?.aborted) {
+        const res = trimToolResultsInPlace(plainMessages, { budgetTokens: Math.max(1, Math.floor(maxHistoryTokens / 2)), keepRecent: 2 });
+        if (res.trimmed > 0) return await callOnce(plainMessages);
+      }
+      throw err;
     }
   };
   // Salvage a spin-stop into a useful answer (C): instead of returning a bare
@@ -951,6 +1012,11 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   let verificationCycles = 0;
   let completionGraceUsed = false;
   let doneCorrections = 0;
+  let emptyDoneCorrections = 0;
+  let emptySummaryGraceUsed = false;
+  let pendingEmptySummaryGrace = false;
+  let awaitingEmptySummary = false;
+  let lastBouncedProse = "";
   // Corrections spent on a shell-only block, counted apart so an earlier todo/hook nudge cannot use up the one
   // correction that names the changed paths.
   let shellOnlyCorrections = 0;
@@ -1258,7 +1324,9 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       const decision = budget.tryExtend();
       if (!decision.extend) {
         const evState = deriveEvidence();
-        if (!completionGraceUsed && evState.sawMutation && evState.sawVerification && !evState.verificationStale && !pendingHookFailure) {
+        if (pendingEmptySummaryGrace) {
+          pendingEmptySummaryGrace = false;
+        } else if (!completionGraceUsed && evState.sawMutation && evState.sawVerification && !evState.verificationStale && !pendingHookFailure) {
           completionGraceUsed = true;
         } else {
           budgetStopReason = decision.reason;
@@ -1292,6 +1360,8 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         ev.onSteer?.(text);
         repeatCount = 0;
         lastSig = "";
+        lastBouncedProse = "";
+        awaitingEmptySummary = false;
         consecutiveFailures = 0;
         recentStepSigs.length = 0;
         budget.noteSteer?.();
@@ -1586,9 +1656,17 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
 
     let invocation: any;
     let salvagedAnswer = false;
+    let surroundingProse = "";
     try {
-      const extracted = extractJsonObjectWithSpan<any>(responseText, { preferKeys: ["tool", "tools"] });
+      const rawResponseText = responseText;
+      const extracted = extractJsonObjectWithSpan<any>(rawResponseText, { preferKeys: ["tool", "tools"] });
       invocation = extracted.value;
+      const matchIdx = rawResponseText.indexOf(extracted.matched);
+      if (matchIdx !== -1) {
+        surroundingProse = (rawResponseText.slice(0, matchIdx) + rawResponseText.slice(matchIdx + extracted.matched.length))
+          .replace(/```(?:json|JSON)?/g, "")
+          .trim();
+      }
       // Trim to ONLY the matched JSON — a degenerate model that appends
       // garbled/repeated text after a valid tool call must not have that
       // garbage (a) shown to the user as this turn's assistant record, or
@@ -1602,6 +1680,12 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       // pending, or when the text narrates an upcoming action) must bounce for a
       // JSON tool call first instead of prematurely terminating the turn on step 1.
       const trimmed = responseText.trim();
+      const awaitingCandidate = awaitingEmptySummary ? stripLeakedReasoningTags(trimmed) : "";
+      if (awaitingEmptySummary && awaitingCandidate && !(awaitingCandidate.length < 160 && looksLikeMidTaskProse(awaitingCandidate))) {
+        awaitingEmptySummary = false;
+        salvagedAnswer = true;
+        invocation = { tool: "done", arguments: { reason: awaitingCandidate } };
+      } else {
       parseFailures++;
       const hasTools = Object.keys(tools).length > 0;
       const midTurnInProgress =
@@ -1640,6 +1724,10 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         salvagedAnswer = true;
         invocation = { tool: "done", arguments: { reason: candidateReason } };
       } else {
+        const bouncedCandidate = stripLeakedReasoningTags(trimmed);
+        if (bouncedCandidate && !trimmed.includes("{") && !looksLikeMidTaskProse(bouncedCandidate)) {
+          lastBouncedProse = bouncedCandidate;
+        }
         ev.onAssistant?.(responseText, null);
         pushAssistantTurn(history, responseText, reasonBuf, artifactBuf);
         history.push({
@@ -1653,6 +1741,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         step++;
         continue;
       }
+      }
     }
     // A successfully parsed reply ends any bounce streak: MAX_PARSE_BOUNCES is a
     // CONSECUTIVE-failure salvage, not a cumulative one — without this reset a long
@@ -1660,6 +1749,23 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     parseFailures = 0;
 
     // Normalize to an invocation list
+    const normalizeToolArgs = (toolName: string, rawArgs: unknown): Record<string, any> | undefined => {
+      if (typeof rawArgs === "string") {
+        const trimmedArgs = rawArgs.trim();
+        if (trimmedArgs.startsWith("{")) {
+          const parsed = parseToolCallArgsJson(trimmedArgs);
+          if (Object.keys(parsed).length > 0) return parsed;
+        }
+        if (toolName === "done" && trimmedArgs) {
+          return { reason: rawArgs };
+        }
+        return undefined;
+      }
+      if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+        return rawArgs as Record<string, any>;
+      }
+      return undefined;
+    };
     let toolCalls: { tool: string; arguments?: Record<string, any> }[] = [];
     if (invocation && typeof invocation === "object") {
       if (Array.isArray(invocation.tools)) {
@@ -1667,16 +1773,14 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
           (t: any) => t && typeof t === "object" && typeof t.tool === "string" && t.tool.trim().length > 0
         );
         if (isValidBatch) {
-          toolCalls = invocation.tools.map((t: any) => ({
-            tool: normalizeNativeToolName(t.tool.trim()),
-            arguments: t.arguments
-          }));
+          toolCalls = invocation.tools.map((t: any) => {
+            const name = normalizeNativeToolName(t.tool.trim());
+            return { tool: name, arguments: normalizeToolArgs(name, t.arguments) };
+          });
         }
       } else if (typeof invocation.tool === "string" && invocation.tool.trim().length > 0) {
-        toolCalls = [{
-          tool: normalizeNativeToolName(invocation.tool.trim()),
-          arguments: invocation.arguments
-        }];
+        const name = normalizeNativeToolName(invocation.tool.trim());
+        toolCalls = [{ tool: name, arguments: normalizeToolArgs(name, invocation.arguments) }];
       }
     }
 
@@ -1709,8 +1813,12 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     if (toolCalls.length === 1 && toolCalls[0].tool === "done") {
       const evState = deriveEvidence();
       const evidence = publicEvidence();
-      const candidate = stripLeakedReasoningTags(String(toolCalls[0].arguments?.reason ?? ""));
-      if (candidate.trim()) lastCompletionCandidate = candidate;
+      let resolvedReason = resolveDoneReason(invocation, toolCalls[0], surroundingProse);
+      if (!resolvedReason && lastBouncedProse) {
+        resolvedReason = lastBouncedProse;
+        lastBouncedProse = "";
+      }
+      if (resolvedReason) lastCompletionCandidate = resolvedReason;
       const manifests = evState.sawMutation && (!evState.sawVerification || evState.verificationStale || pendingHookFailure !== null)
         ? detectWorkspaceManifests(cwd, opts.scratchRoots)
         : undefined;
@@ -1731,7 +1839,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         unverifiedPaths: evState.unverifiedPaths,
         hasProjectRunner: manifests?.hasProjectRunner,
       });
-      const nudge = await ev.onBeforeDone?.((toolCalls[0].arguments?.reason as string) ?? "", evidence);
+      const nudge = await ev.onBeforeDone?.(resolvedReason, evidence);
       // launch's onBeforeDone restates the mutation gate in its own words when the gate blocks; the engine's message
       // names the paths, so the restatement is dropped and does not count as an independent reason to keep going.
       const independentNudge = nudge && !(doneGate.block && nudge.startsWith(MUTATION_NUDGE_PREFIX)) ? nudge : "";
@@ -1773,6 +1881,8 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
           }
           repeatCount = 0;
           lastSig = "";
+          lastBouncedProse = "";
+          awaitingEmptySummary = false;
           consecutiveFailures = 0;
           recentStepSigs.length = 0;
           budget.noteSteer();
@@ -1787,9 +1897,81 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         step++;
         continue;
       }
-      if (salvagedAnswer) pushAssistantTurn(history, responseText, reasonBuf, artifactBuf);
-      return finish({ done: true, steps: step, doneReason: stripLeakedReasoningTags((toolCalls[0].arguments?.reason as string) ?? "") });
+      let pushedWrapUpTurn = false;
+      if (!resolvedReason) {
+        if (emptyDoneCorrections < GUARD_LIMITS.MAX_EMPTY_DONE_CORRECTIONS && (step < budget.limit() || !emptySummaryGraceUsed)) {
+          if (step >= budget.limit()) {
+            emptySummaryGraceUsed = true;
+            pendingEmptySummaryGrace = true;
+          }
+          emptyDoneCorrections++;
+          awaitingEmptySummary = true;
+          pushAssistantTurn(history, responseText, reasonBuf, artifactBuf);
+          history.push({
+            role: "user",
+            content:
+              'You called `done` with an empty `reason` (no summary for the user). ' +
+              'Do NOT call any other tools unless work is still incomplete. ' +
+              'Reply now with {"tool":"done","arguments":{"reason":"<complete final answer/summary of what you did or found>"}} ' +
+              'where `reason` is a non-empty response directly answering the user.',
+          });
+          ev.onNotice?.(`done deferred — empty summary (correction ${emptyDoneCorrections}/${GUARD_LIMITS.MAX_EMPTY_DONE_CORRECTIONS})`);
+          step++;
+          continue;
+        }
+        awaitingEmptySummary = false;
+        try {
+          if (!opts.signal?.aborted) {
+            const wrapUp = await invokeWrapUp([
+              ...history,
+              {
+                role: "user",
+                content:
+                  "You signaled completion without a summary for the user. Do NOT call any tool. " +
+                  "Reply with plain prose (no JSON): concisely summarize what you accomplished or found this turn to answer the user's request.",
+              },
+            ]);
+            const cleanedWrapUp = stripLeakedReasoningTags(wrapUp).trim();
+            if (cleanedWrapUp) {
+              const defencedWrapUp = cleanedWrapUp.replace(/^```(?:json|JSON)?\s*\n?|\n?```$/g, "").trim();
+              const looksLikeEnvelope = defencedWrapUp.startsWith("{") && defencedWrapUp.endsWith("}");
+              const maybeTool = looksLikeEnvelope
+                ? tryExtractJsonObject<Record<string, unknown>>(defencedWrapUp, { preferKeys: ["tool", "tools"] })
+                : null;
+              const isToolCallShaped = !!maybeTool && typeof maybeTool === "object" && !Array.isArray(maybeTool) &&
+                (typeof maybeTool.tool === "string" || Array.isArray(maybeTool.tools));
+              if (!isToolCallShaped) {
+                const fromJson = maybeTool && typeof maybeTool === "object" && !Array.isArray(maybeTool)
+                  ? extractDoneReasonFromRecord(maybeTool)
+                  : "";
+                resolvedReason = fromJson || cleanedWrapUp;
+                pushAssistantTurn(history, resolvedReason, "", []);
+                pushedWrapUpTurn = true;
+              } else if (typeof maybeTool.tool === "string" && normalizeNativeToolName(maybeTool.tool) === "done") {
+                const args = maybeTool.arguments && typeof maybeTool.arguments === "object" && !Array.isArray(maybeTool.arguments)
+                  ? maybeTool.arguments as Record<string, unknown>
+                  : (typeof maybeTool.arguments === "string" ? maybeTool.arguments : undefined);
+                const extractedSummary = resolveDoneReason(maybeTool, { tool: "done", arguments: args });
+                if (extractedSummary) {
+                  resolvedReason = extractedSummary;
+                  pushAssistantTurn(history, resolvedReason, "", []);
+                  pushedWrapUpTurn = true;
+                }
+              }
+            }
+          }
+        } catch { /* best-effort; fall through to lastCompletionCandidate */ }
+        if (!resolvedReason && lastCompletionCandidate) {
+          resolvedReason = lastCompletionCandidate;
+        }
+      } else {
+        awaitingEmptySummary = false;
+      }
+      if (salvagedAnswer && !pushedWrapUpTurn) pushAssistantTurn(history, responseText, reasonBuf, artifactBuf);
+      return finish({ done: true, steps: step, doneReason: resolvedReason });
     }
+    lastBouncedProse = "";
+    awaitingEmptySummary = false;
 
     // Anti-spin guard, checked BEFORE execution: a repeated identical step must
     // not run its calls again — a repeated mutating bash/edit must not execute

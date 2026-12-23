@@ -1,5 +1,14 @@
 import { test, expect } from "bun:test";
-import { nativeToolSchemasFor, serializeToolCalls, normalizeNativeToolName, sanitizeGeminiToolParameters, sanitizeAntigravityClaudeToolParameters } from "../src/agent/tool-schemas";
+import {
+  nativeToolSchemasFor,
+  serializeToolCalls,
+  serializeAccumulatedToolCalls,
+  extractDoneReasonFromRecord,
+  parseToolCallArgsJson,
+  normalizeNativeToolName,
+  sanitizeGeminiToolParameters,
+  sanitizeAntigravityClaudeToolParameters,
+} from "../src/agent/tool-schemas";
 
 test("nativeToolSchemasFor: always appends `done` and mirrors handler arg keys", () => {
   const schemas = nativeToolSchemasFor(["read", "bash"]);
@@ -487,4 +496,46 @@ test("sanitizeAntigravityClaudeToolParameters: recursively flattens nested prope
       },
     },
   });
+});
+
+test("SCHEMAS.done marks reason as required", () => {
+  const done = nativeToolSchemasFor([]).find(s => s.name === "done")!;
+  expect(done.parameters.required).toContain("reason");
+  expect(done.parameters.properties.reason).toBeDefined();
+});
+
+test("extractDoneReasonFromRecord reads synonym keys, strips leaked tags, and excludes reasoning", () => {
+  expect(extractDoneReasonFromRecord({ reason: "final" })).toBe("final");
+  expect(extractDoneReasonFromRecord({ summary: "from summary" })).toBe("from summary");
+  expect(extractDoneReasonFromRecord({ message: "from message" })).toBe("from message");
+  expect(extractDoneReasonFromRecord({ answer: "from answer" })).toBe("from answer");
+  expect(extractDoneReasonFromRecord({ reasoning: "internal plan" })).toBe("");
+  expect(extractDoneReasonFromRecord({ reason: "<think>only think</think>" })).toBe("");
+  expect(extractDoneReasonFromRecord({ reason: "<think>thought</think>visible" })).toBe("visible");
+});
+
+test("parseToolCallArgsJson repairs trailing commas and raw newlines before degrading to {}", () => {
+  expect(parseToolCallArgsJson('{"reason":"line1\nline2",}')).toEqual({ reason: "line1\nline2" });
+  expect(parseToolCallArgsJson("")).toEqual({});
+  expect(parseToolCallArgsJson("not-json")).toEqual({});
+  expect(parseToolCallArgsJson("[1,2,3]")).toEqual({});
+});
+
+test("serializeToolCalls and serializeAccumulatedToolCalls preserve fallbackText only for empty done", () => {
+  expect(serializeToolCalls([{ tool: "done", arguments: {} }], "완료했습니다.")).toBe(
+    JSON.stringify({ tool: "done", arguments: { reason: "완료했습니다." } }),
+  );
+  expect(serializeToolCalls([{ tool: "done", arguments: { reason: "explicit" } }], "ignored prose")).toBe(
+    JSON.stringify({ tool: "done", arguments: { reason: "explicit" } }),
+  );
+  expect(serializeToolCalls([{ tool: "read", arguments: { filePath: "a.ts" } }], "reading")).toBe(
+    JSON.stringify({ tool: "read", arguments: { filePath: "a.ts" } }),
+  );
+  expect(serializeToolCalls([{ tool: "done", arguments: {} }], "<think>only thought</think>")).toBe(
+    JSON.stringify({ tool: "done", arguments: {} }),
+  );
+  const acc = new Map([[0, { name: "done", args: '{"reason":"line1\nline2",}' }]]);
+  expect(serializeAccumulatedToolCalls(acc)).toBe(
+    JSON.stringify({ tool: "done", arguments: { reason: "line1\nline2" } }),
+  );
 });

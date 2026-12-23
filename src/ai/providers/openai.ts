@@ -4,7 +4,7 @@ import { readSse } from "../sse";
 import { providerHttpError, ProviderHttpError, ProviderStreamError } from "./errors";
 import { isConnectionError, isTransientStreamDropError } from "../../util/retry";
 import { codexResponsesCall, codexResponsesStream, ResponsesIncompleteError } from "./openai-responses";
-import { serializeToolCalls, serializeAccumulatedToolCalls } from "../../agent/tool-schemas";
+import { serializeToolCalls, serializeAccumulatedToolCalls, parseToolCallArgsJson } from "../../agent/tool-schemas";
 import { sanitizeJsonStrings } from "../../util/sanitize-json";
 import { createThinkSplitter, stripLeakedReasoningTags } from "../think-tags";
 import { buildToolCallJsonSchema } from "./local-capabilities";
@@ -281,10 +281,10 @@ export const openaiAdapter: ProviderAdapter = {
     }
     const finishReason = result.choices[0]?.finish_reason;
     assertNormalFinish(finishReason);
-    // Prefer a native tool call (re-serialized to canonical JSON) over any stray text.
-    const envelope = serializeToolCalls(parseOpenaiToolCalls(result.choices[0]?.message?.tool_calls));
-    if (envelope) return envelope;
     const text = result.choices[0]?.message?.content ?? "";
+    // Prefer a native tool call (re-serialized to canonical JSON) over any stray text.
+    const envelope = serializeToolCalls(parseOpenaiToolCalls(result.choices[0]?.message?.tool_calls), text);
+    if (envelope) return envelope;
     if (text) return text;
     // Recover from the reasoning channel before failing. LM Studio (and other local
     // OpenAI-compatible servers) running reasoning models routinely emit the WHOLE reply —
@@ -335,6 +335,7 @@ export const openaiAdapter: ProviderAdapter = {
     if (!response.ok) throw await providerHttpError("OpenAI", response, "(stream)");
     if (!response.body) return;
     let yieldedAny = false;
+    let streamedText = "";
     let finishReason: string | undefined;
     let receivedContent = false;
     // Mirror every reasoning delta into a local buffer so a content-less reply can be
@@ -359,6 +360,7 @@ export const openaiAdapter: ProviderAdapter = {
         const visible = think.push(raw);
         if (visible) {
           yieldedAny = true;
+          streamedText += visible;
           yield visible;
         }
       }
@@ -397,9 +399,9 @@ export const openaiAdapter: ProviderAdapter = {
     }
     assertNormalFinish(finishReason);
     const trailing = think.flush();
-    if (trailing) { yieldedAny = true; yield trailing; }
+    if (trailing) { yieldedAny = true; streamedText += trailing; yield trailing; }
     // Native tool calls stream as tool_calls argument fragments — re-serialize once at end.
-    const envelope = serializeAccumulatedToolCalls(toolAcc);
+    const envelope = serializeAccumulatedToolCalls(toolAcc, streamedText);
     if (envelope) { yieldedAny = true; yield envelope; }
     if (!yieldedAny) {
       // Recover from the reasoning channel before failing the turn. Local reasoning models
@@ -418,9 +420,7 @@ function parseOpenaiToolCalls(toolCalls: { function?: { name?: string; arguments
   for (const tc of toolCalls) {
     const name = tc.function?.name;
     if (!name) continue;
-    let args: Record<string, unknown> = {};
-    try { args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}; } catch { args = {}; }
-    out.push({ tool: name, arguments: args });
+    out.push({ tool: name, arguments: parseToolCallArgsJson(tc.function?.arguments) });
   }
   return out;
 }

@@ -195,6 +195,7 @@ export interface ResponsesEvent {
   /** NATIVE function_call output items (accumulated by the caller across SSE events). */
   toolCallName?: string;
   toolCallArgsDelta?: string;
+  toolCallArgsDone?: string;
   toolCallIndex?: number;
   /** A completed reasoning item carrying its id + encrypted_content (stateless replay capture). */
   reasoningItem?: { id: string; encrypted: string };
@@ -212,7 +213,8 @@ export function parseResponsesEventWithSnapshot(data: string): { event: Response
   let o: {
     type?: string;
     delta?: unknown;
-    item?: { type?: string; name?: string; id?: string; encrypted_content?: string };
+    arguments?: string;
+    item?: { type?: string; name?: string; arguments?: string; id?: string; encrypted_content?: string };
     output_index?: number;
     response?: {
       usage?: { input_tokens?: number; input_tokens_details?: { cached_tokens?: number }; output_tokens?: number; output_tokens_details?: { reasoning_tokens?: number } };
@@ -227,7 +229,25 @@ export function parseResponsesEventWithSnapshot(data: string): { event: Response
     return { event: {} };
   }
   if (o.type === "response.output_item.added" && o.item?.type === "function_call") {
-    return { event: { toolCallName: o.item.name, toolCallIndex: o.output_index } };
+    return {
+      event: {
+        toolCallName: o.item.name,
+        ...(typeof o.item.arguments === "string" && o.item.arguments.length > 0 ? { toolCallArgsDone: o.item.arguments } : {}),
+        toolCallIndex: o.output_index,
+      },
+    };
+  }
+  if (o.type === "response.function_call_arguments.done" && typeof o.arguments === "string") {
+    return { event: { toolCallArgsDone: o.arguments, toolCallIndex: o.output_index } };
+  }
+  if (o.type === "response.output_item.done" && o.item?.type === "function_call") {
+    return {
+      event: {
+        ...(o.item.name ? { toolCallName: o.item.name } : {}),
+        ...(typeof o.item.arguments === "string" ? { toolCallArgsDone: o.item.arguments } : {}),
+        toolCallIndex: o.output_index,
+      },
+    };
   }
   // A completed reasoning item carries the encrypted_content we replay later (needs the
   // request's `include: ["reasoning.encrypted_content"]`). Captured on output_item.done.
@@ -297,6 +317,20 @@ function accumulateResponsesToolCall(acc: Map<number, { name: string; args: stri
     b.args += ev.toolCallArgsDelta;
     acc.set(i, b);
   }
+  if (ev.toolCallArgsDone !== undefined && ev.toolCallArgsDone.length > 0) {
+    const i = ev.toolCallIndex ?? 0;
+    const b = acc.get(i) ?? { name: "", args: "" };
+    if (!b.args.trim()) {
+      b.args = ev.toolCallArgsDone;
+    } else {
+      let existingParses = false;
+      try { JSON.parse(b.args); existingParses = true; } catch { /* fall through */ }
+      if (!existingParses) {
+        try { JSON.parse(ev.toolCallArgsDone); b.args = ev.toolCallArgsDone; } catch { /* keep existing */ }
+      }
+    }
+    acc.set(i, b);
+  }
 }
 
 
@@ -351,7 +385,7 @@ export async function codexResponsesCall(messages: Message[], options: CallOptio
   if (incompleteReason) throw new ResponsesIncompleteError(incompleteReason);
   if (!completed && (out || toolAcc.size)) throw new ResponsesIncompleteError("missing_terminal_event");
   // Prefer a native tool call (re-serialized to canonical JSON) over any stray text.
-  const envelope = serializeAccumulatedToolCalls(toolAcc);
+  const envelope = serializeAccumulatedToolCalls(toolAcc, out);
   if (envelope) return envelope;
   if (!out) throw emptyCompletionError(incompleteReason);
   return out;
@@ -367,6 +401,7 @@ export async function* codexResponsesStream(
   if (!response.ok) throw await providerHttpError("OpenAI", response, "(stream)");
   if (!response.body) return;
   let yieldedAny = false;
+  let streamedText = "";
   let incompleteReason: string | undefined;
   let completed = false;
   const toolAcc = new Map<number, { name: string; args: string }>();
@@ -376,6 +411,7 @@ export async function* codexResponsesStream(
     if (ev.reasoningItem) options.onReasoningArtifact?.({ provider: "openai", model: options.model, itemId: ev.reasoningItem.id, encrypted: ev.reasoningItem.encrypted });
     if (ev.delta) {
       yieldedAny = true;
+      streamedText += ev.delta;
       yield ev.delta;
     }
     accumulateResponsesToolCall(toolAcc, ev);
@@ -388,7 +424,7 @@ export async function* codexResponsesStream(
   if (incompleteReason) throw new ResponsesIncompleteError(incompleteReason);
   if (!completed && (yieldedAny || toolAcc.size)) throw new ResponsesIncompleteError("missing_terminal_event");
   // Native tool calls have no output_text deltas — yield the re-serialized envelope once.
-  const envelope = serializeAccumulatedToolCalls(toolAcc);
+  const envelope = serializeAccumulatedToolCalls(toolAcc, streamedText);
   if (envelope) { yieldedAny = true; yield envelope; }
   if (!yieldedAny) throw emptyCompletionError(incompleteReason);
 }

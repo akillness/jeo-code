@@ -27,6 +27,7 @@ export type GuardState =
   | "done_unverified" // mutated files, no verification signal → pushback on done
   | "done_stale_verification" // verified, then mutated again → re-verify before done
   | "done_hook_failing" // post-turn hook still failing → pushback on done
+  | "done_empty_summary" // done called with empty reason → request summary before finishing
   | "done_ok"; // done accepted — the turn is finished
 
 /**
@@ -48,6 +49,8 @@ export const GUARD_LIMITS = Object.freeze({
   MAX_FAILURES: 5,
   /** Rejected completion attempts that may request a correction before stopping incomplete. */
   MAX_DONE_CORRECTIONS: 3,
+  /** Empty-summary `done` bounces allowed before falling back to a no-tools wrap-up call. */
+  MAX_EMPTY_DONE_CORRECTIONS: 2,
   /** Same, when the only mutation evidence is a shell/computer snapshot bracket (no built-in mutator
    *  succeeded). An unrelated process writing in the cwd looks identical to the command's own writes, so
    *  one correction states the paths and asks for verification; a second full-history retry only burns tokens. */
@@ -1320,7 +1323,7 @@ export function formatSuggestedCommandsHint(
       : "";
     return `(e.g. ${list}${scratchNote})`;
   }
-  return "that verifies your changes (or remove temporary scratch files created this turn if no workspace change was intended)";
+  return "(or remove temporary scratch files created this turn if no workspace change was intended)";
 }
 
 /** Verdict from {@link classifyDoneGate}: whether to bounce `done`, and the message. */

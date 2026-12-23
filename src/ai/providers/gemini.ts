@@ -383,6 +383,7 @@ async function* ccaTurn(messages: Message[], options: CallOptions, credential: C
   if (geminiThinkingActive(options)) options.onReasoningStart?.();
   let lastUsage: GeminiChunk["usageMetadata"];
   let yieldedAny = false;
+  let streamedText = "";
   let lastEmptyReason: string | undefined;
   let terminal = false;
   const fnCalls: { tool: string; arguments: Record<string, unknown> }[] = [];
@@ -403,6 +404,7 @@ async function* ccaTurn(messages: Message[], options: CallOptions, credential: C
     const delta = textOf(inner);
     if (delta) {
       yieldedAny = true;
+      streamedText += delta;
       yield delta;
     }
     lastEmptyReason = blockedReason(inner) ?? lastEmptyReason;
@@ -412,7 +414,7 @@ async function* ccaTurn(messages: Message[], options: CallOptions, credential: C
   }
   if (lastEmptyReason && (yieldedAny || fnCalls.length)) throw new Error(`Gemini (Cloud Code Assist) response incomplete (${lastEmptyReason.replace(" before any text", "")}).`);
   if (!terminal && (yieldedAny || fnCalls.length)) throw new Error("Gemini (Cloud Code Assist) response incomplete (missing finishReason).");
-  const envelope = serializeToolCalls(fnCalls);
+  const envelope = serializeToolCalls(fnCalls, streamedText);
   if (envelope) { yieldedAny = true; yield envelope; }
   if (!yieldedAny) {
     throw new Error(`Gemini (Cloud Code Assist) returned no content${lastEmptyReason ? ` (${lastEmptyReason})` : ""}.`);
@@ -444,9 +446,9 @@ export const geminiAdapter: ProviderAdapter = {
       const hasContent = !!textOf(result) || geminiFunctionCallsOf(result).length > 0;
       throw new Error(hasContent ? `Gemini response incomplete (${reason.replace(" before any text", "")}).` : `Gemini returned no content (${reason}).`);
     }
-    const envelope = serializeToolCalls(geminiFunctionCallsOf(result));
-    if (envelope) return envelope;
     const text = textOf(result);
+    const envelope = serializeToolCalls(geminiFunctionCallsOf(result), text);
+    if (envelope) return envelope;
     return text;
   },
   async *stream(messages, options, credential) {
@@ -463,6 +465,7 @@ export const geminiAdapter: ProviderAdapter = {
     let lastEmptyReason: string | undefined;
     let terminal = false;
     let receivedText = false;
+    let streamedText = "";
     const fnCalls: { tool: string; arguments: Record<string, unknown> }[] = [];
     const seenSigs = new Set<string>();
     for await (const data of readSse(response.body, options.onStreamActivity)) {
@@ -479,6 +482,7 @@ export const geminiAdapter: ProviderAdapter = {
       const delta = textOf(chunk);
       if (delta) {
         receivedText = true;
+        streamedText += delta;
         yield delta;
       }
       lastEmptyReason = blockedReason(chunk) ?? lastEmptyReason;
@@ -493,7 +497,7 @@ export const geminiAdapter: ProviderAdapter = {
       throw new Error(`Gemini returned no content (${lastEmptyReason}).`);
     }
     if (!terminal && (receivedText || fnCalls.length)) throw new Error("Gemini response incomplete (missing finishReason).");
-    const envelope = serializeToolCalls(fnCalls);
+    const envelope = serializeToolCalls(fnCalls, streamedText);
     if (envelope) yield envelope;
     if (lastUsage) {
       emitGeminiUsage(lastUsage, options);

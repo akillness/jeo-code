@@ -548,14 +548,15 @@ export const anthropicAdapter: ProviderAdapter = {
         options.onReasoningArtifact?.({ provider: "anthropic", model: servedModel, redacted: c.data });
       }
     }
+    const text = result.content.filter(c => c.type === "text" && typeof c.text === "string").map(c => c.text!).join("");
     // Prefer a native tool call (re-serialized to canonical JSON) over any stray text.
     const toolCall = serializeToolCalls(
       result.content
         .filter(c => c.type === "tool_use" && typeof c.name === "string")
         .map(c => ({ tool: c.name as string, arguments: (c.input ?? {}) as Record<string, unknown> })),
+      text,
     );
     if (toolCall) return toolCall;
-    const text = result.content.find(c => c.type === "text")?.text ?? "";
     if (!text) throw emptyCompletionError(result.stop_reason, result.stop_details?.category);
     return text;
   },
@@ -565,6 +566,7 @@ export const anthropicAdapter: ProviderAdapter = {
     let cachedInput: number | undefined;
     let cachedUsage: AnthropicUsage | undefined;
     let yieldedAny = false;
+    let streamedText = "";
     let stopReason: string | undefined;
     let stopCategory: string | undefined;
     let terminal = false;
@@ -615,6 +617,7 @@ export const anthropicAdapter: ProviderAdapter = {
         // has nothing accumulated yet, so this branch is rarely reached with state to drop.
         toolBlocks.clear();
         thinkBlocks.clear();
+        streamedText = "";
         if (evt.content_block.to?.model) servedModel = evt.content_block.to.model;
       } else if (evt.type === "content_block_start" && evt.content_block?.type === "thinking" && typeof evt.index === "number") {
         thinkBlocks.set(evt.index, { text: "" });
@@ -630,6 +633,7 @@ export const anthropicAdapter: ProviderAdapter = {
         if (b) b.args += evt.delta.partial_json ?? "";
       } else if (evt.type === "content_block_delta" && evt.delta?.type === "text_delta" && evt.delta.text) {
         yieldedAny = true;
+        streamedText += evt.delta.text;
         yield evt.delta.text;
       } else if (evt.type === "content_block_delta" && evt.delta?.type === "thinking_delta" && evt.delta.thinking) {
         options.onReasoning?.(evt.delta.thinking);
@@ -677,7 +681,7 @@ export const anthropicAdapter: ProviderAdapter = {
         options.onReasoningArtifact?.({ provider: "anthropic", model: servedModel, text: tb.text || undefined, signature: tb.signature });
       }
     }
-    const envelope = serializeAccumulatedToolCalls(toolBlocks);
+    const envelope = serializeAccumulatedToolCalls(toolBlocks, streamedText);
     if (envelope) { yieldedAny = true; yield envelope; }
     if (!yieldedAny) throw emptyCompletionError(stopReason, stopCategory);
   },

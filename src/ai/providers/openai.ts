@@ -67,7 +67,7 @@ export function openaiRequest(messages: Message[], options: CallOptions, credent
   // default truncates them at finish_reason=length with an EMPTY content. There's no
   // per-token cost locally, so give them real headroom to both think and answer.
   const isLocalEndpoint = Boolean(options.baseUrl || (process.env.OPENAI_BASE_URL && !/\bapi\.openai\.com\b/.test(process.env.OPENAI_BASE_URL)));
-  const defaultMaxTokens = isLocalEndpoint ? 16000 : 4000;
+  const defaultMaxTokens = isLocalEndpoint ? 16000 : isReasoning ? 32000 : 4000;
   const payload: Record<string, unknown> = {
     model,
     messages: openaiMessages,

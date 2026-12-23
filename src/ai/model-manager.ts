@@ -14,7 +14,7 @@ import "./register-providers"; // side-effect: registers built-in adapters into 
 import type { CallOptions, Message, ProviderAdapter, ProviderName } from "./types";
 import { expandAlias, resolveModelId, effectiveAliasesFor, BUILTIN_ALIASES } from "./model-registry";
 import { findCatalogEntry, type ModelCatalogEntry } from "./model-catalog-compat";
-import { toProviderModel, CODEX_MODELS, KIMI_CODE_MODELS, findCatalogModel, isCodexModel, isKimiCodeModel, findLiveCatalogModel, hasConfirmedCodexCatalog, isLiveProviderModel, setKimiAccountScope, clampThinkingLevel, type ThinkLevel } from "./model-catalog";
+import { toProviderModel, CODEX_MODELS, KIMI_CODE_MODELS, findCatalogModel, catalogMetadata, isCodexModel, isKimiCodeModel, findLiveCatalogModel, hasConfirmedCodexCatalog, isLiveProviderModel, setKimiAccountScope, clampThinkingLevel, type ThinkLevel } from "./model-catalog";
 import { xaiCredential } from "./providers/xai";
 import { allCompatNames, isOpenAICompatProvider } from "./providers/openai-compatible-catalog";
 import { customProviderDef, resolveCustomApiKey } from "./providers/custom-providers";
@@ -161,11 +161,12 @@ export function resolveMaxOutputTokens(
   model?: string,
   level?: ThinkLevel,
 ): number {
-  const meta = model ? findCatalogEntry(expandAlias(model, BUILTIN_ALIASES)) : undefined;
+  const expanded = model ? expandAlias(model, BUILTIN_ALIASES) : undefined;
+  const meta = expanded ? (findCatalogModel(expanded) ?? catalogMetadata(expanded)) : undefined;
   if (!meta) return thinkingMaxTokens(level);
   const envCap = Number(jeoEnv("MAX_OUTPUT_TOKENS"));
   const cap = Number.isFinite(envCap) && envCap > 0 ? envCap : DEFAULT_MAX_OUTPUT_CAP;
-  return Math.min(findCatalogModel(meta.id)?.maxOutputTokens ?? cap, cap);
+  return Math.min(meta.maxOutputTokens ?? cap, cap);
 }
 
 /** Map the session thinking level to a provider reasoning-effort tier.

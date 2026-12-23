@@ -27,6 +27,17 @@ export function isContextOverflowError(err: unknown): boolean {
   return status === 413; // payload-too-large is always an overflow signal
 }
 
+/** Provider-authoritative output-token budget exhaustion signal (`finish_reason=length`,
+ *  `stop_reason=max_tokens`, `max_output_tokens`, `finishReason=MAX_TOKENS`, `done_reason=length`).
+ *  Distinct from context overflow (input too large) — here the OUTPUT hit the token ceiling
+ *  (often because reasoning tokens ate `max_completion_tokens`/`max_tokens`), so the loop can
+ *  reactively raise `maxTokens`, step down `reasoningEffort`, and ask for smaller incremental
+ *  tool calls instead of aborting the turn. */
+export function isOutputBudgetError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /output budget exhausted|finish_reason=length|done_reason=length|stop_reason=max_tokens|finishReason=MAX_TOKENS|\bmax_output_tokens\b/i.test(msg);
+}
+
 function formatDuration(ms: number): string {
   const totalSeconds = Math.ceil(ms / 1000);
   if (totalSeconds < 60) return `${totalSeconds}s`;

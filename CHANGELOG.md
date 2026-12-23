@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.27] - 2026-12-23
+_Prevent and automatically recover from `finish_reason=length` / `max_output_tokens` / `stop_reason=max_tokens` / `MAX_TOKENS` output-budget exhaustion turns._
+
+### Fixed
+- **Live/Family-Inferred Output Token Budgets & Reactive Output-Budget Recovery (`src/ai/model-manager.ts`, `src/ai/providers/openai.ts`, `src/util/provider-error.ts`, `src/agent/loop-guards.ts`, `src/agent/engine.ts`):** Update `resolveMaxOutputTokens` to consult `catalogMetadata` (static catalog + live metadata + family inference) so live/new reasoning models (e.g. `gpt-6-*`, `gpt-5.*`, `o3`/`o4-mini`, `deepseek-v4`, `claude-fable-5-1`) receive their 64k default cap instead of falling back to the small legacy thinking table (8k–32k); raise the fallback `max_completion_tokens` default for cloud OpenAI reasoning calls from `4000` to `32000`; add `isOutputBudgetError` and a bounded `MAX_OUTPUT_BUDGET_RETRIES` (2) reactive recovery ladder in `runAgentLoop` that raises `maxTokens` (within the model's wire ceiling), steps down `reasoningEffort`, and injects a concise/incremental-chunking continuation hint on retry instead of aborting the turn.
+
 ## [1.0.26] - 2026-12-23
 _Enforce routing default-off everywhere (including `ralplan` consensus critic failover, fresh `jeo setup` configs, `jeo status`, and explicit `--route`/`--no-route` launch flags)._
 

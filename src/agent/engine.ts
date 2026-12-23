@@ -28,7 +28,8 @@ import { createJeoxTool, JEOX_TOOL_PROTOCOL_LINE, markJeoxDirty } from "./jeox-t
 import { createJevDecideTool, JEV_DECIDE_TOOL_PROTOCOL_LINE } from "./jev-tools";
 import { isRateLimitError, isTransientStreamDropError, isStreamIdleError, isMidStreamIdleError, isProviderStreamError, isMalformedFunctionCallError, waitAbortable } from "../util/retry";
 import { logOpsEvent } from "../util/ops-log";
-import { isContextOverflowError, isRefusalError, friendlyProviderError } from "../util/provider-error";
+import { isContextOverflowError, isOutputBudgetError, isRefusalError, friendlyProviderError } from "../util/provider-error";
+import { catalogMetadata } from "../ai/model-catalog";
 import { currentSandboxExecution, withSandboxExecution, runPreToolHooks, runPostTurnHooksForBatch } from "./hooks";
 import { truncateToolOutput, formatToolResultBody } from "./tool-output";
 export { TOOL_OUTPUT_MAX, READ_OUTPUT_MAX, TOOL_SPILL_THRESHOLD, MAX_TOOL_ARTIFACTS, truncateToolOutput, spillToolResult } from "./tool-output";
@@ -864,14 +865,14 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       const raw = jeoEnv("WRAPUP_TIMEOUT_MS");
       const timeoutMs = raw !== undefined && raw.trim() !== "" ? Number(raw) : 60_000;
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        return invokeCallLlm(msgs, { jsonMode: false, model: opts.model, maxTokens: opts.maxTokens, signal: opts.signal, sessionKey: opts.sessionKey });
+        return invokeCallLlm(msgs, { jsonMode: false, model: opts.model, maxTokens: effectiveMaxTokens, signal: opts.signal, sessionKey: opts.sessionKey });
       }
       const ctrl = new AbortController();
       const sig = composeAbortSignal(opts.signal, ctrl.signal);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
-          invokeCallLlm(msgs, { jsonMode: false, model: opts.model, maxTokens: opts.maxTokens, signal: sig, sessionKey: opts.sessionKey }),
+          invokeCallLlm(msgs, { jsonMode: false, model: opts.model, maxTokens: effectiveMaxTokens, signal: sig, sessionKey: opts.sessionKey }),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
               const err = new Error(`wrap-up call timed out after ${timeoutMs}ms`);
@@ -1238,6 +1239,34 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   // Round-6 #4: ONE reactive recovery when the PROVIDER reports context overflow
   // (authoritative where the local estimate drifted — images, tokenizer mismatch).
   let contextOverflowRetryUsed = false;
+  // Reactive output-budget exhaustion recovery (`finish_reason=length` / `stop_reason=max_tokens` /
+  // `max_output_tokens` / `finishReason=MAX_TOKENS` / `done_reason=length`): raise `maxTokens`
+  // (up to the model's wire ceiling), step down `reasoningEffort` for the retried step, and ask
+  // for smaller incremental tool calls when already at the model ceiling so a deep-thinking or
+  // oversized step recovers automatically instead of aborting the turn.
+  let effectiveMaxTokens = opts.maxTokens;
+  let stepReasoningEffort = opts.reasoningEffort;
+  let outputBudgetRetries = 0;
+  let outputBudgetHintInjected = false;
+  const lowerReasoningEffort = (
+    effort: import("../ai/types").CallOptions["reasoningEffort"],
+  ): import("../ai/types").CallOptions["reasoningEffort"] => {
+    switch (effort) {
+      case "max": return "high";
+      case "xhigh": return "medium";
+      case "high": return "medium";
+      case "medium": return "low";
+      case "low": return "none";
+      default: return effort;
+    }
+  };
+  const raisedMaxTokensFor = (currentMax: number | undefined): number | undefined => {
+    const metaMax = opts.model ? catalogMetadata(opts.model)?.maxOutputTokens : undefined;
+    const hardCeiling = metaMax ?? 128_000;
+    const base = currentMax ?? 16_000;
+    const target = Math.min(hardCeiling, Math.max(base * 2, 64_000));
+    return target > (currentMax ?? 0) ? target : undefined;
+  };
   // Refusal recovery: a safety refusal (HTTP 200, no content) on routine coding
   // work is usually a transient false-positive. The first rungs MUTATE the context
   // (plain resend → context reset + re-grounding note → guidance strip); after the
@@ -1443,8 +1472,8 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
               // wrap-up call below.
               tools: turnToolSchemas,
               model: opts.model,
-              maxTokens: opts.maxTokens,
-              reasoningEffort: opts.reasoningEffort,
+              maxTokens: effectiveMaxTokens,
+              reasoningEffort: stepReasoningEffort,
               signal: stepSignal,
               sessionKey: opts.sessionKey,
               onUsage: u => { const inputTokens = u.inputTokens ?? 0, outputTokens = u.outputTokens ?? 0; acc.inputTokens += inputTokens; acc.outputTokens += outputTokens; lastCallUsage = { inputTokens, outputTokens }; sawUsage = true; },
@@ -1470,8 +1499,44 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
               },
             });
       disarmStallAbort(); // call settled successfully — the stall interrupt no longer applies
+      outputBudgetRetries = 0;
+      outputBudgetHintInjected = false;
+      stepReasoningEffort = opts.reasoningEffort;
     } catch (err) {
       disarmStallAbort(); // clear before classifying: a fired stall-abort must not linger past this call
+      // Reactive output-budget recovery (`finish_reason=length`, `max_output_tokens`, `MAX_TOKENS`, `stop_reason=max_tokens`):
+      // raise maxTokens up to the model ceiling, step down reasoningEffort so thinking doesn't starve
+      // visible output, and if already at ceiling (or on retry #2) ask for smaller incremental calls.
+      if (isOutputBudgetError(err) && outputBudgetRetries < GUARD_LIMITS.MAX_OUTPUT_BUDGET_RETRIES) {
+        outputBudgetRetries++;
+        const nextMax = raisedMaxTokensFor(effectiveMaxTokens);
+        const nextEffort = lowerReasoningEffort(stepReasoningEffort);
+        const actions: string[] = [];
+        if (nextMax !== undefined) {
+          effectiveMaxTokens = nextMax;
+          actions.push(`raised maxTokens to ${nextMax}`);
+        }
+        if (nextEffort !== stepReasoningEffort) {
+          stepReasoningEffort = nextEffort;
+          actions.push(nextEffort === "none" ? "disabled reasoning effort" : `lowered reasoning effort to ${nextEffort}`);
+        }
+        const needChunkHint = (actions.length === 0 || outputBudgetRetries >= 2) && !outputBudgetHintInjected;
+        if (needChunkHint) {
+          outputBudgetHintInjected = true;
+          history.push({
+            role: "user",
+            content:
+              "(continuation) Your previous response hit the model's output token limit and was truncated before finishing. " +
+              "Keep your reasoning brief and break large edits or responses into smaller incremental JSON tool calls " +
+              '(or call {"tool":"done","arguments":{"reason":"<concise summary>"}} if the task is complete).',
+          });
+          actions.push("requested concise/incremental output");
+        }
+        ev.onNotice?.(
+          `output budget exhausted — ${actions.join(", ")}, retrying (${outputBudgetRetries}/${GUARD_LIMITS.MAX_OUTPUT_BUDGET_RETRIES})`,
+        );
+        continue; // free retry: the step counter is unchanged
+      }
       // Reactive context recovery: trim older tool results in place and retry the
       // SAME step once. The provider's overflow signal beats the local estimate;
       // a second overflow (or nothing left to trim) surfaces the friendly error.

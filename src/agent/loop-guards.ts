@@ -74,6 +74,8 @@ export const GUARD_LIMITS = Object.freeze({
    *  so a bounded retry (not unbounded backoff) is correct — a persistent failure past
    *  this many attempts is a real outage worth surfacing, not spinning on forever. */
   MAX_TRANSIENT_NETWORK_RETRIES: 5,
+  /** Reactive output-budget exhaustion retries per step (raise maxTokens / lower reasoning effort / chunk). */
+  MAX_OUTPUT_BUDGET_RETRIES: 2,
   /** First transient-network retry wait (ms); doubles per attempt. */
   TRANSIENT_NETWORK_BACKOFF_BASE_MS: 1_000,
   /** Ceiling on the transient-network retry wait (ms). */

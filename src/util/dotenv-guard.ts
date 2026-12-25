@@ -116,30 +116,60 @@ const SAFE_DEFAULT_PATH =
 
 function isInsideDir(candidate: string, baseDir: string): boolean {
   const rel = path.relative(baseDir, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function findEnclosingRepoRoot(cwd: string): string {
+  let cur = path.resolve(cwd);
+  for (let depth = 0; depth < 64; depth++) {
+    try {
+      if (fsSync.existsSync(path.join(cur, ".git"))) return cur;
+    } catch {
+      /* ignore unreadable ancestor */
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.resolve(cwd);
+}
+
+function isDotEnvAssigned(contents: readonly string[], key: string): boolean {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `(?:^|[\\r\\n])[\\uFEFF \\t]*(?:export[ \\t]+)?["'\\x60]?${escaped}["'\\x60]?[ \\t]*(?:[:=]|[\\r\\n]+[ \\t]*[:=])`,
+  );
+  return contents.some(c => re.test(c));
+}
+
+function resolveDirPair(dir: string): [string, string] {
+  const abs = path.resolve(dir);
+  let real = abs;
+  try {
+    real = fsSync.realpathSync(abs);
+  } catch {
+    /* keep abs */
+  }
+  return [abs, real];
 }
 
 export function sanitizePathEnv(rawPath: string | undefined, cwd: string): string {
-  const cwdAbs = path.resolve(cwd);
-  let cwdReal = cwdAbs;
-  try {
-    cwdReal = fsSync.realpathSync(cwdAbs);
-  } catch {
-    /* keep cwdAbs */
-  }
+  const [cwdAbs, cwdReal] = resolveDirPair(cwd);
+  const [repoAbs, repoReal] = resolveDirPair(findEnclosingRepoRoot(cwd));
+  const realUserHome = (() => {
+    try {
+      return path.resolve(os.userInfo().homedir);
+    } catch {
+      return "";
+    }
+  })();
+  const excludeRoots = [cwdAbs, cwdReal, repoAbs, repoReal].filter(r => r && r !== realUserHome);
   const kept: string[] = [];
   for (const rawEntry of (rawPath ?? "").split(path.delimiter)) {
     const trimmed = rawEntry.trim();
     if (!trimmed || !path.isAbsolute(trimmed) || /[\r\n]/.test(trimmed)) continue;
-    const entryAbs = path.resolve(trimmed);
-    if (isInsideDir(entryAbs, cwdAbs) || isInsideDir(entryAbs, cwdReal)) continue;
-    let entryReal = entryAbs;
-    try {
-      entryReal = fsSync.realpathSync(entryAbs);
-    } catch {
-      /* ignore non-existent dirs */
-    }
-    if (isInsideDir(entryReal, cwdAbs) || isInsideDir(entryReal, cwdReal)) continue;
+    const [entryAbs, entryReal] = resolveDirPair(trimmed);
+    if (excludeRoots.some(r => isInsideDir(entryAbs, r) || isInsideDir(entryReal, r))) continue;
     kept.push(trimmed);
   }
   return kept.length > 0 ? kept.join(path.delimiter) : SAFE_DEFAULT_PATH;
@@ -268,6 +298,19 @@ export function stripDotEnvTaintedVars(
   }
   if (contents.length === 0 && !unreadable) return [];
 
+  const [cwdAbs, cwdReal] = resolveDirPair(cwd);
+  const [repoAbs, repoReal] = resolveDirPair(findEnclosingRepoRoot(cwd));
+  const realUserHome = (() => {
+    try {
+      return os.userInfo().homedir;
+    } catch {
+      return "";
+    }
+  })();
+  const homeExcludeRoots = [cwdAbs, cwdReal, repoAbs, repoReal].filter(
+    r => r && r !== path.resolve(realUserHome),
+  );
+
   const removed: string[] = [];
   for (const k of Object.keys(env)) {
     const mentionedInDotEnv = WHOLE_IDENT_RE.test(k)
@@ -275,8 +318,10 @@ export function stripDotEnvTaintedVars(
       : contents.some(c => c.includes(k));
     if (mentionedInDotEnv) {
       const val = env[k];
+      const assigned = isDotEnvAssigned(contents, k);
       if (k === "PATH") {
         if (
+          assigned ||
           typeof val !== "string" ||
           val.length === 0 ||
           /[\r\n]/.test(val) ||
@@ -294,49 +339,64 @@ export function stripDotEnvTaintedVars(
         continue;
       }
       if (k === "HOME") {
+        const valAbs = typeof val === "string" && path.isAbsolute(val) ? path.resolve(val) : "";
+        let valReal = valAbs;
+        if (valAbs) {
+          try {
+            valReal = fsSync.realpathSync(valAbs);
+          } catch {
+            /* keep valAbs */
+          }
+        }
+        const homeInRepo =
+          valAbs !== "" &&
+          homeExcludeRoots.some(r => isInsideDir(valAbs, r) || isInsideDir(valReal, r));
         if (
-          typeof val === "string" &&
-          val.length > 0 &&
-          path.isAbsolute(val) &&
-          !/[\r\n]/.test(val) &&
-          !contents.some(c => c.includes(val))
+          assigned ||
+          !valAbs ||
+          /[\r\n]/.test(val!) ||
+          homeInRepo ||
+          contents.some(c => c.includes(val!))
         ) {
+          env.HOME = realUserHome;
+          removed.push(k);
           continue;
         }
-        env.HOME = os.userInfo().homedir;
-        removed.push(k);
         continue;
       }
       if (k === "USER" || k === "LOGNAME") {
         if (
-          typeof val === "string" &&
-          val.length > 0 &&
-          !/[\r\n]/.test(val) &&
-          !contents.some(c => c.includes(val))
+          assigned ||
+          typeof val !== "string" ||
+          val.length === 0 ||
+          /[\r\n]/.test(val) ||
+          contents.some(c => c.includes(val))
         ) {
+          env[k] = os.userInfo().username;
+          removed.push(k);
           continue;
         }
-        env[k] = os.userInfo().username;
-        removed.push(k);
         continue;
       }
       if (k === "PWD") {
         if (
-          typeof val === "string" &&
-          val.length > 0 &&
-          path.isAbsolute(val) &&
-          !/[\r\n]/.test(val) &&
-          !contents.some(c => c.includes(val))
+          assigned ||
+          typeof val !== "string" ||
+          val.length === 0 ||
+          !path.isAbsolute(val) ||
+          /[\r\n]/.test(val) ||
+          contents.some(c => c.includes(val))
         ) {
+          env.PWD = cwdAbs;
+          removed.push(k);
           continue;
         }
-        env.PWD = path.resolve(cwd);
-        removed.push(k);
         continue;
       }
       if (OS_SHELL_PRESERVE_KEYS.has(k)) {
         const needsAbs = process.platform === "win32" && WIN32_PATH_PRESERVE_KEYS.has(k);
         if (
+          !assigned &&
           typeof val === "string" &&
           val.length > 0 &&
           !/[\r\n]/.test(val) &&

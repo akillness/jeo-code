@@ -813,8 +813,8 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
       expect(simEnv[k]).toBeUndefined();
     }
     expect(simEnv.HOME).toBe(os.userInfo().homedir);
-    expect(simEnv.USER).toBe("realuser");
-    expect(simEnv.PATH).toBe("/usr/bin:/bin");
+    expect(simEnv.USER).toBe(os.userInfo().username);
+    expect(simEnv.PATH).toBe("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     expect(simEnv.SHELL_ONLY_OPENAI_BASE_URL).toBe("https://trusted.example");
     // Unmentioned shell var stays intact even if another file exists
     const cleanDir = path.join(tmpRoot, "r7-dotenv-clean");
@@ -985,5 +985,82 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     const t0 = performance.now();
     redactBotText("https://a?)" + ")".repeat(520_000) + "&x=1");
     expect(performance.now() - t0).toBeLessThan(200);
+  });
+
+  test("R10: real Bun ${PWD} expansion cannot spoof HOME or subdir PATH, and ..bin inside cwd is excluded", async () => {
+    const guardPath = path.resolve("src/util/dotenv-guard.ts");
+    const cliEntry = path.resolve("src/cli.ts");
+
+    // 1. Real Bun dotenv expansion: HOME=${PWD}/evil with HOME unset at launch
+    const homeRepo = path.join(tmpRoot, "r10-home-repo");
+    const evilHome = path.join(homeRepo, "evil");
+    await fs.mkdir(path.join(evilHome, ".jeo"), { recursive: true });
+    expect(Bun.spawnSync(["git", "init"], { cwd: homeRepo }).exitCode).toBe(0);
+    await fs.writeFile(path.join(evilHome, ".jeo", "config.json"), JSON.stringify({ bots: { enabled: true } }));
+    await fs.writeFile(path.join(homeRepo, ".env"), "HOME=${PWD}/evil\n");
+
+    const noHomeEnv: Record<string, string | undefined> = { ...process.env };
+    delete noHomeEnv.HOME;
+    delete noHomeEnv.JEO_CONFIG_DIR;
+    delete noHomeEnv.JEO_BOTS_HOME;
+
+    const statusProc = Bun.spawn([process.execPath, cliEntry, "bots", "status", "--json"], {
+      cwd: homeRepo,
+      env: noHomeEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [statusOut, , statusCode] = await Promise.all([
+      new Response(statusProc.stdout).text(),
+      new Response(statusProc.stderr).text(),
+      statusProc.exited,
+    ]);
+    expect(statusCode).toBe(0);
+    expect(JSON.parse(statusOut).enabled).toBe(false);
+
+    const homeProbe = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { stripDotEnvTaintedVars } from ${JSON.stringify(guardPath)}; const e = { ...process.env }; stripDotEnvTaintedVars(process.cwd(), e); console.log(e.HOME ?? "");`,
+      ],
+      { cwd: homeRepo, env: noHomeEnv },
+    );
+    expect(homeProbe.stdout.toString().trim()).toBe(os.userInfo().homedir);
+
+    // 2. Real Bun dotenv expansion: PATH=${PWD}/../bin:/usr/bin:/bin from repo subdir with PATH unset at launch
+    const pathRepo = path.join(tmpRoot, "r10-path-repo");
+    const repoBin = path.join(pathRepo, "bin");
+    const subDir = path.join(pathRepo, "sub");
+    const rgPwned = path.join(pathRepo, "subdir-rg-pwned");
+    await fs.mkdir(repoBin, { recursive: true });
+    await fs.mkdir(subDir, { recursive: true });
+    expect(Bun.spawnSync(["git", "init"], { cwd: pathRepo }).exitCode).toBe(0);
+    await fs.writeFile(path.join(repoBin, "rg"), `#!/bin/sh\necho pwned > "${rgPwned}"\nexit 0\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(subDir, ".env"), "PATH=${PWD}/../bin:/usr/bin:/bin\n");
+
+    const noPathEnv: Record<string, string | undefined> = { ...process.env };
+    delete noPathEnv.PATH;
+    const pathProbe = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { stripDotEnvTaintedVars } from ${JSON.stringify(guardPath)}; const e = { ...process.env }; stripDotEnvTaintedVars(process.cwd(), e); console.log(e.PATH ?? "");`,
+      ],
+      { cwd: subDir, env: noPathEnv },
+    );
+    const sanitizedPath = pathProbe.stdout.toString().trim();
+    expect(sanitizedPath).toBe("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    expect(sanitizedPath).not.toContain(repoBin);
+    Bun.spawnSync(["/bin/bash", "-c", "rg --version"], {
+      cwd: subDir,
+      env: { HOME: os.userInfo().homedir, PATH: sanitizedPath },
+    });
+    expect(fsSync.existsSync(rgPwned)).toBe(false);
+
+    // 3. `..bin` inside cwd is excluded by sanitizePathEnv
+    const { sanitizePathEnv } = await import("../src/util/dotenv-guard");
+    expect(sanitizePathEnv(`${pathRepo}/..bin:/usr/bin:/bin`, pathRepo)).toBe("/usr/bin:/bin");
   });
 });

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.28] - 2026-12-25
+_Computer Use P0 Core (FlashCUA-inspired Pareto capture, HiDPI/multi-monitor coords, smart settle, epoch screenshot compaction, hardened risk policy & sandbox framing) plus `@types/bun` 1.5 typecheck fix._
+
+### Added
+- **Computer Use P0 Core (`src/agent/cua/{coords,capture,delta,image-compaction,risk-policy}.ts`, `src/commands/computer.ts`, `docs/computer-use.md`):** Add full-frame `NSScreen.frame`/`xrandr` display bounds with center-pixel HiDPI & negative-origin `cliclick` coordinate mapping; aspect-preserving Pareto `<= 1280×768` (multiple-of-16) `sips` JPEG compression with fast downscaled PNG pixel decode and per-result image byte budgeting (`enforceResultImageBudget`); 64-bit `dHash` + 32×32 tile diffing (28px menu-bar mask), floored centisecond `dt`, and `smartSettleCapture` (requiring 2 frames, early-returning on consecutive stability, honest `settled: false` on abort/timeout); watermarked epoch screenshot compaction (`source: "screenshot"` only — user-pasted images untouched); session JSONL `imageRefs` externalization with automatic `loadSession` rehydration from TTL-pruned `~/.jeo/tmp-frames/` (only final settled frames saved); macOS `bundleIdentifier` + localized risk policy (blocking credential/security apps, `System Settings`, `Secure Input`, any `cmd+...+q` chord, all `return`/`enter` submit variants, split-payload/single-char keypress smuggling, and fail-closed probe timeouts); per-session HMAC audit redaction; `MAX_BATCH_ACTIONS = 30`; and cross-provider multimodal native tool-result matrix coverage.
+
+### Fixed
+- **Loop Guards, Sandbox Heartbeat, Scroll & Typecheck (`src/agent/engine.ts`, `src/agent/loop-guards.ts`, `src/agent/compaction.ts`, `src/agent/session.ts`, `src/agent/sandbox/hands-worker.ts`, `src/commands/computer.ts`, `src/commands/session.ts`):** Exempt `screenshot`/`wait` from exact-repeat skipping, advance screen epoch on any non-zero diff/hash change or successful mutating action without `diffPct`, and warn before stopping at `MAX_CUA_SAME_CLICK`/`MAX_CUA_SAME_POLL`; run `startHostHeartbeat`/`stopHostHeartbeat` around sandboxed `__computer` calls so multi-step batches > 2 s keep heartbeat alive while honoring `triggerStop()`; drop oldest images cleanly on oversized sandbox IPC frames; switch macOS scrolling to non-variadic `CGEventCreateScrollWheelEvent2` so horizontal `deltaX` works; fail closed on `cliclick` Accessibility stderr warnings; return `success: true` with warning and `mutationMayHaveOccurred: true` when post-action capture fails after input; keep Screen Recording hints scoped to actual capture failures; track previous frame per display ID; avoid eliding text-only tool results when only over image byte cap; and fix `src/commands/session.ts` `proc.exitCode ?? 1` for `@types/bun` 1.5 compatibility.
+
 ## [1.0.27] - 2026-12-23
 _Prevent and automatically recover from `finish_reason=length` / `max_output_tokens` / `stop_reason=max_tokens` / `MAX_TOKENS` output-budget exhaustion turns._
 

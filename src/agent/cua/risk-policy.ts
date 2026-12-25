@@ -158,6 +158,16 @@ export const DESTRUCTIVE_HOTKEYS: ReadonlySet<string> = new Set([
   ...RAW_DESTRUCTIVE_HOTKEYS.map(k => normalizeChord(k, "linux")),
 ]);
 
+export function isDestructiveChord(chord: string): boolean {
+  if (DESTRUCTIVE_HOTKEYS.has(chord)) return true;
+  // Block ANY chord containing `cmd` whose key is `q` (e.g. cmd+alt+q, cmd+alt+shift+q instant logout).
+  if (chord.endsWith("+q")) {
+    const mods = chord.slice(0, -2).split("+");
+    if (mods.includes("cmd")) return true;
+  }
+  return false;
+}
+
 export function isSubmitChord(chord: string): boolean {
   if (chord === "ctrl+m" || chord === "ctrl+j") return true;
   if (chord.endsWith("++")) return false;
@@ -275,7 +285,7 @@ export class CuaRiskPolicy {
 
     if (action.action === "keypress" && typeof action.key === "string") {
       const chord = normalizeChord(action.key, platform);
-      if (DESTRUCTIVE_HOTKEYS.has(chord)) {
+      if (isDestructiveChord(chord)) {
         return {
           allowed: false,
           tier: 2,

@@ -11,6 +11,7 @@ import {
   encodePngRgba,
   enforceResultImageBudget,
   saveExternalFrame,
+  tmpFramesDir,
 } from "../../src/agent/cua/capture";
 import { smartSettleCapture } from "../../src/agent/cua/delta";
 import { compactScreenshotHistory, historyImageBytes } from "../../src/agent/cua/image-compaction";
@@ -621,5 +622,143 @@ describe("Phase 1b regression fixes (H1-H6, M1-M7, L2-L7)", () => {
     const res = await executeComputerAction({ action: "batch", actions }, { cwd, secureInputEnabled: false });
     expect(res.success).toBe(false);
     expect(res.error).toContain(`maximum allowed length of ${MAX_BATCH_ACTIONS}`);
+  });
+
+  test("N1: smartSettleCapture returns early on 2 matching static frames and bounds slow animating polls by maxSettleMs", async () => {
+    const pxA = { width: 64, height: 64, rgba: new Uint8Array(64 * 64 * 4).fill(10) };
+    const pxB = { width: 64, height: 64, rgba: new Uint8Array(64 * 64 * 4).fill(200) };
+
+    // Static unchanged screen: 2 matching frames return early with settled: true even though diff vs prevFrame is 0%.
+    const staticRes = await smartSettleCapture(
+      async () => ({ pixels: pxA }),
+      { prevFrame: pxA, settleMs: 0, maxSettleMs: 800, pollIntervalMs: 10 },
+    );
+    expect(staticRes.polls).toBe(2);
+    expect(staticRes.settled).toBe(true);
+    expect(staticRes.diffPct).toBe(0);
+
+    // Continuously animating slow capture: takes exactly 2 frames, stops once elapsed >= maxSettleMs, returns settled: false.
+    let animIdx = 0;
+    const animRes = await smartSettleCapture(
+      async () => {
+        await Bun.sleep(50);
+        return { pixels: animIdx++ % 2 === 0 ? pxA : pxB };
+      },
+      { prevFrame: pxA, settleMs: 0, maxSettleMs: 80, pollIntervalMs: 10 },
+    );
+    expect(animRes.polls).toBe(2);
+    expect(animRes.settled).toBe(false);
+  });
+
+  test("N2: mutating computer action with no diffPct/hash (captureAfter: false) still advances screen epoch", async () => {
+    const cwd = await mkTemp("jeo-n2-epoch-");
+    let clicks = 0;
+    const history: Message[] = [{ role: "user", content: "click 5x with captureAfter:false" }];
+    scriptedReplies = [
+      ...Array.from({ length: 5 }, () => JSON.stringify({ tool: "computer", arguments: { action: "click", x: 10, y: 20, captureAfter: false } })),
+      JSON.stringify({ tool: "done", arguments: { reason: "done" } }),
+    ];
+    const res = await runAgentLoop(history, {
+      cwd,
+      maxSteps: 10,
+      tools: {
+        computer: async () => {
+          clicks++;
+          return { success: true, output: `Clicked ${clicks}` };
+        },
+      },
+    });
+    expect(res.done).toBe(true);
+    expect(clicks).toBe(5);
+    expect(history.some(m => m.content.includes("result has not changed"))).toBe(false);
+  });
+
+  test("N3: blocks ANY cmd+...+q chord (including cmd+alt+shift+q and cmd+alt+q) while allowing non-cmd q chords", () => {
+    const policy = new CuaRiskPolicy();
+    for (const key of ["cmd+alt+shift+q", "cmd+alt+q", "super+option+shift+q", "Command+Option+Control+Q"]) {
+      expect(policy.evaluate({ action: "keypress", key }, { platform: "darwin" }).allowed).toBe(false);
+    }
+    expect(policy.evaluate({ action: "keypress", key: "shift+q" }, { platform: "darwin" }).allowed).toBe(true);
+    expect(policy.evaluate({ action: "keypress", key: "ctrl+q" }, { platform: "darwin" }).allowed).toBe(true);
+  });
+
+  test("N4: post-action settle captures save only the final settled frame to tmpFramesDir", async () => {
+    const cwd = await mkTemp("jeo-n4-frames-");
+    const prevCfg = process.env.JEO_CONFIG_DIR;
+    process.env.JEO_CONFIG_DIR = cwd;
+    const png1 = makeSolidPng(128, 128, [10, 10, 10]);
+    const png2 = makeSolidPng(128, 128, [200, 10, 10]);
+    const png3 = makeSolidPng(128, 128, [10, 200, 10]);
+    const seq = [png1, png2, png3, png3];
+    let capIdx = 0;
+    const origSpawn = Bun.spawn;
+    Bun.spawn = ((argv: string[]) => {
+      if (argv[0] === "screencapture" || argv[0] === "scrot") {
+        const outFile = argv.at(-1)!;
+        const buf = seq[Math.min(capIdx++, seq.length - 1)]!;
+        require("node:fs").writeFileSync(outFile, buf);
+      }
+      return {
+        exited: Promise.resolve(0),
+        exitCode: 0,
+        stdout: new ReadableStream({ start(c) { c.close(); } }),
+        stderr: new ReadableStream({ start(c) { c.close(); } }),
+      };
+    }) as any;
+    try {
+      computerSupervisor.startHostHeartbeat(500);
+      const res = await executeComputerAction(
+        { action: "click", x: 10, y: 20, captureAfter: true, settleMs: 0, maxSettleMs: 500 },
+        { cwd, secureInputEnabled: false },
+      );
+      expect(res.success).toBe(true);
+      expect(capIdx).toBeGreaterThanOrEqual(2);
+      expect(res.images?.[0]?.ref).toBeDefined();
+      const savedFiles = await fs.readdir(tmpFramesDir({ JEO_CONFIG_DIR: cwd }));
+      expect(savedFiles).toEqual([res.images![0]!.ref!]);
+    } finally {
+      Bun.spawn = origSpawn;
+      if (prevCfg === undefined) delete process.env.JEO_CONFIG_DIR;
+      else process.env.JEO_CONFIG_DIR = prevCfg;
+    }
+  });
+
+  test("N6: Screen Recording hint is omitted on abort and invalid display errors", async () => {
+    if (process.platform !== "darwin") return;
+    const cwd = await mkTemp("jeo-n6-hint-");
+    const origSpawn = Bun.spawn;
+    Bun.spawn = (() => ({
+      exited: Promise.resolve(1),
+      exitCode: 1,
+      stdout: new ReadableStream({ start(c) { c.close(); } }),
+      stderr: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode("Invalid display specified. Only 1 display available."));
+          c.close();
+        },
+      }),
+    })) as any;
+    try {
+      const invalidDisp = await executeComputerAction({ action: "screenshot", display: 9 }, { cwd });
+      expect(invalidDisp.success).toBe(false);
+      expect(invalidDisp.error).not.toContain("Screen Recording");
+
+      const ctrl = new AbortController();
+      Bun.spawn = (() => {
+        ctrl.abort();
+        return {
+          exited: Promise.resolve(1),
+          exitCode: 1,
+          kill: () => {},
+          stdout: new ReadableStream({ start(c) { c.close(); } }),
+          stderr: new ReadableStream({ start(c) { c.close(); } }),
+        };
+      }) as any;
+      const aborted = await executeComputerAction({ action: "screenshot" }, { cwd, signal: ctrl.signal });
+      expect(aborted.success).toBe(false);
+      expect(aborted.error).not.toContain("Screen Recording");
+    } finally {
+      Bun.spawn = origSpawn;
+    }
   });
 });

@@ -224,11 +224,7 @@ export async function smartSettleCapture<T extends { pixels?: FramePixels }>(
   const stableThresholdPct = opts?.stableThresholdPct ?? 0.5;
   const sleepFn = opts?.sleep ?? abortableSleep;
   const start = Date.now();
-  let waitedMs = 0;
-  // Cap total wall clock generously so slow Retina captures (~1-1.7s each) can still
-  // take >= 2 frames to verify stability without hanging indefinitely.
-  const maxWallMs = Math.max(maxSettleMs * 4, 6_000);
-  const maxPolls = Math.max(2, Math.ceil(Math.max(0, maxSettleMs - settleMs) / pollIntervalMs) + 1);
+  const maxPolls = Math.max(2, Math.ceil(Math.max(0, maxSettleMs - settleMs) / pollIntervalMs) + 2);
 
   if (settleMs > 0) {
     const ok = await sleepFn(settleMs, opts?.signal);
@@ -242,7 +238,6 @@ export async function smartSettleCapture<T extends { pixels?: FramePixels }>(
         settled: false,
       };
     }
-    waitedMs += settleMs;
   }
 
   let current = await captureFn();
@@ -272,11 +267,10 @@ export async function smartSettleCapture<T extends { pixels?: FramePixels }>(
     };
   }
 
-  let sawChange = !opts?.prevFrame || delta.diffPct >= changeThresholdPct;
-
-  while ((polls < 2 || waitedMs < maxSettleMs) && polls < maxPolls && Date.now() - start < maxWallMs && !opts?.signal?.aborted) {
-    const remainingWait = Math.max(0, maxSettleMs - waitedMs);
-    const sleepMs = remainingWait > 0 ? Math.min(pollIntervalMs, remainingWait) : 0;
+  while ((polls < 2 || Date.now() - start < maxSettleMs) && polls < maxPolls && !opts?.signal?.aborted) {
+    const remaining = maxSettleMs - (Date.now() - start);
+    if (polls >= 2 && remaining <= 0) break;
+    const sleepMs = Math.min(pollIntervalMs, Math.max(0, remaining));
     if (sleepMs > 0) {
       const ok = await sleepFn(sleepMs, opts?.signal);
       if (!ok || opts?.signal?.aborted) {
@@ -289,7 +283,6 @@ export async function smartSettleCapture<T extends { pixels?: FramePixels }>(
           settled: false,
         };
       }
-      waitedMs += sleepMs;
     }
     const next = await captureFn();
     polls++;
@@ -311,8 +304,8 @@ export async function smartSettleCapture<T extends { pixels?: FramePixels }>(
     const totalDelta = computeTileDiff(opts?.prevFrame, next.pixels);
     current = next;
     delta = totalDelta;
-    if (totalDelta.diffPct >= changeThresholdPct) sawChange = true;
-    if (polls >= 2 && sawChange && stepDelta.diffPct <= stableThresholdPct) {
+    // Return early once two consecutive frames agree (even if nothing changed vs prevFrame).
+    if (stepDelta.diffPct <= stableThresholdPct) {
       return {
         frame: current,
         diffPct: delta.diffPct,
@@ -322,7 +315,6 @@ export async function smartSettleCapture<T extends { pixels?: FramePixels }>(
         settled: true,
       };
     }
-    if (waitedMs >= maxSettleMs && polls >= 2) break;
   }
 
   return {

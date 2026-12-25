@@ -2367,7 +2367,16 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
                 cuaDiffPct = cuaRes.diffPct;
                 cuaHash = cuaRes.hash;
                 cuaDtMs = cuaRes.dtMs;
-                if ((cuaRes.diffPct !== undefined && cuaRes.diffPct > 0) || (Boolean(cuaRes.hash) && cuaRes.hash !== lastScreenHash)) {
+                const mutatedWithoutDiff =
+                  res.success &&
+                  cuaRes.diffPct === undefined &&
+                  !cuaRes.hash &&
+                  computerActionMayAffectState(args);
+                if (
+                  (cuaRes.diffPct !== undefined && cuaRes.diffPct > 0) ||
+                  (Boolean(cuaRes.hash) && cuaRes.hash !== lastScreenHash) ||
+                  mutatedWithoutDiff
+                ) {
                   lastScreenEpoch++;
                 }
                 if (cuaRes.hash) lastScreenHash = cuaRes.hash;

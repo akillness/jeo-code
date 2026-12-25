@@ -401,6 +401,7 @@ interface CaptureRawResult {
   success: boolean;
   error?: string;
   image?: ImageAttachment;
+  encodedBytes?: Buffer;
   pixels?: FramePixels;
   diffPct?: number;
   hash?: string;
@@ -411,7 +412,7 @@ interface CaptureRawResult {
 
 async function captureScreenOnce(
   display: number | undefined,
-  opts?: { signal?: AbortSignal; timeoutMs?: number; platform?: NodeJS.Platform },
+  opts?: { signal?: AbortSignal; timeoutMs?: number; platform?: NodeJS.Platform; persistExternalFrame?: boolean },
 ): Promise<CaptureRawResult> {
   const platform = opts?.platform ?? os.platform();
   const isMac = platform === "darwin";
@@ -439,9 +440,11 @@ async function captureScreenOnce(
   const res = await runCommand(cmd, { signal: opts?.signal, timeoutMs: opts?.timeoutMs });
   if (!res.success) {
     await fs.unlink(screenPath).catch(() => {});
-    const hint = isMac
-      ? " Check macOS System Settings -> Privacy & Security -> Screen Recording permission for the host terminal/app."
-      : "";
+    const isInvalidDisplay = /invalid display/i.test(res.stderr);
+    const hint =
+      isMac && !res.aborted && !res.timedOut && !isInvalidDisplay
+        ? " Check macOS System Settings -> Privacy & Security -> Screen Recording permission for the host terminal/app."
+        : "";
     return { success: false, error: `Failed to capture screenshot: ${res.stderr}${hint}` };
   }
 
@@ -501,11 +504,12 @@ async function captureScreenOnce(
 
     const prevPixels = lastCapturedPixelsByDisplay.get(matchedDisplay.display);
     const delta = encoded.pixels ? computeTileDiff(prevPixels, encoded.pixels) : undefined;
-    const ref = await saveExternalFrame(encoded.bytes, encoded.mediaType);
+    const ref = opts?.persistExternalFrame === false ? undefined : await saveExternalFrame(encoded.bytes, encoded.mediaType);
 
     return {
       success: true,
       isDummy: false,
+      encodedBytes: encoded.bytes,
       pixels: encoded.pixels,
       diffPct: delta?.diffPct,
       hash: delta?.hash,
@@ -536,7 +540,7 @@ async function runPostActionCapture(
   const displayKey = action.display !== undefined ? Math.round(action.display) : displayRegistry.lastActiveDisplay;
   const prevPixels = lastCapturedPixelsByDisplay.get(displayKey);
   const settled = await smartSettleCapture(
-    () => captureScreenOnce(action.display, { signal: opts?.signal, timeoutMs: opts?.timeoutMs }),
+    () => captureScreenOnce(action.display, { signal: opts?.signal, timeoutMs: opts?.timeoutMs, persistExternalFrame: false }),
     {
       prevFrame: prevPixels,
       settleMs: action.settleMs,
@@ -552,9 +556,13 @@ async function runPostActionCapture(
     const storeKey = settled.frame.display?.display ?? displayKey;
     lastCapturedPixelsByDisplay.set(storeKey, settled.frame.pixels);
   }
-  const img = settled.frame.image;
+  let img = settled.frame.image;
   if (settled.frame.isDummy) {
     return { ok: true, image: img, note: "\nScreenshot captured." };
+  }
+  if (!img.ref && settled.frame.encodedBytes) {
+    const savedRef = await saveExternalFrame(settled.frame.encodedBytes, img.mediaType);
+    if (savedRef) img = { ...img, ref: savedRef };
   }
   const metaParts: string[] = [`${img.width}x${img.height}`];
   if (settled.frame.display) metaParts.push(`display=${settled.frame.display.display}`);

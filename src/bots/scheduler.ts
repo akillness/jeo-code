@@ -343,7 +343,9 @@ export interface RunAutomationOptions {
 
 let activeAutomationCount = 0;
 
-export async function runSingleAutomation(opts: RunAutomationOptions & { force?: boolean }): Promise<BotAutomationRunRow | { skipped: string }> {
+export async function runSingleAutomation(
+  opts: RunAutomationOptions & { force?: boolean; matchedDueAt?: Date },
+): Promise<BotAutomationRunRow | { skipped: string }> {
   const auto = opts.automation;
   const leaseKey = `auto:${auto.id}`;
   // Cross-process overlap protection via SQLite lease (M4).
@@ -356,13 +358,13 @@ export async function runSingleAutomation(opts: RunAutomationOptions & { force?:
   const runId = `run-${crypto.randomUUID().slice(0, 10)}`;
   const startedAt = new Date().toISOString();
   try {
-    // Re-read row after acquiring lease so concurrent pause or prior tick completion is respected (R8).
+    // Re-read row after acquiring lease; check against matchedDueAt so catch-up runs are not dropped (R8/N5).
     const fresh = withBotsDb(opts.botsHome, db =>
       db.query<BotAutomationRow, [string]>("SELECT * FROM bot_automations WHERE id = ?").get(auto.id),
     );
     if (!fresh) return { skipped: "automation_not_found" };
     if (!opts.force && !fresh.enabled) return { skipped: "automation_paused" };
-    if (!opts.force && !isAutomationDue(fresh, new Date())) return { skipped: "not_due" };
+    if (!opts.force && !isAutomationDue(fresh, opts.matchedDueAt ?? new Date())) return { skipped: "not_due" };
 
     const preflight = await checkAutomationPreflight({
       cfg: opts.cfg,
@@ -506,6 +508,7 @@ export async function runSchedulerTick(opts: {
   cfg: Config;
   now?: Date;
   lastTickMs?: number;
+  pendingDue?: Map<string, Date>;
   env?: Record<string, string | undefined>;
   executor?: RunBotAskOptions["executor"];
   deliver?: RunAutomationOptions["deliver"];
@@ -520,19 +523,45 @@ export async function runSchedulerTick(opts: {
       checkDates.unshift(new Date(t));
     }
   }
-  const due = listAutomations(opts.botsHome).filter(a => checkDates.some(d => isAutomationDue(a, d)));
+  // Match oldest-last-run jobs first; include pendingDue entries skipped on a full previous tick (N5).
+  const matched: Array<{ auto: BotAutomationRow; dueAt: Date }> = [];
+  for (const a of listAutomations(opts.botsHome)) {
+    const carriedDue = opts.pendingDue?.get(a.id);
+    const dueAt =
+      (carriedDue && isAutomationDue(a, carriedDue) ? carriedDue : undefined) ??
+      checkDates.find(d => isAutomationDue(a, d));
+    if (dueAt) matched.push({ auto: a, dueAt });
+    else opts.pendingDue?.delete(a.id);
+  }
+  matched.sort((x, y) => (x.auto.last_run_at ?? "").localeCompare(y.auto.last_run_at ?? ""));
+
   const maxConc = Math.max(1, opts.cfg.bots?.maxConcurrent ?? DEFAULT_SCHEDULER_MAX_CONCURRENT);
   const availableSlots = Math.max(0, maxConc - activeAutomationCount);
-  if (availableSlots === 0) return { ran: 0, skipped: due.length };
-  const batch = due.slice(0, availableSlots);
+  if (availableSlots === 0) {
+    if (opts.pendingDue) {
+      for (const item of matched) {
+        if (!opts.pendingDue.has(item.auto.id)) opts.pendingDue.set(item.auto.id, item.dueAt);
+      }
+    }
+    return { ran: 0, skipped: matched.length };
+  }
+  const batch = matched.slice(0, availableSlots);
+  const deferred = matched.slice(availableSlots);
+  if (opts.pendingDue) {
+    for (const item of batch) opts.pendingDue.delete(item.auto.id);
+    for (const item of deferred) {
+      if (!opts.pendingDue.has(item.auto.id)) opts.pendingDue.set(item.auto.id, item.dueAt);
+    }
+  }
   let ran = 0;
-  let skipped = due.length - batch.length;
+  let skipped = deferred.length;
   const results = await Promise.all(
-    batch.map(auto =>
+    batch.map(({ auto, dueAt }) =>
       runSingleAutomation({
         botsHome: opts.botsHome,
         cfg: opts.cfg,
         automation: auto,
+        matchedDueAt: dueAt,
         env: opts.env,
         executor: opts.executor,
         deliver: opts.deliver,
@@ -551,6 +580,7 @@ export async function runBotsSchedulerLoop(opts: { botsHome: string; intervalMs?
   let stopping = false;
   let lastTickMs = Date.now() - 60_000;
   const inFlight = new Set<Promise<unknown>>();
+  const pendingDue = new Map<string, Date>();
   const onStop = () => {
     stopping = true;
   };
@@ -569,7 +599,7 @@ export async function runBotsSchedulerLoop(opts: { botsHome: string; intervalMs?
       const prev = lastTickMs;
       lastTickMs = tickTime.getTime();
       // Non-blocking tick dispatch so one slow automation never stalls cron evaluation (M5).
-      const p = runSchedulerTick({ botsHome: opts.botsHome, cfg, now: tickTime, lastTickMs: prev })
+      const p = runSchedulerTick({ botsHome: opts.botsHome, cfg, now: tickTime, lastTickMs: prev, pendingDue })
         .catch(err => {
           console.error(`[bots-scheduler] tick error: ${err instanceof Error ? err.message : String(err)}`);
         })

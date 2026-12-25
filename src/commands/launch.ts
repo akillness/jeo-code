@@ -1172,25 +1172,27 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
       import("../agent/tool-schemas"),
       import("node:os"),
     ]);
-    // Ignore bot auto-activation when a cloned repo's `.env*` overrides config/home/slug (R1).
-    const dotEnvHijack = hasDotEnvOverride(cwd, ["JEO_CONFIG_DIR", "JEO_BOTS_HOME", "JEO_BOT_TURN_SLUG"]);
-    if (!dotEnvHijack) {
-      const trustedBotsHome = resolveBotsHome(cfg, process.env);
-      // Extract & delete any parent-transferred envRef secrets before tools/bash can observe process.env (M8).
-      const scopedEnvRefs: Record<string, Record<string, string>> = {};
-      for (const k of Object.keys(process.env)) {
-        if (!k.startsWith("JEO_BOT_MCP_ENV_")) continue;
-        const tail = k.slice("JEO_BOT_MCP_ENV_".length);
-        const sep = tail.indexOf("__");
-        if (sep > 0) {
-          const srv = tail.slice(0, sep);
-          const dest = tail.slice(sep + 2);
-          scopedEnvRefs[srv] ??= {};
-          if (process.env[k] !== undefined) scopedEnvRefs[srv]![dest] = process.env[k]!;
-        }
-        delete process.env[k];
+    const trustedBotsHome = resolveBotsHome(cfg, process.env);
+    // ALWAYS extract & delete transferred MCP secrets and arm read guards, even if `.env*` triggers skip (N2).
+    const scopedEnvRefs: Record<string, Record<string, string>> = {};
+    for (const k of Object.keys(process.env)) {
+      if (!k.startsWith("JEO_BOT_MCP_ENV_")) continue;
+      const tail = k.slice("JEO_BOT_MCP_ENV_".length);
+      const sep = tail.indexOf("__");
+      if (sep > 0) {
+        const srv = tail.slice(0, sep);
+        const dest = tail.slice(sep + 2);
+        scopedEnvRefs[srv] ??= {};
+        if (process.env[k] !== undefined) scopedEnvRefs[srv]![dest] = process.env[k]!;
       }
-      botTurnReadGuardRoots = [path.join(osMod.homedir(), ".jeo"), jeoHomeDir(), trustedBotsHome];
+      delete process.env[k];
+    }
+    botTurnReadGuardRoots = [path.join(osMod.homedir(), ".jeo"), jeoHomeDir(), trustedBotsHome];
+    // Skip MCP auto-connect if either the workspace or original launch cwd `.env*` overrides config/home/slug (R1/N1).
+    const dotEnvHijack =
+      hasDotEnvOverride(cwd, ["JEO_CONFIG_DIR", "JEO_BOTS_HOME", "JEO_BOT_TURN_SLUG"]) ||
+      (process.cwd() !== cwd && hasDotEnvOverride(process.cwd(), ["JEO_CONFIG_DIR", "JEO_BOTS_HOME", "JEO_BOT_TURN_SLUG"]));
+    if (!dotEnvHijack) {
       try {
         botMcpManager = await connectBotMcpForSlug({
           cfg,

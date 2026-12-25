@@ -14,6 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { jeoHomeDir } from "../agent/notify/paths";
 import { readGlobalConfig, saveConfigPatch, type Config } from "../agent/state";
+import { findDotEnvTaintedKeys } from "../util/dotenv-guard";
 
 export class BotsDisabledError extends Error {
   readonly code = "bots_disabled";
@@ -69,21 +70,8 @@ export function resolveBotsHome(cfg?: Pick<Config, "bots"> | null, env: Record<s
  * bot opt-in gating, config directories, or MCP execution (R1).
  */
 export function hasDotEnvOverride(cwd: string, keys: readonly string[]): boolean {
-  const keySet = new Set(keys);
-  for (const name of [".env", ".env.local", ".env.development", ".env.production"]) {
-    const file = path.join(cwd, name);
-    if (!fsSync.existsSync(file)) continue;
-    try {
-      const content = fsSync.readFileSync(file, "utf8");
-      for (const rawLine of content.split(/\r?\n/)) {
-        const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(rawLine);
-        if (m && keySet.has(m[1]!)) return true;
-      }
-    } catch {
-      /* ignore unreadable file */
-    }
-  }
-  return false;
+  const { taintedKeys, unreadable } = findDotEnvTaintedKeys(cwd, keys, "");
+  return unreadable || taintedKeys.size > 0;
 }
 
 export async function setBotsEnabled(enabled: boolean): Promise<Config> {

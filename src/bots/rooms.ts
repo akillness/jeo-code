@@ -281,13 +281,27 @@ export async function sendRoomMessage(
   const now = new Date().toISOString();
 
   const initialSequence = withBotsDb(botsHome, db => {
-    // Reconcile any orphaned `running` hand-offs whose per-bot lease expired (crash recovery, M4).
+    // Reconcile orphaned `running` hand-offs AND stale `queued` hand-offs past lease TTL (M4/N10).
     const staleRunning = db
       .query<BotRoomHandoffRow, [string]>("SELECT * FROM bot_room_handoffs WHERE room_id = ? AND status = 'running'")
       .all(roomId);
     for (const stale of staleRunning) {
       if (!hasActiveLease(db, `room-bot:${roomId}:${stale.to_bot}`)) {
         db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'stale_lease_reaped', updated_at = ? WHERE id = ?").run(
+          now,
+          stale.id,
+        );
+      }
+    }
+    const staleCutoff = new Date(Date.now() - ROOM_LEASE_TTL_MS).toISOString();
+    const staleQueued = db
+      .query<BotRoomHandoffRow, [string, string]>(
+        "SELECT * FROM bot_room_handoffs WHERE room_id = ? AND status = 'queued' AND created_at < ?",
+      )
+      .all(roomId, staleCutoff);
+    for (const stale of staleQueued) {
+      if (!hasActiveLease(db, `room-bot:${roomId}:${stale.to_bot}`)) {
+        db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'stale_queued_reaped', updated_at = ? WHERE id = ?").run(
           now,
           stale.id,
         );
@@ -348,13 +362,14 @@ export async function sendRoomMessage(
     });
 
     if (!next) break;
+    let activeNext: { kind: "run"; handoff: BotRoomHandoffRow; room: BotRoomRow; leaseKey: string };
     if (next.kind === "busy") {
-      // Retry briefly; if still held by another live process, record terminal dead_mail instead of dropping silently (R9).
-      let acquired = false;
+      // Retry briefly; on success RUN the hand-off instead of continuing past it (N6).
+      let acquiredKey: string | undefined;
       for (let retry = 0; retry < 3; retry++) {
         await new Promise(resolve => setTimeout(resolve, 100));
-        acquired = withBotsDb(botsHome, db => {
-          const lk = `room-bot:${roomId}:${next.handoff.to_bot}`;
+        const lk = `room-bot:${roomId}:${next.handoff.to_bot}`;
+        const got = withBotsDb(botsHome, db => {
           if (!tryAcquireLease(db, lk, ROOM_LEASE_TTL_MS)) return false;
           db.query("UPDATE bot_room_handoffs SET status = 'running', updated_at = ? WHERE id = ?").run(
             new Date().toISOString(),
@@ -362,9 +377,12 @@ export async function sendRoomMessage(
           );
           return true;
         });
-        if (acquired) break;
+        if (got) {
+          acquiredKey = lk;
+          break;
+        }
       }
-      if (!acquired) {
+      if (!acquiredKey) {
         withBotsDb(botsHome, db => {
           db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'bot_busy_lease_held', updated_at = ? WHERE id = ?").run(
             new Date().toISOString(),
@@ -372,15 +390,17 @@ export async function sendRoomMessage(
           );
         });
         deadMail++;
+        continue;
       }
-      continue;
-    }
-    if (next.kind === "cancelled") {
+      activeNext = { kind: "run", handoff: next.handoff, room: next.room, leaseKey: acquiredKey };
+    } else if (next.kind === "cancelled") {
       cancelled++;
       continue;
+    } else {
+      activeNext = next;
     }
 
-    const { handoff, room, leaseKey } = next;
+    const { handoff, room, leaseKey } = activeNext;
     const recentMsgs = withBotsDb(botsHome, db =>
       db
         .query<BotRoomMessageRow, [string, number]>(

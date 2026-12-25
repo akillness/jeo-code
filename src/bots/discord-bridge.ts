@@ -77,10 +77,18 @@ export async function connectBotToFleet(
   }
   clearFleetBindings(botsHome, fleetBotId);
 
-  return updateBot(botsHome, slug, () => ({
+  const updated = await updateBot(botsHome, slug, () => ({
     fleetBotId,
     remoteAllowFullControl: opts.allowFullControl ? true : undefined,
   }));
+  // Record a sentinel binding immediately so missing bot.json still fails closed before first turn (N7).
+  upsertChannelBinding(botsHome, {
+    fleetBotId,
+    channelId: "__connected__",
+    slug: updated.slug,
+    sessionId: null,
+  });
+  return updated;
 }
 
 export async function disconnectBotFromFleet(botsHome: string, slug: string): Promise<BotRecord> {

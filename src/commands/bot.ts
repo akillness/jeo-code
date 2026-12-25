@@ -511,7 +511,7 @@ async function runHeadlessServe(args: string[], opts: BotActionOptions): Promise
           ? path.resolve(expandBotPath(cfgNow.bots.home.trim()))
           : path.join(jeoHomeDir(), "bots");
 
-      let personaSkillsCsv: string | undefined;
+      let personaSkillsAllow: string[] | undefined;
       let personaThinking: string | undefined;
       let dbTurnId: string | undefined;
       if (cfgNow.bots?.enabled === true) {
@@ -553,7 +553,7 @@ async function runHeadlessServe(args: string[], opts: BotActionOptions): Promise
           if (prepared.model) turnModel = prepared.model;
           personaAppendix = prepared.appendix;
           personaToolsCsv = prepared.toolsCsv;
-          personaSkillsCsv = prepared.persona.skillsAllow?.join(",");
+          personaSkillsAllow = prepared.persona.skillsAllow;
           personaThinking = prepared.persona.thinkingLevel;
           personaEnv = prepared.childEnv;
           const askRow = recordBotAsk(botsHomeCandidate, {
@@ -581,24 +581,40 @@ async function runHeadlessServe(args: string[], opts: BotActionOptions): Promise
       }
 
       let sessionId = channelSessions.get(sessionKey);
-      await fs.mkdir(turnSessionDir, { recursive: true, mode: 0o700 });
-      if (!sessionId) {
-        const { createSession } = await import("../agent/session");
-        // Pass explicit directory to createSession instead of mutating process.env.JEO_SESSION_DIR (M2).
-        const created = await createSession(turnCwd, undefined, turnModel, turnSessionDir);
-        sessionId = created.id;
-        channelSessions.set(sessionKey, sessionId);
-        if (linkedSlug && linkedBotsHome) {
-          const { upsertChannelBinding } = await import("../bots/discord-bridge");
-          upsertChannelBinding(linkedBotsHome, {
-            fleetBotId: req.botId,
-            channelId: req.channelId,
-            slug: linkedSlug,
-            sessionId,
+      try {
+        await fs.mkdir(turnSessionDir, { recursive: true, mode: 0o700 });
+        if (!sessionId) {
+          const { createSession } = await import("../agent/session");
+          // Pass explicit directory to createSession instead of mutating process.env.JEO_SESSION_DIR (M2).
+          const created = await createSession(turnCwd, undefined, turnModel, turnSessionDir);
+          sessionId = created.id;
+          channelSessions.set(sessionKey, sessionId);
+          if (linkedSlug && linkedBotsHome) {
+            const { upsertChannelBinding } = await import("../bots/discord-bridge");
+            upsertChannelBinding(linkedBotsHome, {
+              fleetBotId: req.botId,
+              channelId: req.channelId,
+              slug: linkedSlug,
+              sessionId,
+            });
+          }
+        }
+      } catch (err) {
+        // Never leave ask rows stuck in `running` if session setup fails (N8).
+        if (askRowId && linkedBotsHome) {
+          const { updateBotAsk } = await import("../bots/discord-bridge");
+          updateBotAsk(linkedBotsHome, askRowId, {
+            status: ctx.signal.aborted ? "cancelled" : "failed",
+            error: err instanceof Error ? err.message : String(err),
           });
         }
+        throw err;
       }
       if (ctx.signal.aborted) {
+        if (askRowId && linkedBotsHome) {
+          const { updateBotAsk } = await import("../bots/discord-bridge");
+          updateBotAsk(linkedBotsHome, askRowId, { status: "cancelled", error: "Turn aborted before launch." });
+        }
         throw new Error("Turn aborted before launch.");
       }
       const trustedContext = [
@@ -613,6 +629,13 @@ async function runHeadlessServe(args: string[], opts: BotActionOptions): Promise
           : personaToolsCsv === ""
             ? ["--no-tools"]
             : ["--tools", personaToolsCsv];
+      // Empty skillsAllow passes --no-skills instead of enabling all skills or breaking --skills (N9).
+      const skillArgs =
+        personaSkillsAllow === undefined
+          ? []
+          : personaSkillsAllow.length === 0
+            ? ["--no-skills"]
+            : ["--skills", personaSkillsAllow.join(",")];
       const cmd = [
         process.execPath,
         ...(sourceEntry ? ["--no-env-file", sourceEntry] : []),
@@ -624,7 +647,7 @@ async function runHeadlessServe(args: string[], opts: BotActionOptions): Promise
         sessionId,
         ...(personaAppendix ? ["--append-system-prompt", personaAppendix] : []),
         ...(personaThinking ? ["--thinking", personaThinking] : []),
-        ...(personaSkillsCsv ? ["--skills", personaSkillsCsv] : []),
+        ...skillArgs,
         ...toolArgs,
         ...(turnModel ? ["--model", turnModel] : []),
         "--",

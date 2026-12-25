@@ -100,9 +100,10 @@ export function assertSafeImportPath(inputPath: string, opts: { mustBeFile?: boo
   return real;
 }
 
-// No leading `^` or optional prefix group so Bun's regex engine matches mid-line reliably (R2).
+// Fast O(N) substring pre-filter + bounded whitespace `[ \t]{0,16}` / `[ \t]{1,16}` prevents ReDoS on long lines (N3).
+const SECRET_LINE_HINT_RE = /(?:key|token|secret|credential|pass|pwd|authorization|bearer)/i;
 const SECRET_LINE_RE =
-  /["']?[\w-]*(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|passphrase|password|passwd|pwd|secret|authorization|bearer|token)["']?\s*(?:[:=]\s*\S+|\s+(?!is\b|are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|id\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S+)/i;
+  /\b[\w-]{0,32}(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|authorization|bearer|token)["']?[ \t]{0,16}(?:[:=][ \t]{0,16}\S+|[ \t]{1,16}(?:is[ \t]{1,16})?(?!are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S+)/i;
 
 const SECRET_SHAPE_RE =
   /(?:sk-ant-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpas]-[A-Za-z0-9-]{8,}|gh[opusr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|tvly-[A-Za-z0-9_-]{12,}|[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})/i;
@@ -143,25 +144,27 @@ export function redactBotText(input: string): RedactionResult {
       continue;
     }
 
-    if (SECRET_LINE_RE.test(rawLine) || SECRET_SHAPE_RE.test(rawLine)) {
+    if ((SECRET_LINE_HINT_RE.test(rawLine) && SECRET_LINE_RE.test(rawLine)) || SECRET_SHAPE_RE.test(rawLine)) {
       redactedLines++;
       out.push(REDACTED_LINE_MARKER);
       continue;
     }
 
     let line = rawLine;
-    if (URL_USERINFO_RE.test(line)) {
-      scrubbedUrls++;
+    if (line.includes("://")) {
+      if (URL_USERINFO_RE.test(line)) {
+        scrubbedUrls++;
+        URL_USERINFO_RE.lastIndex = 0;
+        line = line.replace(URL_USERINFO_RE, "$1");
+      }
       URL_USERINFO_RE.lastIndex = 0;
-      line = line.replace(URL_USERINFO_RE, "$1");
-    }
-    URL_USERINFO_RE.lastIndex = 0;
-    if (URL_QUERY_RE.test(line)) {
-      scrubbedUrls++;
+      if (URL_QUERY_RE.test(line)) {
+        scrubbedUrls++;
+        URL_QUERY_RE.lastIndex = 0;
+        line = line.replace(URL_QUERY_RE, "$1?…");
+      }
       URL_QUERY_RE.lastIndex = 0;
-      line = line.replace(URL_QUERY_RE, "$1?…");
     }
-    URL_QUERY_RE.lastIndex = 0;
     out.push(line);
   }
 

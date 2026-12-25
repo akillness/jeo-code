@@ -385,6 +385,13 @@ export async function runBotAsk(opts: RunBotAskOptions): Promise<RunBotAskResult
           ? ["--no-tools"]
           : ["--tools", toolsCsv];
 
+    const skillArgs =
+      bot.skillsAllow === undefined
+        ? []
+        : bot.skillsAllow.length === 0
+          ? ["--no-skills"]
+          : ["--skills", bot.skillsAllow.join(",")];
+
     const launchArgs = [
       "launch",
       "--print",
@@ -397,7 +404,7 @@ export async function runBotAsk(opts: RunBotAskOptions): Promise<RunBotAskResult
       ...(effectiveModel ? ["--model", effectiveModel] : []),
       ...(bot.thinkingLevel ? ["--thinking", bot.thinkingLevel] : []),
       ...toolArgs,
-      ...(bot.skillsAllow ? ["--skills", bot.skillsAllow.join(",")] : []),
+      ...skillArgs,
       "--",
       opts.extraContext ? `${opts.extraContext}\n\n${opts.prompt}` : opts.prompt,
     ];

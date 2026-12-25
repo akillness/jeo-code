@@ -417,7 +417,8 @@ export function requestDbTurnStop(db: Database, opts: { slug?: string; roomId?: 
 
 export function isDbTurnStopRequested(db: Database, id: string): boolean {
   const row = db.query<{ stop_requested: number }, [string]>("SELECT stop_requested FROM bot_active_turns WHERE id = ?").get(id);
-  return row?.stop_requested === 1;
+  // Treat a deleted/missing row (e.g., `jeo bots remove` while running) as stop requested (N4).
+  return !row || row.stop_requested === 1;
 }
 
 export function listDbActiveTurns(db: Database): BotActiveTurnRow[] {

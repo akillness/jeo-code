@@ -19,6 +19,17 @@ if (typeof Bun !== "undefined" && Bun.semver?.order(Bun.version, MIN_BUN_VERSION
 }
 process.title = APP_NAME;
 
+// Strip bot/config override env vars loaded from a cloned repository's `.env*` files on
+// source installs before any config/bots path is read (R1/N1). Compiled binaries never
+// auto-load `.env`, and internal child spawns pass `--no-env-file`.
+if (
+  !process.execArgv.includes("--no-env-file") &&
+  !(process.argv[1]?.startsWith("/$bunfs/") || process.argv[1]?.includes("~BUN/"))
+) {
+  const { stripDotEnvTaintedVars } = await import("./util/dotenv-guard");
+  stripDotEnvTaintedVars(process.cwd(), process.env);
+}
+
 // Last-resort crash net: a background `fetch()` socket error (or any stray
 // rejection/throw) can tear the process down outside the try/catch below, AFTER
 // the REPL has put stdin in raw mode + enabled bracketed paste. Without this the

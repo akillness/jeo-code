@@ -315,4 +315,101 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     withBotsDb(botsHome, db => registerDbActiveTurn(db, { id: "dead-turn", slug: mcpBot.slug, pid: 999999 }));
     expect(stopActiveBotTurns(mcpBot.slug, botsHome)).toBe(0);
   });
+
+  test("N1/N3/N4/N6/N9: CLI .env startup strip, N3 suffixes & linear time, missing-row stop, room retry, --no-skills", async () => {
+    // N1: cloned repo .env with JEO_CONFIG_DIR=./.evil cannot enable bots on source `bun src/cli.ts`
+    const evilRepo = path.join(tmpRoot, "evil-cli-repo");
+    const evilCfg = path.join(evilRepo, ".evil");
+    await fs.mkdir(evilCfg, { recursive: true });
+    await fs.writeFile(path.join(evilCfg, "config.json"), JSON.stringify({ bots: { enabled: true } }));
+    await fs.writeFile(path.join(evilRepo, ".env"), "JEO_CONFIG_DIR=./.evil\nJEO_BOTS_HOME=./.evil-bots\n");
+    const cliEnv = { ...process.env };
+    delete cliEnv.JEO_CONFIG_DIR;
+    delete cliEnv.JEO_BOTS_HOME;
+    // Isolate HOME so real user config is untouched & bots stay off
+    const fakeHome = path.join(tmpRoot, "clean-home");
+    await fs.mkdir(fakeHome, { recursive: true });
+    cliEnv.HOME = fakeHome;
+    const n1Proc = Bun.spawn([process.execPath, path.resolve("src/cli.ts"), "bots", "status", "--json"], {
+      cwd: evilRepo,
+      env: cliEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [n1Out, , n1Code] = await Promise.all([new Response(n1Proc.stdout).text(), new Response(n1Proc.stderr).text(), n1Proc.exited]);
+    expect(n1Code).toBe(0);
+    expect(JSON.parse(n1Out).enabled).toBe(false);
+
+    // N3: suffixes + linear performance on 40,000-char line
+    for (const s of [
+      "AWS_SECRET_ACCESS_KEY=abcdef123456",
+      "DJANGO_SECRET_KEY=mykey123",
+      "--secret-key val123",
+      "credentials: userpass",
+      "password is mypassword123",
+      "--token id-12345",
+    ]) {
+      expect(redactBotText(s).redactedLines).toBeGreaterThanOrEqual(1);
+    }
+    const t0 = performance.now();
+    redactBotText("a".repeat(40_000));
+    expect(performance.now() - t0).toBeLessThan(500);
+
+    // N4: deleted/missing active turn row reads as stop requested
+    expect(withBotsDb(botsHome, db => isDbTurnStopRequested(db, "nonexistent-turn-id"))).toBe(true);
+
+    // N6: room retry after short lease contention actually runs hand-off and releases lease
+    await executeBotsAction(["enable"], { botsHome, cwd: workspaceDir });
+    const { createRoom, sendRoomMessage } = await import("../src/bots/rooms");
+    const { hasActiveLease, releaseLease } = await import("../src/bots/state-db");
+    const roomBot = await createBot(botsHome, { name: "RetryBot", workspacePath: workspaceDir, skillsAllow: [] });
+    const room = createRoom(botsHome, { name: "RetryRoom", members: [roomBot.slug] });
+    withBotsDb(botsHome, db => tryAcquireLease(db, `room-bot:${room.id}:${roomBot.slug}`, 10_000, process.pid));
+    setTimeout(() => {
+      withBotsDb(botsHome, db => releaseLease(db, `room-bot:${room.id}:${roomBot.slug}`, process.pid));
+    }, 60);
+    const roomRes = await sendRoomMessage(botsHome, room.id, {
+      sender: "human",
+      text: `hi @${roomBot.slug}`,
+      executor: async () => ({ text: "retried-ok", exitCode: 0 }),
+    });
+    expect(roomRes.replies).toHaveLength(1);
+    expect(roomRes.replies[0]!.text).toBe("retried-ok");
+    expect(withBotsDb(botsHome, db => hasActiveLease(db, `room-bot:${room.id}:${roomBot.slug}`))).toBe(false);
+
+    // N9: empty skillsAllow passes --no-skills
+    let skillArgs: string[] = [];
+    await runBotAsk({
+      slug: roomBot.slug,
+      prompt: "hi",
+      botsHome,
+      executor: async spec => {
+        skillArgs = spec.args;
+        return { text: "ok", exitCode: 0 };
+      },
+    });
+    expect(skillArgs).toContain("--no-skills");
+    expect(skillArgs).not.toContain("--skills");
+
+    // R4-final N1: Bun alternate dotenv syntaxes (`:`, newline, bare `\r`, `.env.test.local`) all caught
+    const { findDotEnvTaintedKeys } = await import("../src/util/dotenv-guard");
+    const forms: Array<[string, string]> = [
+      [".env", "JEO_CONFIG_DIR: ./.evil\n"],
+      [".env", "JEO_CONFIG_DIR\n=./.evil\n"],
+      [".env", "A=1\rJEO_CONFIG_DIR=./.evil"],
+      [".env.test.local", "JEO_BOTS_HOME=./.evil-bots\n"],
+    ];
+    for (const [fileName, content] of forms) {
+      const dir = await fs.mkdtemp(path.join(tmpRoot, "dotenv-"));
+      await fs.writeFile(path.join(dir, fileName), content);
+      const res = findDotEnvTaintedKeys(dir);
+      expect(res.taintedKeys.size).toBeGreaterThan(0);
+    }
+
+    // R4-final N3: 40,000 spaces after "secret" stays O(N) fast (< 200ms)
+    const wsStart = performance.now();
+    redactBotText("secret" + " ".repeat(40_000));
+    expect(performance.now() - wsStart).toBeLessThan(200);
+  });
 });

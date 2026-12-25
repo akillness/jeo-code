@@ -316,11 +316,25 @@ export function parseToolCallArgsJson(raw: string | undefined): Record<string, u
  * so the model can signal completion natively. Read-only subagents therefore expose only
  * their non-mutating tools — never write/edit/bash — on the native channel.
  */
+const DYNAMIC_SCHEMAS: Record<string, NativeToolSchema> = {};
+
+/** Register dynamic tool schemas (e.g., per-bot MCP tools) without mutating built-in SCHEMAS. */
+export function registerDynamicToolSchemas(schemas: readonly NativeToolSchema[]): void {
+  for (const s of schemas) {
+    DYNAMIC_SCHEMAS[s.name] = s;
+  }
+}
+
+/** Clear all dynamically registered tool schemas. */
+export function clearDynamicToolSchemas(): void {
+  for (const k of Object.keys(DYNAMIC_SCHEMAS)) delete DYNAMIC_SCHEMAS[k];
+}
+
 export function nativeToolSchemasFor(toolNames: Iterable<string>): NativeToolSchema[] {
   const out: NativeToolSchema[] = [];
   const seen = new Set<string>();
   for (const name of toolNames) {
-    const schema = SCHEMAS[name];
+    const schema = SCHEMAS[name] ?? DYNAMIC_SCHEMAS[name];
     if (schema && !seen.has(name)) {
       out.push(schema);
       seen.add(name);

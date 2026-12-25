@@ -53,6 +53,7 @@ export const SLASH_COMMAND_DETAILS: readonly SlashCommandInfo[] = [
   { command: "/discord", usage: "/discord live [<messenger.json>] --allow-full-control | stop | status | relay <allowed-channel-id|off> | control on --allow-full-control | control off", description: "Connect Discord to this terminal session or control relay", group: "session" },
   { command: "/orch", usage: "/orch [status|routes|init [guildId|--local|--config]|link|unlink|assign <id> <parentCh> <repo> [kw]|unassign <id>|threads|pause|resume|stop|retry|approve|deny|dry-run|tick|daemon status|install|uninstall|ledger]", description: "Manage the multi-project Discord thread orchestrator & recursive Orca loop", group: "session" },
   { command: "/bot", usage: "/bot [status|start|stop|restart|list|add|remove|attach [<id>] --allow-full-control|detach|discord|daemon|logs|build|doctor|version]", description: "Manage the Rust-backed jeo-botd daemon and attach Discord bots to this session", group: "session" },
+  { command: "/bots", usage: "/bots [status|enable|disable|new|list|show|edit|chat|leave|ask|chats|stop|pause|resume|remove|memory|connect|disconnect|asks|import|room|tools|automations|runs|scheduler|doctor]", description: "Manage opt-in Orca-style AI bot personas, memory, rooms, MCP tools, and automations", group: "session" },
 
   { command: "/find", usage: "/find <glob>", description: "List files matching a glob", group: "code" },
   { command: "/search", usage: "/search <pat> [glob]", description: "Search the repo for a pattern", group: "code" },

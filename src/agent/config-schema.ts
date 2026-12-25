@@ -306,6 +306,21 @@ export const ConfigSchema = z
         persistScreenshots: z.boolean().optional(),
       })
       .optional(),
+    bots: z
+      .object({
+        enabled: z.boolean().optional(),
+        home: z.string().optional(),
+        maxConcurrent: z.number().int().min(1).max(16).optional(),
+        schedulerEnabled: z.boolean().optional(),
+        defaultModel: z.string().optional(),
+        room: z
+          .object({
+            maxHops: z.number().int().min(1).max(20).optional(),
+            maxTurns: z.number().int().min(1).max(64).optional(),
+          })
+          .optional(),
+      })
+      .optional(),
     /** Threaded through the existing compaction/summary settings.
      *  `handoffFocus` is an operator-configured default focus text for the
      *  interactive `/handoff [focus]` command — used ONLY when the command

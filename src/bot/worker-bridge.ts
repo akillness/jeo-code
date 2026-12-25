@@ -502,7 +502,9 @@ export function createWorkerBridge(opts: WorkerBridgeOptions): WorkerBridge {
           });
           if (!controller.signal.aborted) {
             await progress.cancel();
-            await reply(req, response);
+            if (response.trim() !== "NO_REPLY") {
+              await reply(req, response);
+            }
           }
         } catch (err) {
           if (controller.signal.aborted) return;

@@ -51,6 +51,8 @@ export interface CompletionContext {
   customProviders: string[];
   /** Sync path suggestions for free-text `@path` mentions (relative to cwd). */
   mentionPaths?: (prefix: string) => string[];
+  /** Cached slugs of configured `/bots` personas (populated lazily only when opted in). */
+  botIds?: string[];
 }
 
 export interface CompletionResult {
@@ -358,6 +360,37 @@ export function complete(line: string, ctx: CompletionContext): CompletionResult
       }
       if (argIndex === 1 && botSub === "daemon") {
         return finish(["status", "install", "uninstall", "start", "stop", "restart"], "subcommand");
+      }
+      return { completions: [], token, kind: "none" };
+    }
+    case "/bots": {
+      if (argIndex === 0) {
+        return finish(
+          ["status", "enable", "disable", "new", "list", "show", "edit", "chat", "leave", "ask", "chats", "stop", "pause", "resume", "remove", "memory", "connect", "disconnect", "asks", "import", "room", "tools", "automations", "runs", "scheduler", "doctor", "help"],
+          "subcommand",
+        );
+      }
+      const bSub = tokens[1]?.toLowerCase();
+      if (argIndex === 1 && bSub === "import") {
+        return finish(["sources", "scan", "plan", "apply"], "subcommand");
+      }
+      if (argIndex === 1 && bSub === "room") {
+        return finish(["create", "list", "show", "send", "stop", "remove"], "subcommand");
+      }
+      if (argIndex === 1 && bSub === "scheduler") {
+        return finish(["status", "enable", "disable", "start", "install", "uninstall"], "subcommand");
+      }
+      if (argIndex === 1 && ["show", "edit", "chat", "ask", "chats", "stop", "pause", "resume", "remove", "memory", "connect", "disconnect", "asks", "tools", "automations", "runs"].includes(bSub ?? "")) {
+        return finish(ctx.botIds ?? [], "subcommand");
+      }
+      if (argIndex === 2 && bSub === "memory") {
+        return finish(["list", "add", "forget"], "subcommand");
+      }
+      if (argIndex === 2 && bSub === "tools") {
+        return finish(["list", "add", "rm", "test"], "subcommand");
+      }
+      if (argIndex === 2 && bSub === "automations") {
+        return finish(["list", "add", "pause", "resume", "run-now", "rm"], "subcommand");
       }
       return { completions: [], token, kind: "none" };
     }

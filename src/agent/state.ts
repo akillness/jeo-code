@@ -224,6 +224,17 @@ export interface Config {
     enabled?: boolean;
     persistScreenshots?: boolean;
   };
+  bots?: {
+    enabled?: boolean;
+    home?: string;
+    maxConcurrent?: number;
+    schedulerEnabled?: boolean;
+    defaultModel?: string;
+    room?: {
+      maxHops?: number;
+      maxTurns?: number;
+    };
+  };
 }
 
 export interface WorkflowTopologyComponent {

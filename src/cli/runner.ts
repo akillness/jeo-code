@@ -185,6 +185,15 @@ export const COMMANDS: readonly CommandSpec[] = [
     },
   },
   {
+    name: "bots",
+    summary: "Manage opt-in Orca-style AI bot personas, memory, rooms, MCP tools, and local automations.",
+    usage: "bots [status|enable|disable|new|list|show|edit|ask|chats|stop|pause|resume|remove|memory|connect|disconnect|asks|import|room|tools|automations|runs|scheduler|doctor] [--json]",
+    loader: async () => {
+      const m = await import("../commands/bots");
+      return args => m.runBotsCommand(args);
+    },
+  },
+  {
     name: "routine",
     summary: "Generate a GitHub Actions workflow that runs jeo headlessly on a schedule or repo event.",
     usage: 'routine init --trigger <schedule|issues|pull_request> --prompt "<task>" [--cron <expr>] [--name <name>] [--out <path>] [--no-pr] [--force] [--dry-run] [--json]',

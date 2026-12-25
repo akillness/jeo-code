@@ -80,7 +80,7 @@ describe("Computer Use Command & Actions", () => {
     const res = await executeComputerAction({ action: "screenshot" });
     expect(res.success).toBe(true);
     expect(res.output).toBe("Screenshot captured.");
-    expect(res.images).toEqual([{ mediaType: "image/png", data: Buffer.from("dummy").toString("base64") }]);
+    expect(res.images).toEqual([{ mediaType: "image/png", data: Buffer.from("dummy").toString("base64"), source: "screenshot" }]);
 
     Bun.spawn = originalSpawn;
   });
@@ -119,7 +119,7 @@ describe("Computer Use Command & Actions", () => {
       };
     }) as any;
 
-    const res = await executeComputerAction({ action: "type", text: "hello" });
+    const res = await executeComputerAction({ action: "type", text: "hello" }, { secureInputEnabled: false });
     expect(res.success).toBe(true);
     expect(res.output).toContain("Typed text: hello");
     expect(spawnedCmd.length).toBeGreaterThan(0);
@@ -140,7 +140,7 @@ describe("Computer Use Command & Actions", () => {
       };
     }) as any;
 
-    const res = await executeComputerAction({ action: "keypress", key: "Return" });
+    const res = await executeComputerAction({ action: "keypress", key: "Return" }, { secureInputEnabled: false });
     expect(res.success).toBe(true);
     expect(res.output).toContain("Pressed key: Return");
     expect(spawnedCmd.length).toBeGreaterThan(0);
@@ -171,7 +171,7 @@ describe("Computer Use Command & Actions", () => {
         { action: "click", x: 10, y: 20 },
         { action: "type", text: "test" },
       ],
-    });
+    }, { secureInputEnabled: false });
     expect(res.success).toBe(true);
     expect(res.output).toContain("Step 0: Clicked at (10, 20)");
     expect(res.output).toContain("Step 1: Typed text: test");
@@ -196,7 +196,7 @@ describe("Computer Use Command & Actions", () => {
       expect((await executeComputerAction({ action: "scroll", deltaY: 2, deltaX: -1, captureAfter: false }, { secureInputEnabled: false })).success).toBe(true);
       if (process.platform === "darwin") {
         expect(commands[1]![0]).toBe("/usr/bin/osascript");
-        expect(commands[1]!.at(-1)).toContain("CGEventCreateScrollWheelEvent(null, 1, 2, 2, -1)");
+        expect(commands[1]!.at(-1)).toContain("CGEventCreateScrollWheelEvent2(null, 1, 2, 2, -1, 0)");
       } else {
         expect(commands[1]).toEqual(["xdotool", "click", "--repeat", "2", "--delay", "1", "4", "click", "--repeat", "1", "--delay", "1", "6"]);
       }
@@ -230,7 +230,7 @@ describe("Computer Use Command & Actions", () => {
     try {
       const result = await executeComputerAction({ action: "batch", actions: [{ action: "screenshot" }, { action: "wait", duration: 0 }] });
       expect(result.success).toBe(true);
-      expect(result.images).toEqual([{ mediaType: "image/png", data: Buffer.from("image").toString("base64") }]);
+      expect(result.images).toEqual([{ mediaType: "image/png", data: Buffer.from("image").toString("base64"), source: "screenshot" }]);
       expect(result.output).toContain("Step 0: Screenshot captured.");
       expect(result.output).not.toContain(Buffer.from("image").toString("base64"));
     } finally { Bun.spawn = originalSpawn; }
@@ -282,7 +282,7 @@ describe("Computer Use Command & Actions", () => {
           { action: "click", x: 10, y: 20 },
           { action: "type", text: "hello" },
         ],
-      });
+      }, { secureInputEnabled: false });
       expect(batchRes.success).toBe(true);
       expect(batchRes.images).toHaveLength(1);
       expect(captures).toBe(1);

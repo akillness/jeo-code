@@ -86,7 +86,7 @@ test("DEFAULT_TOOLS.computer still respects the read-only bypass (screenshot wor
 
   expect(res.success).toBe(true);
   expect(res.output).toBe("Screenshot captured.");
-  expect(res.images).toEqual([{ mediaType: "image/png", data: Buffer.from("dummy").toString("base64") }]);
+  expect(res.images).toEqual([{ mediaType: "image/png", data: Buffer.from("dummy").toString("base64"), source: "screenshot" }]);
 });
 
 test("DEFAULT_TOOLS.computer still fails closed when computer.enabled is false in config", async () => {

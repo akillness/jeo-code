@@ -39,11 +39,26 @@ export interface ImageCompactionResult {
   bytesAfter: number;
 }
 
+export function isScreenshotImage(img: ImageAttachment): boolean {
+  return img.source === "screenshot";
+}
+
 export function historyImageBytes(history: readonly Message[]): number {
   let bytes = 0;
   for (const msg of history) {
     if (!msg.images?.length) continue;
     for (const img of msg.images) bytes += img.data.length;
+  }
+  return bytes;
+}
+
+export function historyScreenshotBytes(history: readonly Message[]): number {
+  let bytes = 0;
+  for (const msg of history) {
+    if (!msg.images?.length) continue;
+    for (const img of msg.images) {
+      if (isScreenshotImage(img)) bytes += img.data.length;
+    }
   }
   return bytes;
 }
@@ -54,6 +69,7 @@ function isArchived(img: ImageAttachment): boolean {
 
 /**
  * Compact screenshot history in watermarked epochs.
+ * Only images explicitly marked `source: "screenshot"` are eligible; user-pasted images are never downscaled or removed.
  * Returns `{ compacted: false }` without touching `history` when inside the hysteresis window.
  */
 export async function compactScreenshotHistory(
@@ -66,7 +82,7 @@ export async function compactScreenshotHistory(
   const maxBytes = Math.max(1, opts?.maxHistoryImageBytes ?? DEFAULT_MAX_HISTORY_IMAGE_BYTES);
   const downscale = opts?.downscaleImage ?? ((img: ImageAttachment, epoch: number) => downscaleAttachmentToThumb(img, { epoch }));
 
-  const bytesBefore = historyImageBytes(history);
+  const bytesBefore = historyScreenshotBytes(history);
   let activeCount = 0;
   let archivedCount = 0;
   let maxEpoch = 0;
@@ -78,6 +94,7 @@ export async function compactScreenshotHistory(
     if (!imgs?.length) continue;
     for (let j = 0; j < imgs.length; j++) {
       const img = imgs[j]!;
+      if (!isScreenshotImage(img)) continue;
       const arch = isArchived(img);
       if (arch) {
         archivedCount++;
@@ -152,7 +169,7 @@ export async function compactScreenshotHistory(
         }
         if (toDownscale.has(key)) {
           const thumb = await downscale(orig, nextEpoch);
-          nextImgs.push({ ...thumb, detail: "low", epoch: thumb.epoch ?? nextEpoch });
+          nextImgs.push({ ...thumb, source: "screenshot", detail: "low", epoch: thumb.epoch ?? nextEpoch });
           downscaled++;
         } else {
           nextImgs.push(orig);
@@ -173,25 +190,30 @@ export async function compactScreenshotHistory(
 
   await applyEdits();
 
-  // Step 3: emergency byte-cap enforcement — collapse oldest remaining images until <= maxBytes.
-  let bytesAfter = historyImageBytes(history);
+  // Step 3: emergency byte-cap enforcement — collapse oldest remaining screenshots until <= maxBytes.
+  let bytesAfter = historyScreenshotBytes(history);
   if (bytesAfter > maxBytes) {
     for (let i = 0; i < history.length && bytesAfter > maxBytes; i++) {
       const msg = history[i]!;
-      if (!msg.images?.length) continue;
-      // Preserve the very last image message when possible if it alone isn't the entire problem.
-      let remainingWithImages = 0;
+      if (!msg.images?.some(isScreenshotImage)) continue;
+      let remainingWithScreenshots = 0;
       for (let k = i + 1; k < history.length; k++) {
-        if (history[k]!.images?.length) remainingWithImages++;
+        if (history[k]!.images?.some(isScreenshotImage)) remainingWithScreenshots++;
       }
-      if (remainingWithImages === 0 && msg.images.length === 1) break;
-
       const origImgs = msg.images;
+      const shotIndices = origImgs.flatMap((img, idx) => (isScreenshotImage(img) ? [idx] : []));
+      if (remainingWithScreenshots === 0 && shotIndices.length <= 1) break;
+      const lastShotIdx = shotIndices[shotIndices.length - 1]!;
+
       const dropped: ImageAttachment[] = [];
-      let kept: ImageAttachment[] = [];
+      const kept: ImageAttachment[] = [];
       for (let j = 0; j < origImgs.length; j++) {
         const img = origImgs[j]!;
-        const isVeryLast = remainingWithImages === 0 && j === origImgs.length - 1;
+        if (!isScreenshotImage(img)) {
+          kept.push(img);
+          continue;
+        }
+        const isVeryLast = remainingWithScreenshots === 0 && j === lastShotIdx;
         if (!isVeryLast && bytesAfter > maxBytes) {
           dropped.push(img);
           bytesAfter -= img.data.length;
@@ -218,6 +240,6 @@ export async function compactScreenshotHistory(
     collapsed,
     epoch: nextEpoch,
     bytesBefore,
-    bytesAfter: historyImageBytes(history),
+    bytesAfter: historyScreenshotBytes(history),
   };
 }

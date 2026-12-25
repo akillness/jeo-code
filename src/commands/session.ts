@@ -12,7 +12,7 @@ export const defaultRunTmux: RunTmuxFn = (argv: string[]) => {
     stdin: isAttach ? "inherit" : "pipe",
   });
   return {
-    exitCode: proc.exitCode,
+    exitCode: proc.exitCode ?? 1,
     stdout: proc.stdout ? proc.stdout.toString() : "",
     stderr: proc.stderr ? proc.stderr.toString() : "",
   };

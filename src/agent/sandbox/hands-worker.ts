@@ -105,20 +105,53 @@ export async function runHandsWorker(options: HandsWorkerOptions): Promise<void>
         if (computerSupervisor.isSuspended) {
           return { success: false, output: "", error: "Action blocked by fail-closed supervisor (kill switch not live, heartbeat stale, or suspended)." };
         }
-        computerSupervisor.setKillSwitchLive(true);
-        computerSupervisor.heartbeat();
+        computerSupervisor.startHostHeartbeat();
+        try {
+          return await executeComputerAction(args.action as any, { enabledOverride: true, cwd: hcwd, signal });
+        } finally {
+          computerSupervisor.stopHostHeartbeat();
+        }
       } else {
         computerSupervisor.stopHostHeartbeat();
+        return executeComputerAction(args.action as any, { enabledOverride: false, cwd: hcwd, signal });
       }
-      return executeComputerAction(args.action as any, { enabledOverride: args.enabled, cwd: hcwd, signal });
     },
     __plan_approve: createApproveTool(),
     __workflow: createWorkflowStateTool(),
   };
   const output = async (id: string, result: SandboxExecResult): Promise<void> => {
     let frame: string;
-    try { frame = encodeHandsFrame({ id, type: "result", result }); }
-    catch { frame = encodeHandsFrame({ id, type: "result", result: { success: false, output: "", error: "SANDBOX_PROTOCOL: tool output size limit exceeded", mutationMayHaveOccurred: true } }); }
+    try {
+      frame = encodeHandsFrame({ id, type: "result", result });
+    } catch {
+      if (result.images?.length) {
+        const imgs = result.images.slice();
+        let omitted = 0;
+        let fitted: string | undefined;
+        while (imgs.length > 0) {
+          imgs.shift();
+          omitted++;
+          const note = `\n[sandbox frame budget: omitted ${omitted} older image(s) to fit frame limit]`;
+          const candidate: SandboxExecResult = {
+            ...result,
+            output: `${result.output}${note}`,
+            ...(imgs.length > 0 ? { images: imgs } : { images: undefined }),
+          };
+          if (imgs.length === 0) delete candidate.images;
+          try {
+            fitted = encodeHandsFrame({ id, type: "result", result: candidate });
+            break;
+          } catch {
+            // keep dropping oldest images until it fits
+          }
+        }
+        if (fitted) {
+          await options.output(fitted);
+          return;
+        }
+      }
+      frame = encodeHandsFrame({ id, type: "result", result: { success: false, output: "", error: "SANDBOX_PROTOCOL: tool output size limit exceeded", mutationMayHaveOccurred: true } });
+    }
     await options.output(frame);
   };
 

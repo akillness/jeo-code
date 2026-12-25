@@ -1,11 +1,15 @@
 /**
  * Tiered Computer Use risk policy, rolling line-buffer anti-smuggling,
- * destructive hotkey denylist, secure-input probe, and audit-log secret redaction.
+ * destructive hotkey denylist, bundle-ID matching, secure-input probe,
+ * and per-session HMAC audit-log secret redaction.
  */
 import * as crypto from "node:crypto";
 import * as os from "node:os";
 
 export type RiskTier = 0 | 1 | 2;
+
+export const DEFAULT_SECURITY_PROBE_TIMEOUT_MS = 2_000;
+const SESSION_AUDIT_HMAC_KEY = crypto.randomBytes(32);
 
 export const HIGH_RISK_APPS: ReadonlySet<string> = new Set([
   "terminal",
@@ -19,6 +23,7 @@ export const HIGH_RISK_APPS: ReadonlySet<string> = new Set([
   "hyper",
   "securityagent",
   "keychain access",
+  "passwords",
   "1password",
   "bitwarden",
   "keepassxc",
@@ -30,10 +35,40 @@ export const HIGH_RISK_APPS: ReadonlySet<string> = new Set([
 export const SECURITY_CREDENTIAL_APPS: ReadonlySet<string> = new Set([
   "securityagent",
   "keychain access",
+  "passwords",
   "1password",
   "bitwarden",
   "keepassxc",
   "coreservicesuiagent",
+]);
+
+export const SECURITY_CREDENTIAL_BUNDLE_IDS: ReadonlySet<string> = new Set([
+  "com.apple.securityagent",
+  "com.apple.keychainaccess",
+  "com.apple.passwords",
+  "com.apple.coreservices.uiagent",
+  "com.agilebits.onepassword7",
+  "com.1password.1password",
+  "com.bitwarden.desktop",
+  "org.keepassxc.keepassxc",
+]);
+
+export const TERMINAL_BUNDLE_IDS: ReadonlySet<string> = new Set([
+  "com.apple.terminal",
+  "com.googlecode.iterm2",
+  "com.mitchellh.ghostty",
+  "com.github.wez.wezterm",
+  "dev.warp.warp-stable",
+  "dev.warp.warp-preview",
+  "org.alacritty",
+  "io.alacritty",
+  "net.kovidgoyal.kitty",
+  "co.zeit.hyper",
+]);
+
+export const HIGH_RISK_SETTINGS_BUNDLE_IDS: ReadonlySet<string> = new Set([
+  "com.apple.systempreferences",
+  "com.apple.systemsettings",
 ]);
 
 const TERMINAL_APPS: ReadonlySet<string> = new Set([
@@ -48,8 +83,9 @@ const TERMINAL_APPS: ReadonlySet<string> = new Set([
   "hyper",
 ]);
 
-export const DESTRUCTIVE_HOTKEYS: ReadonlySet<string> = new Set([
+const RAW_DESTRUCTIVE_HOTKEYS = [
   "cmd+q",
+  "ctrl+cmd+q",
   "cmd+shift+delete",
   "cmd+option+esc",
   "cmd+alt+esc",
@@ -58,7 +94,10 @@ export const DESTRUCTIVE_HOTKEYS: ReadonlySet<string> = new Set([
   "ctrl+alt+delete",
   "alt+f4",
   "super+q",
-].map(normalizeChord));
+  "super+shift+q",
+  "super+alt+esc",
+  "super+shift+delete",
+] as const;
 
 const DANGEROUS_TEXT_PATTERNS: readonly RegExp[] = [
   /\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\b/i,
@@ -71,18 +110,9 @@ const DANGEROUS_TEXT_PATTERNS: readonly RegExp[] = [
   /^\s*javascript:/i,
 ];
 
-const SUBMIT_CHORDS: ReadonlySet<string> = new Set([
-  "return",
-  "enter",
-  "cmd+return",
-  "shift+return",
-  "ctrl+m",
-  "ctrl+j",
-]);
-
 const MAX_LINE_BUFFER_CHARS = 512;
 
-export function normalizeChord(rawKey: string): string {
+export function normalizeChord(rawKey: string, platform: NodeJS.Platform = os.platform()): string {
   const parts = rawKey
     .trim()
     .toLowerCase()
@@ -96,8 +126,8 @@ export function normalizeChord(rawKey: string): string {
   const modAlias: Record<string, string> = {
     command: "cmd",
     meta: "cmd",
-    super: "super",
-    win: "super",
+    super: platform === "darwin" ? "cmd" : "super",
+    win: platform === "darwin" ? "cmd" : "super",
     control: "ctrl",
     option: "alt",
     opt: "alt",
@@ -105,12 +135,55 @@ export function normalizeChord(rawKey: string): string {
   const keyAlias: Record<string, string> = {
     escape: "esc",
     enter: "return",
+    "num-enter": "return",
+    "kp-enter": "return",
+    kp_enter: "return",
+    numpadenter: "return",
     backspace: "delete",
     del: "delete",
   };
-  const mods = Array.from(new Set(parts.map(m => modAlias[m] ?? m))).sort();
+  const mods = Array.from(
+    new Set(
+      parts
+        .map(m => modAlias[m] ?? m)
+        .filter(m => m !== "fn"),
+    ),
+  ).sort();
   const normKey = keyAlias[key] ?? key;
   return mods.length ? `${mods.join("+")}+${normKey}` : normKey;
+}
+
+export const DESTRUCTIVE_HOTKEYS: ReadonlySet<string> = new Set([
+  ...RAW_DESTRUCTIVE_HOTKEYS.map(k => normalizeChord(k, "darwin")),
+  ...RAW_DESTRUCTIVE_HOTKEYS.map(k => normalizeChord(k, "linux")),
+]);
+
+export function isSubmitChord(chord: string): boolean {
+  if (chord === "ctrl+m" || chord === "ctrl+j") return true;
+  if (chord.endsWith("++")) return false;
+  const lastPlus = chord.lastIndexOf("+");
+  const finalKey = lastPlus >= 0 ? chord.slice(lastPlus + 1) : chord;
+  return finalKey === "return";
+}
+
+function printableKeypressChar(rawKey: string, platform: NodeJS.Platform): string | null {
+  if (rawKey === " ") return " ";
+  const lower = rawKey.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower === "space") return " ";
+  if (lower === "+") return "+";
+  const parts = lower.split("+").map(p => p.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  if (lower.endsWith("++")) {
+    const mods = parts.slice(0, -1).map(m => (platform === "darwin" && (m === "super" || m === "win") ? "cmd" : m)).filter(m => m !== "fn");
+    return mods.every(m => m === "shift") ? "+" : null;
+  }
+  const key = parts.pop()!;
+  const mods = parts.filter(m => m !== "fn");
+  if (mods.some(m => m !== "shift")) return null;
+  if (key === "space") return " ";
+  if (key.length === 1) return key;
+  return null;
 }
 
 export interface RiskDecision {
@@ -121,8 +194,12 @@ export interface RiskDecision {
 
 export interface RiskContext {
   activeApp?: string;
+  bundleId?: string;
   windowKey?: string;
   secureInputEnabled?: boolean;
+  probeFailed?: boolean;
+  probeError?: string;
+  platform?: NodeJS.Platform;
 }
 
 function classifyBaseTier(actionName: string): RiskTier {
@@ -154,6 +231,15 @@ export class CuaRiskPolicy {
     const isReadOnly = action.action === "screenshot" || action.action === "wait" || action.action === "screen_info";
     if (isReadOnly) return { allowed: true, tier: 0 };
 
+    // Fail closed for keyboard input when the macOS security probe timed out or errored.
+    if (ctx.probeFailed === true && (action.action === "type" || action.action === "keypress")) {
+      return {
+        allowed: false,
+        tier: 2,
+        reason: `Blocked by risk policy: OS security probe failed or timed out${ctx.probeError ? ` (${ctx.probeError})` : ""} (failing closed for keyboard input).`,
+      };
+    }
+
     if (ctx.secureInputEnabled === true) {
       return {
         allowed: false,
@@ -162,19 +248,33 @@ export class CuaRiskPolicy {
       };
     }
 
+    const platform = ctx.platform ?? os.platform();
     const app = (ctx.activeApp ?? "").trim().toLowerCase();
-    const windowKey = ctx.windowKey || app || "__default__";
+    const bid = (ctx.bundleId ?? "").trim().toLowerCase();
+    const windowKey = ctx.windowKey || bid || app || "__default__";
 
-    if (app && SECURITY_CREDENTIAL_APPS.has(app)) {
+    if ((app && SECURITY_CREDENTIAL_APPS.has(app)) || (bid && SECURITY_CREDENTIAL_BUNDLE_IDS.has(bid))) {
       return {
         allowed: false,
         tier: 2,
-        reason: `Blocked by risk policy: '${ctx.activeApp}' is a protected credential/security application.`,
+        reason: `Blocked by risk policy: '${ctx.bundleId || ctx.activeApp}' is a protected credential/security application.`,
+      };
+    }
+
+    const inTerminal = (app !== "" && TERMINAL_APPS.has(app)) || (bid !== "" && TERMINAL_BUNDLE_IDS.has(bid));
+    const isHighRiskSettings =
+      !inTerminal &&
+      ((app !== "" && HIGH_RISK_APPS.has(app)) || (bid !== "" && HIGH_RISK_SETTINGS_BUNDLE_IDS.has(bid)));
+    if (isHighRiskSettings && baseTier >= 1) {
+      return {
+        allowed: false,
+        tier: 2,
+        reason: `Blocked by risk policy: '${ctx.bundleId || ctx.activeApp}' is a protected high-risk system application.`,
       };
     }
 
     if (action.action === "keypress" && typeof action.key === "string") {
-      const chord = normalizeChord(action.key);
+      const chord = normalizeChord(action.key, platform);
       if (DESTRUCTIVE_HOTKEYS.has(chord)) {
         return {
           allowed: false,
@@ -182,7 +282,7 @@ export class CuaRiskPolicy {
           reason: `Blocked by risk policy: destructive hotkey '${action.key}' (${chord}).`,
         };
       }
-      if (SUBMIT_CHORDS.has(chord)) {
+      if (isSubmitChord(chord)) {
         const pending = this.#recentTypedByWindow.get(windowKey) ?? "";
         const dangerous = matchesDangerousPayload(pending);
         if (dangerous) {
@@ -194,6 +294,22 @@ export class CuaRiskPolicy {
           };
         }
         this.#recentTypedByWindow.delete(windowKey);
+      } else {
+        const ch = printableKeypressChar(action.key, platform);
+        if (ch !== null) {
+          const prev = this.#recentTypedByWindow.get(windowKey) ?? "";
+          const combined = prev + ch;
+          const isUrlScheme = /^\s*javascript:/i.test(combined);
+          const dangerous = matchesDangerousPayload(combined);
+          if (isUrlScheme || (dangerous && inTerminal)) {
+            return {
+              allowed: false,
+              tier: 2,
+              reason: `Blocked by risk policy: ${dangerous ?? "javascript: URL injection blocked."}`,
+            };
+          }
+          this.#recentTypedByWindow.set(windowKey, combined.slice(-MAX_LINE_BUFFER_CHARS));
+        }
       }
     }
 
@@ -201,7 +317,6 @@ export class CuaRiskPolicy {
       const prev = this.#recentTypedByWindow.get(windowKey) ?? "";
       const combined = prev + action.text;
       const submitsLine = action.text.includes("\n") || action.text.includes("\r");
-      const inTerminal = app !== "" && TERMINAL_APPS.has(app);
       const isUrlScheme = /^\s*javascript:/i.test(combined);
       const dangerous = matchesDangerousPayload(combined);
 
@@ -229,16 +344,24 @@ export const cuaRiskPolicy = new CuaRiskPolicy();
 export interface SecurityProbeResult {
   secureInputEnabled: boolean;
   activeApp?: string;
+  bundleId?: string;
   windowKey?: string;
+  probeFailed?: boolean;
+  probeError?: string;
 }
 
 /**
- * Best-effort macOS security probe (Secure Input + frontmost app/window PID) in ONE JXA call.
- * Fails open as `{ secureInputEnabled: false }` if unavailable or timed out.
+ * macOS security probe (Secure Input + frontmost app localizedName, bundleIdentifier, PID)
+ * in ONE JXA call. Reports `probeFailed: true` on timeout/error so callers fail closed for keyboard input.
  */
-export async function probeMacSecurityContext(platform: NodeJS.Platform = os.platform()): Promise<SecurityProbeResult> {
+export async function probeMacSecurityContext(
+  platform: NodeJS.Platform = os.platform(),
+  opts?: { timeoutMs?: number },
+): Promise<SecurityProbeResult> {
   if (platform !== "darwin") return { secureInputEnabled: false };
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_SECURITY_PROBE_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   try {
     const proc = Bun.spawn(
       [
@@ -251,34 +374,47 @@ export async function probeMacSecurityContext(platform: NodeJS.Platform = os.pla
           "var sec = Boolean($.IsSecureEventInputEnabled());",
           "var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;",
           "var name = app ? ObjC.unwrap(app.localizedName) : '';",
+          "var bid = app && app.bundleIdentifier ? ObjC.unwrap(app.bundleIdentifier) : '';",
           "var pid = app ? String(app.processIdentifier) : '';",
-          "JSON.stringify({ sec: sec, app: name || '', pid: pid });",
+          "JSON.stringify({ sec: sec, app: name || '', bundleId: bid || '', pid: pid });",
         ].join(" "),
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
     const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).then(
-      ([stdout, , code]) => (code === 0 ? stdout.trim() : ""),
+      ([stdout, stderr, code]) => ({ ok: code === 0, stdout: stdout.trim(), stderr: stderr.trim() }),
     );
     done.catch(() => {});
-    const out = await Promise.race([
+    const res = await Promise.race([
       done,
-      new Promise<string>(resolve => {
+      new Promise<{ ok: false; stdout: ""; stderr: string }>(resolve => {
         timer = setTimeout(() => {
+          timedOut = true;
           try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-          resolve("");
-        }, 750);
+          resolve({ ok: false, stdout: "", stderr: `timed out after ${timeoutMs}ms` });
+        }, timeoutMs);
       }),
     ]);
-    if (!out) return { secureInputEnabled: false };
-    const parsed = JSON.parse(out) as { sec?: boolean; app?: string; pid?: string };
+    if (!res.ok || !res.stdout) {
+      return {
+        secureInputEnabled: false,
+        probeFailed: true,
+        probeError: res.stderr || (timedOut ? `timed out after ${timeoutMs}ms` : "empty probe output"),
+      };
+    }
+    const parsed = JSON.parse(res.stdout) as { sec?: boolean; app?: string; bundleId?: string; pid?: string };
     return {
       secureInputEnabled: parsed.sec === true,
       ...(parsed.app ? { activeApp: parsed.app } : {}),
-      ...(parsed.pid ? { windowKey: `${parsed.app ?? "app"}#${parsed.pid}` } : {}),
+      ...(parsed.bundleId ? { bundleId: parsed.bundleId } : {}),
+      ...(parsed.pid ? { windowKey: `${parsed.bundleId || parsed.app || "app"}#${parsed.pid}` } : {}),
     };
-  } catch {
-    return { secureInputEnabled: false };
+  } catch (err) {
+    return {
+      secureInputEnabled: false,
+      probeFailed: true,
+      probeError: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -315,7 +451,8 @@ export function scrubSecretsFromError(
 
 /**
  * Redact `text` fields recursively in computer actions (including `batch.actions[]`)
- * before writing `.jeo/computer-audit.jsonl`, unless `JEO_COMPUTER_AUDIT_PLAINTEXT=1`.
+ * using a per-session random HMAC-SHA256 key before writing `.jeo/computer-audit.jsonl`,
+ * unless `JEO_COMPUTER_AUDIT_PLAINTEXT=1`.
  */
 export function redactActionForAudit(
   action: unknown,
@@ -329,8 +466,9 @@ export function redactActionForAudit(
   if (typeof src.text === "string") {
     out.text = {
       redacted: true,
+      hmac: true,
       textLen: src.text.length,
-      sha256Prefix: crypto.createHash("sha256").update(src.text, "utf8").digest("hex").slice(0, 12),
+      sha256Prefix: crypto.createHmac("sha256", SESSION_AUDIT_HMAC_KEY).update(src.text, "utf8").digest("hex").slice(0, 12),
     };
   }
   if (Array.isArray(src.actions)) {

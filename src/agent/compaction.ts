@@ -145,13 +145,18 @@ export function trimToolResultsInPlace(
 
   let trimmed = 0;
   for (const i of trimmable) {
-    if (tokens <= opts.budgetTokens && imageBytes <= maxImageBytes) break;
+    const needTokenTrim = tokens > opts.budgetTokens;
+    const needImageTrim = imageBytes > maxImageBytes;
+    if (!needTokenTrim && !needImageTrim) break;
     const m = history[i]!;
+    const hasImages = (m.images?.length ?? 0) > 0;
+    // When only over the image byte cap (not token budget), never elide text-only tool results.
+    if (!needTokenTrim && !hasImages) continue;
     const header = m.content.match(TOOL_RESULT_RE)?.[0] ?? "Tool result:";
     const stub = `${header} [elided mid-turn to free context — re-run the tool if this result is needed again]`;
     const eligible =
       m.content.length > stub.length ||
-      (m.images?.length ?? 0) > 0 ||
+      hasImages ||
       Boolean(m.toolResultExtra) ||
       (m.toolResults?.some(r => r.output.length > stub.length) ?? false);
     if (!eligible) continue; // already tiny — nothing to win

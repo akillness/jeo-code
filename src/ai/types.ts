@@ -29,6 +29,9 @@ export interface ImageAttachment {
   epoch?: number;
   /** Optional externalized temp-frame reference filename for lightweight session persistence. */
   ref?: string;
+  /** Origin of the image attachment: computer-use screenshots are eligible for epoch compaction
+   *  and session stripping; user-pasted images are never stripped or compacted. */
+  source?: "screenshot" | "user";
 }
 
 export interface Message {

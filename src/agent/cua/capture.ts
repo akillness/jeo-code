@@ -298,28 +298,47 @@ export function encodePngRgba(frame: FramePixels, compressionLevel = 9): Buffer 
   ]);
 }
 
-async function runSimpleTool(cmd: string[], timeoutMs = 4_000): Promise<boolean> {
+async function runSimpleTool(
+  cmd: string[],
+  opts?: number | { timeoutMs?: number; signal?: AbortSignal },
+): Promise<boolean> {
+  const timeoutMs = typeof opts === "number" ? opts : (opts?.timeoutMs ?? 4_000);
+  const signal = typeof opts === "object" ? opts?.signal : undefined;
+  if (signal?.aborted) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let proc: ReturnType<typeof Bun.spawn> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
-    const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
-    const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).then(
-      ([, , code]) => code === 0,
+    proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+    const done = Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(), new Response(proc.stderr as ReadableStream<Uint8Array>).text(), proc.exited]).then(
+      ([, , code]) => code === 0 && !signal?.aborted,
     );
     done.catch(() => {});
-    const exited = await Promise.race([
-      done,
-      new Promise<boolean>(resolve => {
+    const racers: Promise<boolean>[] = [done];
+    if (signal) {
+      racers.push(new Promise<boolean>(resolve => {
+        onAbort = () => {
+          try { proc?.kill("SIGKILL"); } catch { /* ignore */ }
+          resolve(false);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }));
+    }
+    if (timeoutMs > 0) {
+      racers.push(new Promise<boolean>(resolve => {
         timer = setTimeout(() => {
-          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+          try { proc?.kill("SIGKILL"); } catch { /* ignore */ }
           resolve(false);
         }, timeoutMs);
-      }),
-    ]);
-    return exited;
+      }));
+    }
+    return await Promise.race(racers);
   } catch {
     return false;
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -338,6 +357,7 @@ export interface EncodeOptions {
   maxRawBytes?: number;
   platform?: NodeJS.Platform;
   preferPureTs?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -350,6 +370,7 @@ export async function encodeImageToPareto(
   rawBytes: Uint8Array,
   opts?: EncodeOptions,
 ): Promise<EncodedFrameResult> {
+  if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
   const buf = Buffer.from(rawBytes);
   const dims = parsePngDimensions(buf);
   if (!dims) {
@@ -362,32 +383,48 @@ export async function encodeImageToPareto(
   const platform = opts?.platform ?? os.platform();
   const target = computeTargetSize(dims.width, dims.height, maxW, maxH);
 
-  // Decode source pixels once for dHash/diff metrics and pure-TS fallback encoding.
-  const srcPixels = decodePngRgba(buf);
-  const targetPixels = srcPixels ? downsampleRgba(srcPixels, target.width, target.height) : undefined;
+  let targetPixels: FramePixels | undefined;
 
   if (!opts?.preferPureTs && platform === "darwin") {
     const tmpDir = os.tmpdir();
-    const srcPath = path.join(tmpDir, `jeo-cua-in-${crypto.randomUUID()}.png`);
-    const outPath = path.join(tmpDir, `jeo-cua-out-${crypto.randomUUID()}.jpg`);
+    const id = crypto.randomUUID();
+    const srcPath = path.join(tmpDir, `jeo-cua-in-${id}.png`);
+    const resizedPngPath = path.join(tmpDir, `jeo-cua-resized-${id}.png`);
+    const outPath = path.join(tmpDir, `jeo-cua-out-${id}.jpg`);
     try {
       await fs.writeFile(srcPath, buf);
+      if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
+      // Downscale to target PNG first with native sips so pixel decoding runs on ~0.9 MP instead of 11+ MP.
+      const resizedOk = await runSimpleTool(
+        ["sips", "-z", String(target.height), String(target.width), "-s", "format", "png", srcPath, "--out", resizedPngPath],
+        { signal: opts?.signal },
+      );
+      if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
+      if (resizedOk) {
+        const resizedBytes = await fs.readFile(resizedPngPath).catch(() => null);
+        if (resizedBytes && resizedBytes.byteLength > 0) {
+          targetPixels = decodePngRgba(resizedBytes) ?? undefined;
+        }
+      }
+      const jpegInputArgs = resizedOk ? [resizedPngPath] : ["-z", String(target.height), String(target.width), srcPath];
       for (const quality of QUALITY_LADDER) {
-        const ok = await runSimpleTool([
-          "sips",
-          "-z",
-          String(target.height),
-          String(target.width),
-          "-s",
-          "format",
-          "jpeg",
-          "-s",
-          "formatOptions",
-          String(quality),
-          srcPath,
-          "--out",
-          outPath,
-        ]);
+        if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
+        const ok = await runSimpleTool(
+          [
+            "sips",
+            ...jpegInputArgs,
+            "-s",
+            "format",
+            "jpeg",
+            "-s",
+            "formatOptions",
+            String(quality),
+            "--out",
+            outPath,
+          ],
+          { signal: opts?.signal },
+        );
+        if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
         if (!ok) break;
         const encoded = await fs.readFile(outPath).catch(() => null);
         if (!encoded || encoded.byteLength === 0) break;
@@ -403,22 +440,29 @@ export async function encodeImageToPareto(
           };
         }
       }
-    } catch {
+    } catch (err) {
+      if (opts?.signal?.aborted) throw err instanceof Error ? err : new Error("Screenshot encoding aborted.");
       // fall through to pure-TS encoder below
     } finally {
       await fs.unlink(srcPath).catch(() => {});
+      await fs.unlink(resizedPngPath).catch(() => {});
       await fs.unlink(outPath).catch(() => {});
     }
   }
 
+  if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
+
   // Pure-TS fallback: works on Linux/macOS/CI with zero external binaries and guarantees <= maxRawBytes.
+  const srcPixels = decodePngRgba(buf);
   if (srcPixels) {
+    targetPixels = downsampleRgba(srcPixels, target.width, target.height);
     const scales = [1, 0.75, 0.5, 0.375, 0.25];
     let best: { bytes: Buffer; pixels: FramePixels } | null = null;
     for (const s of scales) {
+      if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
       const w = s === 1 ? target.width : Math.max(16, Math.round((target.width * s) / 16) * 16);
       const h = s === 1 ? target.height : Math.max(16, Math.round((target.height * s) / 16) * 16);
-      const px = s === 1 && targetPixels ? targetPixels : downsampleRgba(srcPixels, w, h);
+      const px = s === 1 ? targetPixels : downsampleRgba(srcPixels, w, h);
       const pngBytes = encodePngRgba(px, 9);
       best = { bytes: pngBytes, pixels: px };
       if (pngBytes.byteLength <= maxRawBytes) {
@@ -454,8 +498,9 @@ export async function encodeImageToPareto(
  */
 export async function downscaleAttachmentToThumb(
   img: ImageAttachment,
-  opts?: { epoch?: number; platform?: NodeJS.Platform; preferPureTs?: boolean },
+  opts?: { epoch?: number; platform?: NodeJS.Platform; preferPureTs?: boolean; signal?: AbortSignal },
 ): Promise<ImageAttachment> {
+  if (opts?.signal?.aborted) throw new Error("Screenshot encoding aborted.");
   const raw = Buffer.from(img.data, "base64");
   const baseDims = parseImageDimensions(raw);
   const epochMeta = opts?.epoch !== undefined ? { epoch: opts.epoch } : {};
@@ -478,6 +523,7 @@ export async function downscaleAttachmentToThumb(
       maxRawBytes: 120_000,
       platform: opts?.platform,
       preferPureTs: opts?.preferPureTs,
+      signal: opts?.signal,
     });
     return {
       ...img,
@@ -497,21 +543,24 @@ export async function downscaleAttachmentToThumb(
     const outPath = path.join(tmpDir, `jeo-thumb-out-${crypto.randomUUID()}.jpg`);
     try {
       await fs.writeFile(srcPath, raw);
-      const ok = await runSimpleTool([
-        "sips",
-        "-z",
-        String(target.height),
-        String(target.width),
-        "-s",
-        "format",
-        "jpeg",
-        "-s",
-        "formatOptions",
-        "60",
-        srcPath,
-        "--out",
-        outPath,
-      ]);
+      const ok = await runSimpleTool(
+        [
+          "sips",
+          "-z",
+          String(target.height),
+          String(target.width),
+          "-s",
+          "format",
+          "jpeg",
+          "-s",
+          "formatOptions",
+          "60",
+          srcPath,
+          "--out",
+          outPath,
+        ],
+        { signal: opts?.signal },
+      );
       if (ok) {
         const bytes = await fs.readFile(outPath);
         if (bytes.byteLength > 0 && bytes.byteLength < raw.byteLength) {
@@ -545,6 +594,77 @@ export async function downscaleAttachmentToThumb(
   };
 }
 
+/** Per-result base64 image budget leaving comfortable headroom under sandbox MAX_FRAME_BYTES (1 MB). */
+export const MAX_RESULT_IMAGES_BASE64_BYTES = 750_000;
+
+/**
+ * Enforce a total base64 image byte ceiling across a multi-image tool result (e.g. batch
+ * screenshots). First downscales older images to thumbnails while keeping the newest at
+ * full resolution; if still over budget, drops oldest frames while preserving the newest.
+ */
+export async function enforceResultImageBudget(
+  images: ImageAttachment[],
+  opts?: {
+    maxTotalBase64Bytes?: number;
+    platform?: NodeJS.Platform;
+    preferPureTs?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ images: ImageAttachment[]; downscaled: number; dropped: number }> {
+  const maxTotal = opts?.maxTotalBase64Bytes ?? MAX_RESULT_IMAGES_BASE64_BYTES;
+  const totalBytes = (arr: readonly ImageAttachment[]) => arr.reduce((sum, img) => sum + img.data.length, 0);
+  if (images.length === 0 || totalBytes(images) <= maxTotal) {
+    return { images, downscaled: 0, dropped: 0 };
+  }
+
+  const next = images.slice();
+  let downscaled = 0;
+  // Pass 1: downscale older images (keep newest at full resolution).
+  for (let i = 0; i < next.length - 1; i++) {
+    if (opts?.signal?.aborted) break;
+    const orig = next[i]!;
+    const thumb = await downscaleAttachmentToThumb(orig, {
+      platform: opts?.platform,
+      preferPureTs: opts?.preferPureTs,
+      signal: opts?.signal,
+    }).catch(() => orig);
+    if (thumb.data.length < orig.data.length) {
+      next[i] = thumb;
+      downscaled++;
+    }
+  }
+
+  if (totalBytes(next) <= maxTotal) {
+    return { images: next, downscaled, dropped: 0 };
+  }
+
+  // Pass 2: keep newest images that fit within the total budget.
+  const kept: ImageAttachment[] = [];
+  let used = 0;
+  for (let i = next.length - 1; i >= 0; i--) {
+    const img = next[i]!;
+    if (used + img.data.length <= maxTotal) {
+      kept.unshift(img);
+      used += img.data.length;
+    }
+  }
+
+  if (kept.length === 0 && next.length > 0 && !opts?.signal?.aborted) {
+    const newest = next[next.length - 1]!;
+    const thumb = await downscaleAttachmentToThumb(newest, {
+      platform: opts?.platform,
+      preferPureTs: opts?.preferPureTs,
+      signal: opts?.signal,
+    }).catch(() => newest);
+    if (thumb.data.length <= maxTotal) {
+      kept.push(thumb);
+      if (thumb.data.length < newest.data.length) downscaled++;
+    }
+  }
+
+  return { images: kept, downscaled, dropped: images.length - kept.length };
+}
+
 /** Externalized TTL-pruned frame directory under `<jeoConfigDir>/tmp-frames/`. */
 export function tmpFramesDir(env: NodeJS.ProcessEnv = process.env): string {
   const home = jeoEnv("CONFIG_DIR", env) || path.join(os.homedir(), ".jeo");
@@ -568,6 +688,20 @@ export async function saveExternalFrame(
     return filename;
   } catch {
     return undefined;
+  }
+}
+
+export async function readExternalFrame(
+  ref: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Buffer | null> {
+  if (!ref || path.basename(ref) !== ref || !/^[a-zA-Z0-9._-]+$/.test(ref) || ref.includes("..")) {
+    return null;
+  }
+  try {
+    return await fs.readFile(path.join(tmpFramesDir(env), ref));
+  } catch {
+    return null;
   }
 }
 

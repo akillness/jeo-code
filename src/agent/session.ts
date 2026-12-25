@@ -1,6 +1,8 @@
 import type { Message } from "./loop";
+import type { ImageAttachment } from "../ai/types";
 import type { TaskSubEvent } from "./task-tool";
 import { getLocalJeoDir } from "./state";
+import { readExternalFrame } from "./cua/capture";
 import * as fs from "node:fs/promises";
 import { constants } from "node:fs";
 import * as path from "node:path";
@@ -171,15 +173,59 @@ export interface PersistMessageOptions {
 
 function sanitizeMessageForPersistence(message: Message, persistScreenshots: boolean): Record<string, unknown> {
   if (persistScreenshots || !message.images?.length) return message as unknown as Record<string, unknown>;
-  const { images, ...rest } = message;
-  const imageRefs = images.map(img => ({
+  const keptImages = message.images.filter(img => img.source !== "screenshot");
+  const strippedShots = message.images.filter(img => img.source === "screenshot");
+  if (strippedShots.length === 0) return message as unknown as Record<string, unknown>;
+  const { images: _oldImages, ...rest } = message;
+  const imageRefs = strippedShots.map(img => ({
     mediaType: img.mediaType,
+    source: "screenshot" as const,
     ...(img.ref ? { ref: img.ref } : {}),
     ...(img.width !== undefined ? { width: img.width } : {}),
     ...(img.height !== undefined ? { height: img.height } : {}),
     ...(img.hash ? { hash: img.hash } : {}),
+    ...(img.detail ? { detail: img.detail } : {}),
+    ...(img.epoch !== undefined ? { epoch: img.epoch } : {}),
   }));
-  return { ...rest, imageRefs };
+  return {
+    ...rest,
+    ...(keptImages.length > 0 ? { images: keptImages } : {}),
+    imageRefs,
+  };
+}
+
+async function rehydrateSessionMessage(rawMsg: unknown): Promise<Message> {
+  if (!rawMsg || typeof rawMsg !== "object") return rawMsg as Message;
+  const rec = rawMsg as Record<string, unknown>;
+  if (!Array.isArray(rec.imageRefs) || rec.imageRefs.length === 0) {
+    return rawMsg as Message;
+  }
+  const { imageRefs, ...rest } = rec;
+  const existing = Array.isArray(rest.images) ? (rest.images as ImageAttachment[]) : [];
+  const rehydrated: ImageAttachment[] = [];
+  for (const item of imageRefs) {
+    if (!item || typeof item !== "object") continue;
+    const refObj = item as Record<string, unknown>;
+    if (typeof refObj.ref !== "string" || !refObj.ref) continue;
+    const bytes = await readExternalFrame(refObj.ref);
+    if (!bytes) continue;
+    rehydrated.push({
+      mediaType: typeof refObj.mediaType === "string" ? refObj.mediaType : "image/jpeg",
+      data: bytes.toString("base64"),
+      source: "screenshot",
+      ref: refObj.ref,
+      ...(typeof refObj.width === "number" && Number.isFinite(refObj.width) ? { width: refObj.width } : {}),
+      ...(typeof refObj.height === "number" && Number.isFinite(refObj.height) ? { height: refObj.height } : {}),
+      ...(typeof refObj.hash === "string" ? { hash: refObj.hash } : {}),
+      ...(refObj.detail === "high" || refObj.detail === "low" || refObj.detail === "auto" ? { detail: refObj.detail } : {}),
+      ...(typeof refObj.epoch === "number" && Number.isFinite(refObj.epoch) ? { epoch: refObj.epoch } : {}),
+    });
+  }
+  const merged = [...existing, ...rehydrated];
+  return {
+    ...rest,
+    ...(merged.length > 0 ? { images: merged } : {}),
+  } as unknown as Message;
 }
 
 export async function appendMessage(
@@ -378,8 +424,9 @@ export async function loadSession(
         if (entry.type === "session" && !header) {
           header = entry as SessionHeader;
         } else if (entry.type === "message") {
-          rawMessages.push(entry.message);
-          timeline.push(entry as SessionEntry);
+          const msg = await rehydrateSessionMessage(entry.message);
+          rawMessages.push(msg);
+          timeline.push({ ...(entry as SessionEntry), message: msg });
         } else if (entry.type === "parent_response" && typeof entry.id === "string" && entry.id &&
                    entry.message && entry.message.role === "assistant" && typeof entry.message.content === "string") {
           timeline.push(entry as ParentResponseEntry);

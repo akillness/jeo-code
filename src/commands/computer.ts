@@ -13,6 +13,7 @@ import {
 } from "../agent/cua/coords";
 import {
   encodeImageToPareto,
+  enforceResultImageBudget,
   isWaylandSession,
   saveExternalFrame,
 } from "../agent/cua/capture";
@@ -74,6 +75,7 @@ export interface ExecuteComputerOptions {
   cwd?: string;
   captureAfterDefault?: boolean;
   activeApp?: string;
+  bundleId?: string;
   secureInputEnabled?: boolean;
   /** Internal flag used when a batch sub-action already passed policy/enabled checks. */
   skipRiskPolicy?: boolean;
@@ -87,7 +89,11 @@ export interface ComputerActionResult {
   diffPct?: number;
   hash?: string;
   dtMs?: number;
+  mutationMayHaveOccurred?: boolean;
 }
+
+export const MAX_BATCH_ACTIONS = 30;
+const MAC_ACCESSIBILITY_WARNING_RE = /accessibility privileges not enabled|not allowed assistive access/i;
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const READ_ONLY_ACTIONS = new Set<string>(["screenshot", "wait", "screen_info"]);
@@ -104,12 +110,12 @@ const MUTATING_ACTIONS = new Set<string>([
   "keypress",
 ]);
 
-let lastCapturedPixels: FramePixels | undefined;
+const lastCapturedPixelsByDisplay = new Map<number, FramePixels>();
 let lastActionFinishedMs = 0;
 
 /** Reset runtime frame/clock state (used by deterministic tests). */
 export function resetComputerRuntimeState(): void {
-  lastCapturedPixels = undefined;
+  lastCapturedPixelsByDisplay.clear();
   lastActionFinishedMs = 0;
   displayRegistry.clear();
   cuaRiskPolicy.clear();
@@ -433,13 +439,16 @@ async function captureScreenOnce(
   const res = await runCommand(cmd, { signal: opts?.signal, timeoutMs: opts?.timeoutMs });
   if (!res.success) {
     await fs.unlink(screenPath).catch(() => {});
-    return { success: false, error: `Failed to capture screenshot: ${res.stderr}` };
+    const hint = isMac
+      ? " Check macOS System Settings -> Privacy & Security -> Screen Recording permission for the host terminal/app."
+      : "";
+    return { success: false, error: `Failed to capture screenshot: ${res.stderr}${hint}` };
   }
 
   try {
     const rawBytes = await fs.readFile(screenPath);
     await fs.unlink(screenPath).catch(() => {});
-    const encoded = await encodeImageToPareto(rawBytes, { platform });
+    const encoded = await encodeImageToPareto(rawBytes, { platform, signal: opts?.signal });
     const base64 = encoded.bytes.toString("base64");
     const isDummy = !encoded.width || !encoded.height;
     const now = Date.now();
@@ -449,7 +458,7 @@ async function captureScreenOnce(
       return {
         success: true,
         isDummy: true,
-        image: { mediaType: encoded.mediaType, data: base64 },
+        image: { mediaType: encoded.mediaType, data: base64, source: "screenshot" },
         dtMs,
       };
     }
@@ -490,7 +499,8 @@ async function captureScreenOnce(
       capturedAtMs: now,
     });
 
-    const delta = encoded.pixels ? computeTileDiff(lastCapturedPixels, encoded.pixels) : undefined;
+    const prevPixels = lastCapturedPixelsByDisplay.get(matchedDisplay.display);
+    const delta = encoded.pixels ? computeTileDiff(prevPixels, encoded.pixels) : undefined;
     const ref = await saveExternalFrame(encoded.bytes, encoded.mediaType);
 
     return {
@@ -504,6 +514,7 @@ async function captureScreenOnce(
       image: {
         mediaType: encoded.mediaType,
         data: base64,
+        source: "screenshot",
         width: encoded.width,
         height: encoded.height,
         detail: "high",
@@ -522,7 +533,8 @@ async function runPostActionCapture(
   opts: ExecuteComputerOptions | undefined,
   explicit: boolean,
 ): Promise<{ ok: boolean; error?: string; image?: ImageAttachment; note: string; diffPct?: number; hash?: string; dtMs?: number }> {
-  const prevPixels = lastCapturedPixels;
+  const displayKey = action.display !== undefined ? Math.round(action.display) : displayRegistry.lastActiveDisplay;
+  const prevPixels = lastCapturedPixelsByDisplay.get(displayKey);
   const settled = await smartSettleCapture(
     () => captureScreenOnce(action.display, { signal: opts?.signal, timeoutMs: opts?.timeoutMs }),
     {
@@ -536,7 +548,10 @@ async function runPostActionCapture(
     if (explicit) return { ok: false, error: settled.frame.error ?? "Post-action screenshot failed.", note: "" };
     return { ok: true, note: settled.frame.error ? ` (auto-capture skipped: ${settled.frame.error})` : "" };
   }
-  if (settled.frame.pixels) lastCapturedPixels = settled.frame.pixels;
+  if (settled.frame.pixels) {
+    const storeKey = settled.frame.display?.display ?? displayKey;
+    lastCapturedPixelsByDisplay.set(storeKey, settled.frame.pixels);
+  }
   const img = settled.frame.image;
   if (settled.frame.isDummy) {
     return { ok: true, image: img, note: "\nScreenshot captured." };
@@ -634,8 +649,11 @@ export async function executeComputerAction(
     }
     const decision = cuaRiskPolicy.evaluate(action, {
       activeApp: opts?.activeApp ?? probe.activeApp,
+      bundleId: opts?.bundleId ?? probe.bundleId,
       windowKey: probe.windowKey,
       secureInputEnabled: probe.secureInputEnabled,
+      probeFailed: probe.probeFailed,
+      probeError: probe.probeError,
     });
     if (!decision.allowed) {
       const err = decision.reason ?? "Action blocked by computer-use risk policy.";
@@ -650,9 +668,15 @@ export async function executeComputerAction(
 
   const finalizeMutating = async (
     baseOutput: string,
-    cmdRes: { success: boolean; stderr: string },
+    cmdRes: { success: boolean; stdout: string; stderr: string },
     failPrefix: string,
   ): Promise<ComputerActionResult> => {
+    const combinedOutput = `${cmdRes.stderr}\n${cmdRes.stdout}`;
+    if (isMac && MAC_ACCESSIBILITY_WARNING_RE.test(combinedOutput)) {
+      const err = `${failPrefix}: Accessibility privileges are not enabled for the host terminal/app. Grant permission in macOS System Settings -> Privacy & Security -> Accessibility and relaunch.`;
+      await logAudit(action, false, err, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
+      return { success: false, output: "", error: err };
+    }
     if (!cmdRes.success) {
       const err = `${failPrefix}: ${cmdRes.stderr}`;
       await logAudit(action, false, err, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
@@ -665,8 +689,10 @@ export async function executeComputerAction(
     }
     const post = await runPostActionCapture(action, opts, action.captureAfter === true);
     if (!post.ok) {
-      await logAudit(action, false, post.error, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
-      return { success: false, output: baseOutput, error: post.error };
+      // Input already executed: return success + warning + mutationMayHaveOccurred so callers do not double-click.
+      const warn = `\n[warning: post-action screenshot capture failed (${post.error ?? "unknown error"}); action already executed — verify state before retrying]`;
+      await logAudit(action, true, post.error, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
+      return { success: true, output: `${baseOutput}${warn}`, mutationMayHaveOccurred: true };
     }
     await logAudit(action, true, undefined, { cwd: opts?.cwd, durationMs: Date.now() - startedAt, diffPct: post.diffPct });
     return {
@@ -694,7 +720,10 @@ export async function executeComputerAction(
         await logAudit(action, false, cap.error, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
         return { success: false, output: "", error: cap.error ?? "Failed to capture screenshot." };
       }
-      if (cap.pixels) lastCapturedPixels = cap.pixels;
+      if (cap.pixels) {
+        const storeKey = cap.display?.display ?? (action.display !== undefined ? Math.round(action.display) : 1);
+        lastCapturedPixelsByDisplay.set(storeKey, cap.pixels);
+      }
       await logAudit(action, true, undefined, { cwd: opts?.cwd, durationMs: Date.now() - startedAt, diffPct: cap.diffPct });
       if (cap.isDummy) {
         return { success: true, output: "Screenshot captured.", images: [cap.image] };
@@ -833,13 +862,13 @@ export async function executeComputerAction(
       if (dx === 0 && dy === 0) return { success: true, output: "Scroll skipped (zero deltas)." };
       let cmd: string[];
       if (isMac) {
-        // Quartz line scroll events (cliclick's w: only waits).
+        // Quartz line scroll events via non-variadic CGEventCreateScrollWheelEvent2 (cliclick's w: only waits).
         cmd = [
           "/usr/bin/osascript",
           "-l",
           "JavaScript",
           "-e",
-          `ObjC.import('Cocoa'); var event = $.CGEventCreateScrollWheelEvent(null, 1, 2, ${dy}, ${dx}); $.CGEventPost(0, event);`,
+          `ObjC.import('Cocoa'); var event = $.CGEventCreateScrollWheelEvent2(null, 1, 2, ${dy}, ${dx}, 0); $.CGEventPost(0, event);`,
         ];
       } else {
         // Bounded argv with `--repeat` + `--delay 1` instead of spamming N click tokens.
@@ -896,8 +925,13 @@ export async function executeComputerAction(
       if (!action.actions || !Array.isArray(action.actions)) {
         return { success: false, output: "", error: "Missing actions array for batch action." };
       }
+      if (action.actions.length > MAX_BATCH_ACTIONS) {
+        const err = `Batch exceeds maximum allowed length of ${MAX_BATCH_ACTIONS} actions (got ${action.actions.length}).`;
+        await logAudit(action, false, err, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
+        return { success: false, output: "", error: err };
+      }
       const results: string[] = [];
-      const images: ImageAttachment[] = [];
+      let images: ImageAttachment[] = [];
       let lastSub: ComputerAction | undefined;
       let ranMutating = false;
 
@@ -949,17 +983,28 @@ export async function executeComputerAction(
       let diffPct: number | undefined;
       let hash: string | undefined;
       let dtMs: number | undefined;
+      let mutationMayHaveOccurred: boolean | undefined;
       if (wantFinalCapture) {
         const post = await runPostActionCapture(action, opts, action.captureAfter === true);
         if (!post.ok) {
-          await logAudit(action, false, post.error, { cwd: opts?.cwd, durationMs: Date.now() - startedAt });
-          return { success: false, output: results.join("\n"), error: post.error, images };
+          // Mutating batch steps already executed: return success + warning + mutationMayHaveOccurred.
+          results.push(`[warning: post-action screenshot capture failed (${post.error ?? "unknown error"}); action already executed — verify state before retrying]`);
+          mutationMayHaveOccurred = true;
+        } else {
+          if (post.image) images.push(post.image);
+          if (post.note) results.push(post.note.trim());
+          diffPct = post.diffPct;
+          hash = post.hash;
+          dtMs = post.dtMs;
         }
-        if (post.image) images.push(post.image);
-        if (post.note) results.push(post.note.trim());
-        diffPct = post.diffPct;
-        hash = post.hash;
-        dtMs = post.dtMs;
+      }
+
+      if (images.length > 0) {
+        const budgeted = await enforceResultImageBudget(images, { signal: opts?.signal });
+        images = budgeted.images;
+        if (budgeted.downscaled > 0 || budgeted.dropped > 0) {
+          results.push(`[image budget: downscaled ${budgeted.downscaled}, omitted ${budgeted.dropped} older screenshot(s) to stay under frame limit]`);
+        }
       }
 
       await logAudit(action, true, undefined, { cwd: opts?.cwd, durationMs: Date.now() - startedAt, diffPct });
@@ -970,6 +1015,7 @@ export async function executeComputerAction(
         ...(diffPct !== undefined ? { diffPct } : {}),
         ...(hash ? { hash } : {}),
         ...(dtMs !== undefined ? { dtMs } : {}),
+        ...(mutationMayHaveOccurred ? { mutationMayHaveOccurred } : {}),
       };
     }
 

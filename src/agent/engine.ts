@@ -16,7 +16,7 @@ import { extractDoneReasonFromRecord, nativeToolSchemasFor, normalizeNativeToolN
 import { readTool, writeTool, editTool, bashTool, findTool, searchTool, lsTool, mkdirTool, deleteTool, bisectTool, type ToolResult } from "./tools";
 import { calcTool } from "./calc-tool";
 import { webSearchTool, setWebSearchActiveModel } from "./web-search";
-import { executeComputerAction, type ComputerActionResult } from "../commands/computer";
+import { executeComputerAction, MAX_BATCH_ACTIONS, type ComputerActionResult } from "../commands/computer";
 import { compactScreenshotHistory, DEFAULT_MAX_HISTORY_IMAGE_BYTES, historyImageBytes } from "./cua/image-compaction";
 import { floorCentisec } from "./cua/delta";
 import { createAstGrepTool } from "./ast-grep-tool";
@@ -840,11 +840,11 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       const durMs = typeof args?.duration === "number" && Number.isFinite(args.duration) ? Math.max(0, args.duration) * 1000 : 0;
       const settleMs = typeof args?.maxSettleMs === "number" && Number.isFinite(args.maxSettleMs) ? Math.max(0, args.maxSettleMs) : 0;
       const batchMs = Array.isArray(args?.actions)
-        ? args.actions.slice(0, 30).reduce((sum: number, sub: any) => {
+        ? args.actions.slice(0, MAX_BATCH_ACTIONS).reduce((sum: number, sub: any) => {
             const sd = typeof sub?.duration === "number" && Number.isFinite(sub.duration) ? Math.max(0, sub.duration) * 1000 : 0;
             const ss = typeof sub?.maxSettleMs === "number" && Number.isFinite(sub.maxSettleMs) ? Math.max(0, sub.maxSettleMs) : 0;
             return sum + sd + ss + 15_000;
-          }, 0)
+          }, 0) + 15_000
         : 0;
       return Math.max(Math.min(base, 60_000), durMs + settleMs + batchMs + 30_000);
     }
@@ -1323,6 +1323,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   let lastScreenHash = "";
   let lastCuaCallKey = "";
   let consecutiveSameCuaCall = 0;
+  let cuaCapWarnedKey = "";
   let lastCuaMutatingMs = 0;
   // Invalid-tool-call guard: a model that returns JSON without a usable `tool`
   // field can't drive the loop at all — surface that clearly instead of looping.
@@ -1406,6 +1407,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         recentStepSigs.length = 0;
         lastCuaCallKey = "";
         consecutiveSameCuaCall = 0;
+        cuaCapWarnedKey = "";
         budget.noteSteer?.();
         lastProgressAt = Date.now(); // fresh instruction = fresh progress window
       }
@@ -2077,7 +2079,8 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         : hashSignature(`${c.tool}:${JSON.stringify(c.arguments ?? {})}`),
     );
     // Hard ceiling on consecutive identical CUA calls independent of `lastScreenEpoch`
-    // so animated ads/video cannot defeat loop termination.
+    // so animated ads/video cannot defeat loop termination. Emits a corrective warning
+    // before hard-stopping so legitimate counters/checkboxes/polls can recover or finish.
     if (toolCalls.length === 1 && toolCalls[0]!.tool === "computer") {
       const rawCuaAction = String(toolCalls[0]!.arguments?.action ?? "");
       const cuaKey = hashSignature(`computer:${JSON.stringify(toolCalls[0]!.arguments ?? {})}`);
@@ -2085,18 +2088,39 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       else {
         lastCuaCallKey = cuaKey;
         consecutiveSameCuaCall = 1;
+        cuaCapWarnedKey = "";
       }
       const isPoll = rawCuaAction === "screenshot" || rawCuaAction === "wait" || rawCuaAction === "scroll";
       const isClick = rawCuaAction === "click" || rawCuaAction === "double_click" || rawCuaAction === "right_click" || rawCuaAction === "middle_click" || rawCuaAction === "triple_click";
-      if (isPoll && consecutiveSameCuaCall > GUARD_LIMITS.MAX_CUA_SAME_POLL) {
-        return await consolidateStop(`repeated computer '${rawCuaAction}' ${consecutiveSameCuaCall}× consecutively (hard anti-loop cap ${GUARD_LIMITS.MAX_CUA_SAME_POLL})`, "repeat");
-      }
-      if (isClick && consecutiveSameCuaCall > GUARD_LIMITS.MAX_CUA_SAME_CLICK) {
-        return await consolidateStop(`repeated computer '${rawCuaAction}' at the same coordinates ${consecutiveSameCuaCall}× consecutively (hard anti-loop cap ${GUARD_LIMITS.MAX_CUA_SAME_CLICK})`, "repeat");
+      const overPollCap = isPoll && consecutiveSameCuaCall > GUARD_LIMITS.MAX_CUA_SAME_POLL;
+      const overClickCap = isClick && consecutiveSameCuaCall > GUARD_LIMITS.MAX_CUA_SAME_CLICK;
+      if (overPollCap || overClickCap) {
+        const cap = overPollCap ? GUARD_LIMITS.MAX_CUA_SAME_POLL : GUARD_LIMITS.MAX_CUA_SAME_CLICK;
+        if (cuaCapWarnedKey !== cuaKey) {
+          cuaCapWarnedKey = cuaKey;
+          pushAssistantTurn(history, responseText, reasonBuf, artifactBuf);
+          history.push({
+            role: "user",
+            content:
+              `Warning: you have issued the same computer '${rawCuaAction}' call ${consecutiveSameCuaCall}× consecutively (cap ${cap}) — this call was NOT executed. ` +
+              `If the task is complete, reply {"tool":"done","arguments":{"reason":"<summary of what was accomplished>"}}; ` +
+              `otherwise try a genuinely different action or target coordinates. Repeating it again will end the turn.`,
+          });
+          ev.onNotice?.(`computer '${rawCuaAction}' reached consecutive cap (${cap}) — sent corrective warning before stopping`);
+          step++;
+          continue;
+        }
+        return await consolidateStop(
+          overPollCap
+            ? `repeated computer '${rawCuaAction}' ${consecutiveSameCuaCall}× consecutively (hard anti-loop cap ${cap})`
+            : `repeated computer '${rawCuaAction}' at the same coordinates ${consecutiveSameCuaCall}× consecutively (hard anti-loop cap ${cap})`,
+          "repeat",
+        );
       }
     } else {
       lastCuaCallKey = "";
       consecutiveSameCuaCall = 0;
+      cuaCapWarnedKey = "";
     }
     // Coarse per-call TARGET (e.g. `edit src/x.ts`) — feeds the budget's novelty rule
     // separately from the exact-args digest above. A model that keeps rewriting the
@@ -2117,13 +2141,21 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
 
 
     const sig = callSigs.length === 1 ? callSigs[0] : hashSignature(callSigs.join(" | "));
+    const isCuaExemptRepeat =
+      toolCalls.length > 0 &&
+      toolCalls.every(c => c.tool === "computer" && (c.arguments?.action === "screenshot" || c.arguments?.action === "wait"));
     const replayingElidedReadOnlyBatch =
       elidedReadReplaySig === sig &&
       toolCalls.every(call => READONLY_TOOL_NAMES[call.tool] === true);
     // The exemption is tied to the next valid tool-call decision, not to a later
     // matching call. A changed, mutating, or unknown-tool batch consumes it too.
     elidedReadReplaySig = null;
-    if (replayingElidedReadOnlyBatch) {
+    if (isCuaExemptRepeat) {
+      // Never fabricate "result has not changed" for screenshot/wait without checking the screen;
+      // MAX_CUA_SAME_POLL bounds runaway polling with a warning before hard-stopping.
+      repeatCount = 1;
+      lastSig = sig;
+    } else if (replayingElidedReadOnlyBatch) {
       repeatCount = 1;
       lastSig = sig;
     } else if (sig === lastSig) repeatCount++;
@@ -2131,7 +2163,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       repeatCount = 1;
       lastSig = sig;
     }
-    if (repeatCount === 2 || repeatCount === MAX_REPEAT - 1) {
+    if (!isCuaExemptRepeat && (repeatCount === 2 || repeatCount === MAX_REPEAT - 1)) {
       const single = toolCalls.length === 1;
       const what = single ? `'${toolCalls[0].tool}' call` : "tool batch";
       const hint = single ? repeatHint(toolCalls[0].tool, lastResults[0]) : "Its results have not changed.";
@@ -2150,7 +2182,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       step++;
       continue;
     }
-    if (repeatCount >= MAX_REPEAT) {
+    if (!isCuaExemptRepeat && repeatCount >= MAX_REPEAT) {
       const what = toolCalls.length === 1 ? `the same '${toolCalls[0].tool}' call` : "the same tool calls";
       return await consolidateStop(`repeated ${what} ${MAX_REPEAT}× even after explicit corrections (the model never signaled done)`, "repeat");
     }
@@ -2162,8 +2194,10 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     // cycles through ≤2 distinct step signatures: ONE corrective bounce (skip
     // execution — a repeated mutating call must not run again merely to be
     // detected), then stop if the spin survives the explicit correction.
-    recentStepSigs.push(sig);
-    if (recentStepSigs.length > CYCLE_WINDOW) recentStepSigs.shift();
+    if (!(isCuaExemptRepeat && toolCalls.length === 1 && sig === lastSig)) {
+      recentStepSigs.push(sig);
+      if (recentStepSigs.length > CYCLE_WINDOW) recentStepSigs.shift();
+    }
     if (recentStepSigs.length === CYCLE_WINDOW && new Set(recentStepSigs).size <= 2) {
       if (!cycleBounceUsed) {
         cycleBounceUsed = true;
@@ -2333,9 +2367,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
                 cuaDiffPct = cuaRes.diffPct;
                 cuaHash = cuaRes.hash;
                 cuaDtMs = cuaRes.dtMs;
-                if (cuaRes.diffPct !== undefined && cuaRes.diffPct >= 1.5) {
-                  lastScreenEpoch++;
-                } else if (cuaRes.hash && cuaRes.diffPct === undefined && cuaRes.hash !== lastScreenHash) {
+                if ((cuaRes.diffPct !== undefined && cuaRes.diffPct > 0) || (Boolean(cuaRes.hash) && cuaRes.hash !== lastScreenHash)) {
                   lastScreenEpoch++;
                 }
                 if (cuaRes.hash) lastScreenHash = cuaRes.hash;

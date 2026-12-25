@@ -25,6 +25,7 @@ function makeShot(id: number, sizeBytes = 120_000): ImageAttachment {
   return {
     mediaType: "image/jpeg",
     data: String.fromCharCode(65 + (id % 26)).repeat(sizeBytes),
+    source: "screenshot",
     width: 1184,
     height: 768,
     detail: "high",
@@ -156,7 +157,7 @@ describe("Watermarked Epoch Screenshot Compaction & Session Media Hygiene", () =
       const msg: Message = {
         role: "user",
         content: "Tool [computer] result (ok): shot",
-        images: [{ mediaType: "image/jpeg", data: rawData, width: 1184, height: 768, hash: "abcd1234", ref: "abcd1234.jpg" }],
+        images: [{ mediaType: "image/jpeg", data: rawData, source: "screenshot", width: 1184, height: 768, hash: "abcd1234", ref: "abcd1234.jpg" }],
       };
       await appendMessages(id, [msg], dir);
       // In-memory message stays untouched.

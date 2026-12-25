@@ -277,5 +277,14 @@ export function toolTarget(tool: string, rawArgs: unknown): string {
   if (t === "find") { const g = str("globPattern", "pattern"); return g ? `find ${g}` : "find"; }
   if (t === "search") { const p = str("pattern"); return p ? `search ${p}` : "search"; }
   if (t === "task") { const r = str("role"); return r ? `task ${r}` : "task"; }
+  if (t === "computer") {
+    const act = str("action") || "action";
+    const x = typeof a.x === "number" && Number.isFinite(a.x) ? Math.round(a.x) : undefined;
+    const y = typeof a.y === "number" && Number.isFinite(a.y) ? Math.round(a.y) : undefined;
+    const k = str("key");
+    if (x !== undefined && y !== undefined) return `computer:${act}@${x},${y}`;
+    if (k) return `computer:${act}:${k}`;
+    return `computer:${act}`;
+  }
   return tool || "tool";
 }

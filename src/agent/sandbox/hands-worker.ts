@@ -88,19 +88,29 @@ export async function runHandsWorker(options: HandsWorkerOptions): Promise<void>
       return { success: false, output: "", error: `eval child failed: ${String(error)}` };
     } finally { clearTimeout(timer); }
   };
+  // Strip public `computer` from the guest spread so only parent-mediated `__computer` exists.
+  const { computer: _dropPublicComputer, ...safeDefaultTools } = DEFAULT_TOOLS;
   const tools: Record<string, ToolHandler> = {
-    ...DEFAULT_TOOLS,
+    ...safeDefaultTools,
     eval: evaluate,
     job: createJobTool(jobs),
     monitor: createMonitorTool(monitors),
     goal: createGoalTool(),
     // Private (not a model tool): consent comes only from the trusted parent wrapper.
-    __computer: async (args): Promise<ToolResult> => {
+    // Never calls `reset()` so a user/host triggerStop() cannot be overridden by a tool call.
+    __computer: async (args, hcwd, _onProgress, signal): Promise<ToolResult> => {
       if (typeof args.enabled !== "boolean") return { success: false, output: "", error: "__computer requires boolean enabled" };
       if (!args.action || typeof args.action !== "object" || Array.isArray(args.action)) return { success: false, output: "", error: "Expected a computer action object." };
-      computerSupervisor.setKillSwitchLive(true);
-      computerSupervisor.heartbeat();
-      return executeComputerAction(args.action as any, { enabledOverride: args.enabled });
+      if (args.enabled) {
+        if (computerSupervisor.isSuspended) {
+          return { success: false, output: "", error: "Action blocked by fail-closed supervisor (kill switch not live, heartbeat stale, or suspended)." };
+        }
+        computerSupervisor.setKillSwitchLive(true);
+        computerSupervisor.heartbeat();
+      } else {
+        computerSupervisor.stopHostHeartbeat();
+      }
+      return executeComputerAction(args.action as any, { enabledOverride: args.enabled, cwd: hcwd, signal });
     },
     __plan_approve: createApproveTool(),
     __workflow: createWorkflowStateTool(),
@@ -147,10 +157,20 @@ export async function runHandsWorker(options: HandsWorkerOptions): Promise<void>
         } else if (!Object.hasOwn(tools, request.tool)) {
           result = { success: false, output: "", error: `Unknown or unavailable hands tool: ${request.tool}` };
         } else {
-          result = await tools[request.tool]!(request.args, request.cwd ? path.resolve(options.cwd, request.cwd) : options.cwd, partial => {
-            try { void options.output(encodeHandsFrame({ id: request.id, type: "progress", text: partial })); }
-            catch { /* The bounded final result reports oversized output; progress is cosmetic. */ }
-          });
+          const reqAbort = new AbortController();
+          try {
+            result = await tools[request.tool]!(
+              request.args,
+              request.cwd ? path.resolve(options.cwd, request.cwd) : options.cwd,
+              partial => {
+                try { void options.output(encodeHandsFrame({ id: request.id, type: "progress", text: partial })); }
+                catch { /* The bounded final result reports oversized output; progress is cosmetic. */ }
+              },
+              reqAbort.signal,
+            );
+          } finally {
+            reqAbort.abort();
+          }
         }
       } catch (error) { result = { success: false, output: "", error: String(error), mutationMayHaveOccurred: true }; }
       await output(request.id, result);

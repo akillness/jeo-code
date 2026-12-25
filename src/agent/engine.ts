@@ -16,8 +16,9 @@ import { extractDoneReasonFromRecord, nativeToolSchemasFor, normalizeNativeToolN
 import { readTool, writeTool, editTool, bashTool, findTool, searchTool, lsTool, mkdirTool, deleteTool, bisectTool, type ToolResult } from "./tools";
 import { calcTool } from "./calc-tool";
 import { webSearchTool, setWebSearchActiveModel } from "./web-search";
-import { executeComputerAction } from "../commands/computer";
-import { computerSupervisor } from "./computer-supervisor";
+import { executeComputerAction, type ComputerActionResult } from "../commands/computer";
+import { compactScreenshotHistory, DEFAULT_MAX_HISTORY_IMAGE_BYTES, historyImageBytes } from "./cua/image-compaction";
+import { floorCentisec } from "./cua/delta";
 import { createAstGrepTool } from "./ast-grep-tool";
 import { createAstEditTool } from "./ast-edit-tool";
 import { createLspTool } from "./lsp-tool";
@@ -157,16 +158,9 @@ export const DEFAULT_TOOLS: Record<string, ToolHandler> = {
   mkdir: (a, cwd, _onProgress, signal) => mkdirTool(a.dirPath ?? a.path ?? a.dir, cwd, signal),
   delete: (a, cwd, _onProgress, signal) => deleteTool(a.path ?? a.filePath ?? a.targetPath ?? a.dirPath, cwd, !!(a.recursive ?? a.r), signal),
   web_search: (a, cwd) => webSearchTool(a, cwd),
-  // Interactive-loop parity with the one-shot `jeo computer` CLI (see
-  // src/commands/computer.ts's runComputerCommand): arm the fail-closed
-  // supervisor and refresh its heartbeat immediately before EVERY call, so the
-  // kill-switch/heartbeat gate inside executeComputerAction passes for an
-  // actively-invoked tool call — it is never "always on" between calls.
-  computer: (a) => {
-    computerSupervisor.setKillSwitchLive(true);
-    computerSupervisor.heartbeat();
-    return executeComputerAction(a as any);
-  },
+  // Forward caller cwd + AbortSignal. Supervisor liveness is owned by the host
+  // (`/computer on|off` or CLI runner) — never self-armed inside the tool handler.
+  computer: (a, cwd, _onProgress, signal) => executeComputerAction(a as any, { cwd, signal }),
   ast_grep: createAstGrepTool(),
   ast_edit: createAstEditTool(),
   lsp: createLspTool(),
@@ -230,7 +224,7 @@ const MUTATING_DEBUG_ACTIONS: Record<string, true> = {
 function computerActionMayAffectState(action: unknown): boolean {
   if (!action || typeof action !== "object") return true;
   const value = action as { action?: unknown; actions?: unknown };
-  if (value.action === "screenshot" || value.action === "wait") return false;
+  if (value.action === "screenshot" || value.action === "wait" || value.action === "screen_info") return false;
   if (value.action === "batch") {
     return !Array.isArray(value.actions) || value.actions.some(computerActionMayAffectState);
   }
@@ -836,12 +830,24 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   let lastCallUsage: { inputTokens: number; outputTokens: number } | undefined;
   let sawUsage = false;
   const finish = (r: AgentLoopResult): AgentLoopResult => (sawUsage ? { ...r, usage: { ...acc } } : r);
-  const WATCHDOG_EXEMPT_TOOLS = new Set(["task", "subagent", "approve", "eval", "job", "monitor", "debug", "computer", "sandbox_request"]);
+  const WATCHDOG_EXEMPT_TOOLS = new Set(["task", "subagent", "approve", "eval", "job", "monitor", "debug", "sandbox_request"]);
   const toolWatchdogMs = (tool: string, args: Record<string, any> | undefined): number => {
     if (WATCHDOG_EXEMPT_TOOLS.has(tool)) return 0;
     const raw = jeoEnv("TOOL_TIMEOUT_MS");
     const base = raw !== undefined && raw.trim() !== "" ? Number(raw) : 180_000;
     if (!Number.isFinite(base) || base <= 0) return 0;
+    if (tool === "computer") {
+      const durMs = typeof args?.duration === "number" && Number.isFinite(args.duration) ? Math.max(0, args.duration) * 1000 : 0;
+      const settleMs = typeof args?.maxSettleMs === "number" && Number.isFinite(args.maxSettleMs) ? Math.max(0, args.maxSettleMs) : 0;
+      const batchMs = Array.isArray(args?.actions)
+        ? args.actions.slice(0, 30).reduce((sum: number, sub: any) => {
+            const sd = typeof sub?.duration === "number" && Number.isFinite(sub.duration) ? Math.max(0, sub.duration) * 1000 : 0;
+            const ss = typeof sub?.maxSettleMs === "number" && Number.isFinite(sub.maxSettleMs) ? Math.max(0, sub.maxSettleMs) : 0;
+            return sum + sd + ss + 15_000;
+          }, 0)
+        : 0;
+      return Math.max(Math.min(base, 60_000), durMs + settleMs + batchMs + 30_000);
+    }
     const requested = Number(args?.timeoutMs ?? args?.stepTimeoutMs ?? NaN);
     if ((tool === "bash" || tool === "bisect") && Number.isFinite(requested) && requested > 0) {
       return Math.max(base, requested + 10_000);
@@ -1313,6 +1319,11 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
   const CYCLE_WINDOW = GUARD_LIMITS.CYCLE_WINDOW;
   const recentStepSigs: string[] = [];
   let cycleBounceUsed = false;
+  let lastScreenEpoch = 0;
+  let lastScreenHash = "";
+  let lastCuaCallKey = "";
+  let consecutiveSameCuaCall = 0;
+  let lastCuaMutatingMs = 0;
   // Invalid-tool-call guard: a model that returns JSON without a usable `tool`
   // field can't drive the loop at all — surface that clearly instead of looping.
   let invalidToolCalls = 0;
@@ -1393,6 +1404,8 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
         awaitingEmptySummary = false;
         consecutiveFailures = 0;
         recentStepSigs.length = 0;
+        lastCuaCallKey = "";
+        consecutiveSameCuaCall = 0;
         budget.noteSteer?.();
         lastProgressAt = Date.now(); // fresh instruction = fresh progress window
       }
@@ -1406,8 +1419,15 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     // into repeat loops while cost compounds. Deterministically elide the OLDEST
     // tool-result bodies once the estimate crosses the budget; recent evidence
     // and all assistant/user content stay intact.
-    if (historyTokens(history) > maxHistoryTokens) {
-      const res = trimToolResultsInPlace(history, { budgetTokens: maxHistoryTokens });
+    // Watermarked epoch screenshot compaction runs before token/byte mid-turn trimming
+    // so active epochs stay append-only for provider prefix caches and total bytes stay bounded.
+    const imgCompact = await compactScreenshotHistory(history);
+    if (imgCompact.compacted) {
+      ev.onNotice?.(`screenshot epoch ${imgCompact.epoch}: downscaled ${imgCompact.downscaled}, collapsed ${imgCompact.collapsed} older frame(s)`);
+    }
+
+    if (historyTokens(history) > maxHistoryTokens || historyImageBytes(history) > DEFAULT_MAX_HISTORY_IMAGE_BYTES) {
+      const res = trimToolResultsInPlace(history, { budgetTokens: maxHistoryTokens, maxHistoryImageBytes: DEFAULT_MAX_HISTORY_IMAGE_BYTES });
       if (res.trimmed > 0) {
         ev.onNotice?.(`context guard: elided ${res.trimmed} older tool result(s) mid-turn (~${Math.round(res.tokens / 1000)}k tokens kept)`);
       }
@@ -2051,7 +2071,33 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
     // every guard below compares/records digests, never megabyte strings. Hashing
     // once per call here (instead of joining full sigs, hashing, then re-hashing
     // inside budget.record) avoids re-scanning a large write body 3× per step.
-    const callSigs = toolCalls.map(c => hashSignature(`${c.tool}:${JSON.stringify(c.arguments ?? {})}`));
+    const callSigs = toolCalls.map(c =>
+      c.tool === "computer"
+        ? hashSignature(`computer:${JSON.stringify(c.arguments ?? {})}@epoch:${lastScreenEpoch}`)
+        : hashSignature(`${c.tool}:${JSON.stringify(c.arguments ?? {})}`),
+    );
+    // Hard ceiling on consecutive identical CUA calls independent of `lastScreenEpoch`
+    // so animated ads/video cannot defeat loop termination.
+    if (toolCalls.length === 1 && toolCalls[0]!.tool === "computer") {
+      const rawCuaAction = String(toolCalls[0]!.arguments?.action ?? "");
+      const cuaKey = hashSignature(`computer:${JSON.stringify(toolCalls[0]!.arguments ?? {})}`);
+      if (cuaKey === lastCuaCallKey) consecutiveSameCuaCall++;
+      else {
+        lastCuaCallKey = cuaKey;
+        consecutiveSameCuaCall = 1;
+      }
+      const isPoll = rawCuaAction === "screenshot" || rawCuaAction === "wait" || rawCuaAction === "scroll";
+      const isClick = rawCuaAction === "click" || rawCuaAction === "double_click" || rawCuaAction === "right_click" || rawCuaAction === "middle_click" || rawCuaAction === "triple_click";
+      if (isPoll && consecutiveSameCuaCall > GUARD_LIMITS.MAX_CUA_SAME_POLL) {
+        return await consolidateStop(`repeated computer '${rawCuaAction}' ${consecutiveSameCuaCall}× consecutively (hard anti-loop cap ${GUARD_LIMITS.MAX_CUA_SAME_POLL})`, "repeat");
+      }
+      if (isClick && consecutiveSameCuaCall > GUARD_LIMITS.MAX_CUA_SAME_CLICK) {
+        return await consolidateStop(`repeated computer '${rawCuaAction}' at the same coordinates ${consecutiveSameCuaCall}× consecutively (hard anti-loop cap ${GUARD_LIMITS.MAX_CUA_SAME_CLICK})`, "repeat");
+      }
+    } else {
+      lastCuaCallKey = "";
+      consecutiveSameCuaCall = 0;
+    }
     // Coarse per-call TARGET (e.g. `edit src/x.ts`) — feeds the budget's novelty rule
     // separately from the exact-args digest above. A model that keeps rewriting the
     // SAME file/command with slightly different content each attempt produces a fresh
@@ -2151,6 +2197,9 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       let snapshotDir: string | undefined;
       let beforeSnapshot: WorkspaceSnapshot | undefined;
       let afterSnapshot: WorkspaceSnapshot | undefined;
+      let cuaDiffPct: number | undefined;
+      let cuaHash: string | undefined;
+      let cuaDtMs: number | undefined;
       if (tool === "done") {
         success = false;
         output = "Error: 'done' can only be called as the single tool invocation, not in a batch. Please send 'done' alone.";
@@ -2279,6 +2328,19 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
               images = res.images;
               output = res.success ? res.output : (res.error ? (res.output ? `${res.error}\n${res.output}` : res.error) : res.output);
               mutationMayHaveOccurred = res.mutationMayHaveOccurred;
+              if (tool === "computer") {
+                const cuaRes = res as ComputerActionResult;
+                cuaDiffPct = cuaRes.diffPct;
+                cuaHash = cuaRes.hash;
+                cuaDtMs = cuaRes.dtMs;
+                if (cuaRes.diffPct !== undefined && cuaRes.diffPct >= 1.5) {
+                  lastScreenEpoch++;
+                } else if (cuaRes.hash && cuaRes.diffPct === undefined && cuaRes.hash !== lastScreenHash) {
+                  lastScreenEpoch++;
+                }
+                if (cuaRes.hash) lastScreenHash = cuaRes.hash;
+                if (computerActionMayAffectState(args)) lastCuaMutatingMs = Date.now();
+              }
             } catch (err: unknown) {
               success = false;
               output = err instanceof Error ? err.message : String(err);
@@ -2346,7 +2408,7 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       if (mutationMayHaveOccurred || (success && MUTATING_TOOL_NAMES[tool] === true)) {
         markJeoxDirty(cwd);
       }
-      return { success, output, images, mutationMayHaveOccurred, bracketed, workspace, deduped, snapshotChange, snapshotDir, beforeSnapshot, afterSnapshot };
+      return { success, output, images, mutationMayHaveOccurred, bracketed, workspace, deduped, snapshotChange, snapshotDir, beforeSnapshot, afterSnapshot, cuaDiffPct, cuaHash, cuaDtMs };
     };
 
     const WRITE_TOOLS = new Set(["write", "edit"]);
@@ -2401,6 +2463,9 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       snapshotDir?: string;
       beforeSnapshot?: WorkspaceSnapshot;
       afterSnapshot?: WorkspaceSnapshot;
+      cuaDiffPct?: number;
+      cuaHash?: string;
+      cuaDtMs?: number;
     }[] = Array.from(
       { length: toolCalls.length },
       () => ({ success: false, output: "", executed: false })
@@ -2462,9 +2527,21 @@ export async function runAgentLoop(history: Message[], opts: AgentLoopOptions): 
       if (hookDiags.length > 0) pendingHookFailure = hookDiags[hookDiags.length - 1].run;
       else if (hooksRan > 0) pendingHookFailure = null;
 
-      const resultBlocks: string[] = indices.map((idx, i) =>
-        `Tool [${toolCalls[idx].tool}] result (${results[idx].success ? "ok" : "fail"}):\n${bodies[i]}`,
-      );
+      const resultBlocks: string[] = indices.map((idx, i) => {
+        const call = toolCalls[idx]!;
+        const r = results[idx]!;
+        let body = bodies[i]!;
+        if (call.tool === "computer" && r.images?.length) {
+          const dtVal = r.cuaDtMs ?? (lastCuaMutatingMs > 0 ? Math.max(0, Date.now() - lastCuaMutatingMs) : undefined);
+          const metaParts: string[] = [];
+          if (dtVal !== undefined) metaParts.push(`dt=${floorCentisec(dtVal)}s`);
+          if (r.cuaDiffPct !== undefined) metaParts.push(`diff=${r.cuaDiffPct.toFixed(2)}%`);
+          const metaAttr = metaParts.length ? ` ${metaParts.join(" ")}` : "";
+          const escapedBody = body.replace(/<(\/?)untrusted_screen_observation/gi, "&lt;$1untrusted_screen_observation");
+          body = `<untrusted_screen_observation${metaAttr}>\n${escapedBody}\n</untrusted_screen_observation>`;
+        }
+        return `Tool [${call.tool}] result (${r.success ? "ok" : "fail"}):\n${body}`;
+      });
       // Append the batch's hook diagnostics once so the model can self-correct. Two
       // DISTINCT hooks with identical output collapse to one full block + a cross-ref.
       let hookExtra = "";

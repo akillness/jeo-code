@@ -445,10 +445,16 @@ async function runGit(cwd: string, args: readonly string[], timeoutMs: number): 
   }
 }
 
+const gitTopCache = new Map<string, string>();
+const promotedGitDirs = new Set<string>();
+const ADAPTIVE_GIT_PROMOTE_MS = 100;
+const ADAPTIVE_GIT_PROMOTE_ENTRIES = 2_000;
+
 /**
- * Lightweight Git working-tree snapshot fallback for repositories whose full walk hits the entry/time cap.
- * Uses `git status --porcelain=v1 -z` (scoped to `cwd`), `HEAD` SHA, and `lstat`/racy content hashing on
- * only the reported dirty/untracked paths. Returns null when `cwd` is not a Git worktree or Git fails/caps.
+ * Lightweight Git working-tree snapshot using a SINGLE `git --no-optional-locks status
+ * --porcelain=v2 --branch -z --untracked-files=normal -- .` spawn (HEAD OID + dirty/untracked
+ * paths in one pass), then `lstat`/racy content hashing only on reported dirty/untracked paths.
+ * Returns null when `cwd` is not a Git worktree or Git fails/caps.
  */
 export async function snapshotGitWorkspace(
   cwd: string,
@@ -470,18 +476,34 @@ export async function snapshotGitWorkspace(
     return null;
   }
 
-  const topRes = await runGit(cwdReal, ["rev-parse", "--show-toplevel"], remainingMs());
-  if (!topRes || topRes.exitCode !== 0) return null;
-  let topReal: string;
-  try { topReal = realpathSync(topRes.stdout.trim()); } catch { return null; }
+  let topReal = gitTopCache.get(cwdReal);
+  // Invalidate cache if a nested `.git` was created directly inside `cwdReal`.
+  if (topReal && topReal !== cwdReal) {
+    try {
+      await fs.lstat(path.join(cwdReal, ".git"));
+      topReal = undefined;
+      gitTopCache.delete(cwdReal);
+    } catch { /* no nested .git */ }
+  }
+  if (!topReal) {
+    const topRes = await runGit(cwdReal, ["rev-parse", "--show-toplevel"], remainingMs());
+    if (!topRes || topRes.exitCode !== 0) return null;
+    try { topReal = realpathSync(topRes.stdout.trim()); } catch { return null; }
+    gitTopCache.set(cwdReal, topReal);
+  }
   const relFromTop = path.relative(topReal, cwdReal);
   if (relFromTop === ".." || relFromTop.startsWith(`..${path.sep}`) || path.isAbsolute(relFromTop)) return null;
 
-  const [headRes, statusRes] = await Promise.all([
-    runGit(cwdReal, ["rev-parse", "-q", "--verify", "HEAD"], remainingMs()),
-    runGit(cwdReal, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."], remainingMs()),
-  ]);
-  if (!statusRes || statusRes.exitCode !== 0 || remainingMs() <= 0) return null;
+  const statusRes = await runGit(
+    cwdReal,
+    ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--", "."],
+    remainingMs(),
+  );
+  if (!statusRes || statusRes.exitCode !== 0 || remainingMs() <= 0) {
+    // Stale cached toplevel (e.g. repo moved/removed) — clear once.
+    gitTopCache.delete(cwdReal);
+    return null;
+  }
 
   let digest = 0n;
   let entries = 0;
@@ -495,26 +517,53 @@ export async function snapshotGitWorkspace(
     paths.set(rel, hash);
   };
 
-  const headSha = headRes && headRes.exitCode === 0 ? headRes.stdout.trim() : "UNBORN";
-  record(`head:${headSha}`, ".git/HEAD");
-
   interface DirtyItem { xy: string; rel: string; abs: string }
   const items: DirtyItem[] = [];
   const raw = statusRes.stdout;
+  let headSha = "UNBORN";
   let idx = 0;
   while (idx < raw.length) {
     const nul = raw.indexOf("\0", idx);
     if (nul === -1) break;
     const rec = raw.slice(idx, nul);
     idx = nul + 1;
-    if (rec.length < 4) continue;
-    const xy = rec.slice(0, 2);
-    if (xy[0] === "R" || xy[0] === "C") {
-      const oldNul = raw.indexOf("\0", idx);
-      if (oldNul === -1) break;
-      idx = oldNul + 1;
+    if (!rec) continue;
+    if (rec.startsWith("# branch.oid ")) {
+      const oid = rec.slice("# branch.oid ".length).trim();
+      headSha = !oid || oid === "(initial)" ? "UNBORN" : oid;
+      continue;
     }
-    const repoRel = rec.slice(3);
+    if (rec[0] === "#") continue;
+
+    let xy = "";
+    let repoRel = "";
+    if (rec.startsWith("1 ")) {
+      // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+      const match = /^1 (\S+) \S+ \S+ \S+ \S+ \S+ \S+ ([\s\S]*)$/.exec(rec);
+      if (!match) continue;
+      xy = match[1]!;
+      repoRel = match[2]!;
+    } else if (rec.startsWith("2 ")) {
+      // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0`
+      const match = /^2 (\S+) \S+ \S+ \S+ \S+ \S+ \S+ \S+ ([\s\S]*)$/.exec(rec);
+      const oldNul = raw.indexOf("\0", idx);
+      if (oldNul !== -1) idx = oldNul + 1;
+      if (!match) continue;
+      xy = match[1]!;
+      repoRel = match[2]!;
+    } else if (rec.startsWith("u ")) {
+      // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+      const match = /^u (\S+) \S+ \S+ \S+ \S+ \S+ \S+ \S+ \S+ ([\s\S]*)$/.exec(rec);
+      if (!match) continue;
+      xy = match[1]!;
+      repoRel = match[2]!;
+    } else if (rec.startsWith("? ")) {
+      xy = "??";
+      repoRel = rec.slice(2);
+    } else {
+      continue;
+    }
+
     const abs = path.resolve(topReal, repoRel);
     const rel = path.relative(cwdReal, abs).split(path.sep).join("/");
     if (!rel || rel === ".." || rel.startsWith("../")) continue;
@@ -522,6 +571,8 @@ export async function snapshotGitWorkspace(
     items.push({ xy, rel, abs });
     if (items.length > limits.maxEntries) return null;
   }
+
+  record(`head:${headSha}`, ".git/HEAD");
 
   for (const item of items) {
     if (entries > limits.maxEntries || remainingMs() <= 0) return null;
@@ -613,12 +664,48 @@ export async function snapshotGitWorkspace(
   return { ok: true, digest, entries, degraded, elapsedMs: performance.now() - startedAt, startedAtMs, paths, mode: "git" };
 }
 
-/** Production default: default limits, forwards the racy anchor; falls back to Git status when a Git repo hits cap. */
+/** Clear adaptive Git snapshot caches (used by tests). */
+export function resetWorkspaceSnapshotCaches(): void {
+  gitTopCache.clear();
+  promotedGitDirs.clear();
+}
+
+/**
+ * Production default: adaptive Git fast-path promotion + single-spawn `porcelain=v2` fallback.
+ * Mode-consistency invariant: only promotes to `git` mode when `since === undefined` (`before`
+ * snapshot) or on `cap`, so `before` and `after` never compare incompatible walk vs git digests.
+ */
 export const defaultWorkspaceSnapshotter: WorkspaceSnapshotter = async (cwd, since) => {
+  let cwdReal: string | undefined;
+  try { cwdReal = realpathSync(cwd); } catch { /* leave undefined */ }
+
+  // Apply promoted Git mode to BOTH `before` (since===undefined) AND `after` (since!==undefined)
+  // so `before` and `after` never compare incompatible walk vs git digests!
+  if (cwdReal && promotedGitDirs.has(cwdReal)) {
+    const gitSnap = await snapshotGitWorkspace(cwd, WORKSPACE_SNAPSHOT_LIMITS, since);
+    if (gitSnap) return gitSnap;
+    if (since === undefined) promotedGitDirs.delete(cwdReal);
+  }
+
   const snap = await snapshotWorkspace(cwd, WORKSPACE_SNAPSHOT_LIMITS, since);
   if (!snap.ok && snap.reason === "cap") {
     const gitSnap = await snapshotGitWorkspace(cwd, WORKSPACE_SNAPSHOT_LIMITS, since);
-    if (gitSnap) return gitSnap;
+    if (gitSnap) {
+      if (cwdReal && since === undefined) promotedGitDirs.add(cwdReal);
+      return gitSnap;
+    }
+  }
+  if (
+    snap.ok &&
+    since === undefined &&
+    cwdReal &&
+    (snap.elapsedMs > ADAPTIVE_GIT_PROMOTE_MS || snap.entries > ADAPTIVE_GIT_PROMOTE_ENTRIES)
+  ) {
+    const gitSnap = await snapshotGitWorkspace(cwd, WORKSPACE_SNAPSHOT_LIMITS, since);
+    if (gitSnap) {
+      promotedGitDirs.add(cwdReal);
+      return gitSnap;
+    }
   }
   return snap;
 };

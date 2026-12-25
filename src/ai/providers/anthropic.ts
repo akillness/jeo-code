@@ -281,20 +281,28 @@ export function anthropicPayload(
   // thinking is enabled (and not stripped by a fail-safe retry); else plain string/image.
   const anthropicMessages = buildAnthropicMessages(messages, options.model, thinkingEnabled && !stripArtifacts);
   // Conversation prompt caching (the main same-model latency gap):
-  // one breakpoint on the LAST message caches the entire conversation prefix, so
-  // each agent-loop step only pays input processing for the new tail instead of
-  // re-ingesting the whole growing history. Combined with the system-block
-  // breakpoint this uses 2 of Anthropic's 4 slots. Sub-minimum prompts (<1024
-  // tokens) ignore the marker harmlessly.
-  const last = anthropicMessages[anthropicMessages.length - 1];
-  if (last) {
-    if (typeof last.content === "string") {
-      if (last.content) last.content = [{ type: "text", text: last.content, cache_control: { type: "ephemeral" } }];
-    } else if (last.content.length > 0) {
-      const tail = last.content[last.content.length - 1]!;
-      last.content[last.content.length - 1] = { ...tail, cache_control: { type: "ephemeral" } };
+  // one breakpoint on the LAST message caches the entire conversation prefix, plus
+  // an optional 3rd breakpoint at the highest archived-image epoch watermark so earlier
+  // compacted epochs stay cached across subsequent epoch transitions (uses 3 of 4 slots).
+  const stampCacheBreakpoint = (msg: AnthropicMessage | undefined): void => {
+    if (!msg) return;
+    if (typeof msg.content === "string") {
+      if (msg.content) msg.content = [{ type: "text", text: msg.content, cache_control: { type: "ephemeral" } }];
+    } else if (msg.content.length > 0) {
+      const tail = msg.content[msg.content.length - 1]!;
+      msg.content[msg.content.length - 1] = { ...tail, cache_control: { type: "ephemeral" } };
+    }
+  };
+  const nonSystem = messages.filter(m => m.role !== "system");
+  let watermarkIdx = -1;
+  for (let i = nonSystem.length - 2; i >= 0; i--) {
+    if (nonSystem[i]!.images?.some(img => img.detail === "low" || img.epoch !== undefined)) {
+      watermarkIdx = i;
+      break;
     }
   }
+  if (watermarkIdx >= 0) stampCacheBreakpoint(anthropicMessages[watermarkIdx]);
+  stampCacheBreakpoint(anthropicMessages[anthropicMessages.length - 1]);
 
   const payload: Record<string, unknown> = {
     model,

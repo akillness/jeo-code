@@ -291,7 +291,7 @@ export function bashCommandAllowed(command: string, prefixes: string[]): boolean
  *    prefix-checking wrapper (registry definition = runtime constraint).
  *  - Otherwise the full default toolset (unconstrained bash) is returned.
  */
-export function subagentToolset(role: SubagentRole): Record<string, ToolHandler> {
+export function subagentToolset(role: SubagentRole, opts?: { allowComputer?: boolean }): Record<string, ToolHandler> {
   if (role.readOnly) {
     const MUTATING = new Set(["write", "edit", "bash", "mkdir", "delete", "ast_edit", "computer", "lsp_rename", "debug", "browser"]);
     const ro: Record<string, ToolHandler> = {};
@@ -301,10 +301,14 @@ export function subagentToolset(role: SubagentRole): Record<string, ToolHandler>
     }
     return ro;
   }
+  const allowComputer = opts?.allowComputer === true;
   const prefixes = role.bashAllowedPrefixes;
+  const base: Record<string, ToolHandler> = allowComputer
+    ? DEFAULT_TOOLS
+    : Object.fromEntries(Object.entries(DEFAULT_TOOLS).filter(([name]) => name !== "computer"));
   if (prefixes && prefixes.length > 0) {
     const inner = DEFAULT_TOOLS.bash;
-    const guarded: Record<string, ToolHandler> = { ...DEFAULT_TOOLS };
+    const guarded: Record<string, ToolHandler> = { ...base };
     guarded.bash = async (a, cwd, onProgress, signal) => {
       const command = String(a.command ?? a.cmd ?? "");
       if (!bashCommandAllowed(command, prefixes)) {
@@ -321,7 +325,7 @@ export function subagentToolset(role: SubagentRole): Record<string, ToolHandler>
     SANDBOX_MEDIATED_TOOLS.add(guarded.bash);
     return guarded;
   }
-  return DEFAULT_TOOLS;
+  return base;
 }
 
 /** All role ids — bundled + config-declared (for autocomplete + validation). */

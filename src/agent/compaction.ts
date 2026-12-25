@@ -51,9 +51,21 @@ export function estimateTokens(text: string): number {
   return ascii * 0.25 + (text.length - ascii) / 1.5;
 }
 
-/** Rough per-image vision-token cost (provider median for a clipboard screenshot).
+/** Rough per-image vision-token cost (fallback when dimensions/detail are absent).
  *  Keeps the context meter and compaction trigger honest when images are attached. */
 const IMAGE_TOKEN_ESTIMATE = 1100;
+
+/** Dimension- and detail-aware vision-token estimator. Falls back to IMAGE_TOKEN_ESTIMATE (1100)
+ *  when width/height/detail are absent so legacy callers and tests remain unchanged. */
+export function estimateImageTokens(img: import("../ai/types").ImageAttachment): number {
+  if (img.width && img.height && Number.isFinite(img.width) && Number.isFinite(img.height) && img.width > 0 && img.height > 0) {
+    const raw = Math.ceil((img.width * img.height) / 750);
+    if (img.detail === "low") return Math.max(85, Math.min(258, raw));
+    return Math.max(258, raw);
+  }
+  if (img.detail === "low") return 85;
+  return IMAGE_TOKEN_ESTIMATE;
+}
 
 /** Per-message estimate cache keyed by OBJECT IDENTITY. Engine/compaction always
  *  replace messages with new objects (never mutate `content` in place), so a
@@ -71,7 +83,7 @@ export function estimateMessageTokens(msg: Message): number {
   for (const r of msg.toolResults ?? []) {
     toolTokens += estimateTokens(r.output);
   }
-  let n = estimateTokens(msg.role) + Math.max(contentTokens, toolTokens) + (msg.images?.length ?? 0) * IMAGE_TOKEN_ESTIMATE + 1;
+  let n = estimateTokens(msg.role) + Math.max(contentTokens, toolTokens) + (msg.images ?? []).reduce((sum, img) => sum + estimateImageTokens(img), 0) + 1;
   // Native reasoning artifacts (signature / encrypted_content / thought text) are NOT in
   // `content` but become REAL input tokens once an adapter replays them — count them so
   // the context meter and compaction trigger stay honest (OpenAI encrypted blobs are KB-scale).
@@ -111,11 +123,16 @@ const TOOL_RESULT_RE = /^Tool \[[^\]]+\] result \((ok|fail)\):/;
  */
 export function trimToolResultsInPlace(
   history: Message[],
-  opts: { budgetTokens: number; keepRecent?: number },
+  opts: { budgetTokens: number; keepRecent?: number; maxHistoryImageBytes?: number },
 ): { trimmed: number; tokens: number } {
   const keepRecent = Math.max(0, opts.keepRecent ?? 8);
+  const maxImageBytes = opts.maxHistoryImageBytes ?? 12 * 1024 * 1024;
   let tokens = historyTokens(history);
-  if (tokens <= opts.budgetTokens) return { trimmed: 0, tokens };
+  let imageBytes = 0;
+  for (const m of history) {
+    for (const img of m.images ?? []) imageBytes += img.data.length;
+  }
+  if (tokens <= opts.budgetTokens && imageBytes <= maxImageBytes) return { trimmed: 0, tokens };
 
   // Candidate indices: tool-result user messages, oldest first, excluding the
   // newest `keepRecent` of them (the model still needs its recent evidence).
@@ -128,7 +145,7 @@ export function trimToolResultsInPlace(
 
   let trimmed = 0;
   for (const i of trimmable) {
-    if (tokens <= opts.budgetTokens) break;
+    if (tokens <= opts.budgetTokens && imageBytes <= maxImageBytes) break;
     const m = history[i]!;
     const header = m.content.match(TOOL_RESULT_RE)?.[0] ?? "Tool result:";
     const stub = `${header} [elided mid-turn to free context — re-run the tool if this result is needed again]`;
@@ -138,7 +155,7 @@ export function trimToolResultsInPlace(
       Boolean(m.toolResultExtra) ||
       (m.toolResults?.some(r => r.output.length > stub.length) ?? false);
     if (!eligible) continue; // already tiny — nothing to win
-    const { images: _images, toolResultExtra: _extra, toolResults, ...rest } = m;
+    const { images: removedImages, toolResultExtra: _extra, toolResults, ...rest } = m;
     const replacement: Message = {
       ...rest,
       content: stub,
@@ -151,6 +168,7 @@ export function trimToolResultsInPlace(
         : {}),
     };
     tokens -= estimateMessageTokens(m);
+    for (const img of removedImages ?? []) imageBytes -= img.data.length;
     history[i] = replacement;
     tokens += estimateMessageTokens(replacement);
     trimmed++;
@@ -204,7 +222,7 @@ export function accurateMessageTokens(msg: Message, model?: string): number {
   const n =
     countTokensAccurate(msg.role, model) +
     countTokensAccurate(msg.content, model) +
-    (msg.images?.length ?? 0) * IMAGE_TOKEN_ESTIMATE +
+    (msg.images ?? []).reduce((sum, img) => sum + estimateImageTokens(img), 0) +
     1;
   if (!perFamily) {
     perFamily = new Map();
@@ -278,19 +296,30 @@ function truncateSummaryByTokens(summary: string, maxTokens: number): string {
   return truncateRecentContentByTokens(summary, Math.max(0, maxTokens - prefixTokens));
 }
 
-function clampRecentMessagesByTokens(messages: Message[], budgetTokens: number): Message[] {
+export function clampRecentMessagesByTokens(messages: Message[], budgetTokens: number): Message[] {
   if (messages.length === 0) return messages;
   const overhead = messages.reduce((sum, msg) => sum + estimateTokens(msg.role) + 1, 0);
   const contentBudget = Math.max(0, budgetTokens - overhead);
   const perMessageBudget = Math.floor(contentBudget / messages.length);
   return messages.map(msg => {
-    const maxImages = perMessageBudget >= IMAGE_TOKEN_ESTIMATE
-      ? Math.floor(perMessageBudget / IMAGE_TOKEN_ESTIMATE)
-      : 0;
-    const keptImages = msg.images?.length && maxImages > 0
-      ? msg.images.slice(0, maxImages)
-      : undefined;
-    const textBudget = Math.max(0, perMessageBudget - (keptImages?.length ?? 0) * IMAGE_TOKEN_ESTIMATE);
+    let keptImages: import("../ai/types").ImageAttachment[] | undefined;
+    let keptImageTokens = 0;
+    if (msg.images?.length) {
+      // Retain the NEWEST images that fit inside perMessageBudget (walking backwards).
+      const selected: import("../ai/types").ImageAttachment[] = [];
+      for (let i = msg.images.length - 1; i >= 0; i--) {
+        const img = msg.images[i]!;
+        const cost = estimateImageTokens(img);
+        if (keptImageTokens + cost <= perMessageBudget) {
+          selected.unshift(img);
+          keptImageTokens += cost;
+        } else {
+          break;
+        }
+      }
+      if (selected.length > 0) keptImages = selected;
+    }
+    const textBudget = Math.max(0, perMessageBudget - keptImageTokens);
 
     const clampedContent = truncateRecentContentByTokens(msg.content, textBudget);
 

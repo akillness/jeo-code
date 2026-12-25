@@ -81,25 +81,64 @@ const SCHEMAS: Record<string, NativeToolSchema> = {
     description: "Search the web (synthesized answer + sources + citations). Optional recency, limit.",
     parameters: { type: "object", properties: { query: STRING, recency: STRING, limit: { type: "number" } }, required: ["query"] },
   },
-  computer: {
-    name: "computer",
-    description: "Execute desktop automation actions (screenshot, click, double_click, move, drag, scroll, type, keypress, wait, batch).",
-    parameters: {
-      type: "object",
-      properties: {
-        action: STRING,
-        x: { type: "number" },
-        y: { type: "number" },
-        text: STRING,
-        key: STRING,
-        deltaX: { type: "number" },
-        deltaY: { type: "number" },
-        duration: { type: "number" },
-        actions: { type: "array", items: { type: "object", properties: { action: STRING } } },
+  computer: (() => {
+    const COMPUTER_ACTIONS = [
+      "screenshot",
+      "screen_info",
+      "click",
+      "right_click",
+      "middle_click",
+      "double_click",
+      "triple_click",
+      "move",
+      "drag",
+      "scroll",
+      "type",
+      "keypress",
+      "wait",
+      "batch",
+    ] as const;
+    const SUB_ACTION_PROPS = {
+      action: { type: "string", enum: COMPUTER_ACTIONS.filter(a => a !== "batch") },
+      x: { type: "number", description: "Target X coordinate (image pixels from last screenshot by default, or logical display coords when coordSpace='display')." },
+      y: { type: "number", description: "Target Y coordinate (image pixels from last screenshot by default, or logical display coords when coordSpace='display')." },
+      fromX: { type: "number", description: "Optional start X coordinate for 2-point drag." },
+      fromY: { type: "number", description: "Optional start Y coordinate for 2-point drag." },
+      text: { type: "string", description: "Text to type." },
+      key: { type: "string", description: "Key or modifier chord (e.g. Return, Escape, Command+c, Control+Shift+t)." },
+      deltaX: { type: "number", description: "Horizontal scroll delta (-1000..1000, integer; positive = right)." },
+      deltaY: { type: "number", description: "Vertical scroll delta (-1000..1000, integer; positive = up, negative = down)." },
+      duration: { type: "number", description: "Wait duration in seconds (0..60)." },
+      button: { type: "string", enum: ["left", "right", "middle"], description: "Optional mouse button override." },
+      modifiers: { type: "array", items: STRING, description: "Optional modifier keys held during click (e.g. ['cmd'], ['shift'])." },
+      display: { type: "number", description: "1-indexed display id for multi-monitor capture/input." },
+      captureAfter: { type: "boolean", description: "Capture a screenshot after the action settles (defaults true on mutating actions; false on batch sub-steps)." },
+      settleMs: { type: "number", description: "Initial post-action settle delay in ms (default 120)." },
+      maxSettleMs: { type: "number", description: "Maximum smart-settle polling window in ms (default 800)." },
+      coordSpace: { type: "string", enum: ["image", "display"], description: "Interpret coordinates in last captured image pixels ('image', default) or raw logical OS coordinates ('display')." },
+    };
+    return {
+      name: "computer",
+      description: "Execute desktop automation actions (screenshot, screen_info, click, right_click, middle_click, double_click, triple_click, move, drag, scroll, type, keypress, wait, batch). Mutating actions auto-capture a post-action screenshot unless captureAfter=false; prefer batch for multi-step sequences.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: [...COMPUTER_ACTIONS] },
+          ...Object.fromEntries(Object.entries(SUB_ACTION_PROPS).filter(([k]) => k !== "action")),
+          actions: {
+            type: "array",
+            description: "Sequential sub-actions executed under one tool call; captures once at the end unless captureAfter=false.",
+            items: {
+              type: "object",
+              properties: SUB_ACTION_PROPS,
+              required: ["action"],
+            },
+          },
+        },
+        required: ["action"],
       },
-      required: ["action"],
-    },
-  },
+    };
+  })(),
   calc: {
     name: "calc",
     description: "Evaluate one or more arithmetic expressions (+ - * / % **, parens, hex/binary/octal literals, scientific notation). Each result is prefix+value+suffix.",

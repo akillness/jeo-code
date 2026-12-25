@@ -20,7 +20,7 @@ test("read-only roles get the read-only ast_grep/lsp tools but not their mutatin
   expect(toolset.bash).toBeUndefined();
 });
 
-test("the mutating executor role gets every tool, including the mutating ones", () => {
+test("the mutating executor role gets mutating coding tools, excludes computer by default, and supports explicit allowComputer opt-in", () => {
   const executor = getSubagentRole("executor")!;
   expect(executor.readOnly).toBe(false);
   const toolset = subagentToolset(executor);
@@ -29,9 +29,15 @@ test("the mutating executor role gets every tool, including the mutating ones", 
   expect(typeof toolset.ast_edit).toBe("function");
   expect(typeof toolset.lsp).toBe("function");
   expect(typeof toolset.lsp_rename).toBe("function");
-  expect(typeof toolset.computer).toBe("function");
+  expect(toolset.computer).toBeUndefined();
   expect(typeof toolset.debug).toBe("function");
   expect(typeof toolset.browser).toBe("function");
+
+  const optedIn = subagentToolset(executor, { allowComputer: true });
+  expect(typeof optedIn.computer).toBe("function");
+
+  const planner = getSubagentRole("planner")!;
+  expect(subagentToolset(planner, { allowComputer: true }).computer).toBeUndefined();
 });
 
 test("every bundled read-only role (planner/architect/critic) excludes ast_edit, lsp_rename, computer, debug, and browser", () => {

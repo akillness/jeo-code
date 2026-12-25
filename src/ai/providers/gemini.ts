@@ -159,6 +159,7 @@ export function buildGeminiPayload(messages: Message[], options: CallOptions, st
       parts = m.toolResults.map(tr => ({
         functionResponse: { name: prevToolUse.find(tu => tu.id === tr.id)?.tool ?? "tool", response: { output: tr.output } },
       }));
+      for (const img of m.images ?? []) parts.push({ inlineData: { mimeType: img.mediaType, data: img.data } });
       if (m.toolResultExtra) parts.push({ text: m.toolResultExtra });
     } else {
       parts = [

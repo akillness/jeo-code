@@ -34,24 +34,34 @@ test("KNOWN_TOOLS/allowedTools gap: 'computer' is present in DEFAULT_TOOLS (the 
   expect(typeof DEFAULT_TOOLS.computer).toBe("function");
 });
 
-test("DEFAULT_TOOLS.computer arms the supervisor itself — a mutating action succeeds without the caller pre-arming it", async () => {
+test("DEFAULT_TOOLS.computer fails closed when supervisor is unarmed (host owns heartbeat)", async () => {
   const { DEFAULT_TOOLS } = await import("../src/agent/engine");
-  expect(computerSupervisor.inputAllowed).toBe(false); // not armed yet
+  expect(computerSupervisor.inputAllowed).toBe(false);
+  const blocked = await DEFAULT_TOOLS.computer!({ action: "click", x: 5, y: 9 }, process.cwd());
+  expect(blocked.success).toBe(false);
+  expect(blocked.error).toContain("fail-closed supervisor");
+});
+
+test("DEFAULT_TOOLS.computer succeeds once host arms the supervisor", async () => {
+  const { DEFAULT_TOOLS } = await import("../src/agent/engine");
+  computerSupervisor.startHostHeartbeat(500);
+  expect(computerSupervisor.inputAllowed).toBe(true);
 
   const originalSpawn = Bun.spawn;
   let spawnedCmd: string[] = [];
   Bun.spawn = ((cmd: string[]) => {
     spawnedCmd = cmd;
     return {
-      exited: Promise.resolve(),
+      exited: Promise.resolve(0),
       exitCode: 0,
       stdout: new ReadableStream({ start(c) { c.close(); } }),
       stderr: new ReadableStream({ start(c) { c.close(); } }),
     };
   }) as any;
 
-  const res = await DEFAULT_TOOLS.computer!({ action: "click", x: 5, y: 9 }, process.cwd());
+  const res = await DEFAULT_TOOLS.computer!({ action: "click", x: 5, y: 9, captureAfter: false }, process.cwd());
   Bun.spawn = originalSpawn;
+  computerSupervisor.stopHostHeartbeat();
 
   expect(res.success).toBe(true);
   expect(res.output).toContain("Clicked at (5, 9)");
@@ -98,7 +108,7 @@ test("read-only subagent toolset (subagentToolset) excludes 'computer'", async (
 test("launch's KNOWN_TOOLS advertises 'computer' so --tools computer is accepted", async () => {
   // launch.ts's KNOWN_TOOLS is not exported (module-local); assert the contract at
   // the source-text level instead of re-implementing CLI arg parsing here.
-  const src = await Bun.file("src/commands/launch.ts").text();
+  const src = await Bun.file(new URL("../src/commands/launch.ts", import.meta.url)).text();
   const m = /const KNOWN_TOOLS = new Set\(\[([^\]]+)\]\);/.exec(src);
   expect(m).toBeTruthy();
   expect(m![1]).toContain('"computer"');

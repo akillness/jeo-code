@@ -222,6 +222,7 @@ export interface Config {
   hooks?: HookConfig;
   computer?: {
     enabled?: boolean;
+    persistScreenshots?: boolean;
   };
 }
 

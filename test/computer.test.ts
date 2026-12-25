@@ -189,17 +189,19 @@ describe("Computer Use Command & Actions", () => {
         stderr: new ReadableStream({ start(c) { c.close(); } }) };
     }) as any;
     try {
-      expect((await executeComputerAction({ action: "drag", x: 40, y: 50 })).success).toBe(true);
+      expect((await executeComputerAction({ action: "drag", x: 40, y: 50, captureAfter: false }, { secureInputEnabled: false })).success).toBe(true);
       expect(commands[0]).toEqual(process.platform === "darwin"
         ? ["cliclick", "dd:.", "dm:40,50", "du:40,50"]
         : ["xdotool", "mousedown", "1", "mousemove", "40", "50", "mouseup", "1"]);
-      expect((await executeComputerAction({ action: "scroll", deltaY: 2, deltaX: -1 })).success).toBe(true);
+      expect((await executeComputerAction({ action: "scroll", deltaY: 2, deltaX: -1, captureAfter: false }, { secureInputEnabled: false })).success).toBe(true);
       if (process.platform === "darwin") {
         expect(commands[1]![0]).toBe("/usr/bin/osascript");
         expect(commands[1]!.at(-1)).toContain("CGEventCreateScrollWheelEvent(null, 1, 2, 2, -1)");
-      } else expect(commands[1]).toEqual(["xdotool", "click", "4", "click", "4", "click", "6"]);
+      } else {
+        expect(commands[1]).toEqual(["xdotool", "click", "--repeat", "2", "--delay", "1", "4", "click", "--repeat", "1", "--delay", "1", "6"]);
+      }
       if (process.platform === "darwin") {
-        await executeComputerAction({ action: "keypress", key: "Command+Return" });
+        await executeComputerAction({ action: "keypress", key: "Command+Return", captureAfter: false }, { secureInputEnabled: false });
         expect(commands[2]).toEqual(["cliclick", "kd:cmd", "kp:return", "ku:cmd"]);
       }
     } finally { Bun.spawn = originalSpawn; }
@@ -244,9 +246,46 @@ describe("Computer Use Command & Actions", () => {
       stderr: new ReadableStream({ start(c) { c.close(); } }),
     })) as any;
     try {
-      const result = await executeComputerAction({ action: "click", x: 1, y: 1 });
+      const result = await executeComputerAction({ action: "click", x: 1, y: 1, captureAfter: false });
       expect(drained).toBe(true);
       expect(result.success).toBe(true);
+    } finally { Bun.spawn = originalSpawn; }
+  });
+
+  test("mutating actions auto-capture a screenshot by default and batch captures once at the end", async () => {
+    const originalSpawn = Bun.spawn;
+    let captures = 0;
+    Bun.spawn = ((cmd: string[]) => {
+      if (cmd[0] === "screencapture" || cmd[0] === "scrot") {
+        captures++;
+        writeFileSync(cmd.at(-1)!, Buffer.from("shot"));
+      }
+      return {
+        exited: Promise.resolve(0),
+        exitCode: 0,
+        stdout: new ReadableStream({ start(c) { c.close(); } }),
+        stderr: new ReadableStream({ start(c) { c.close(); } }),
+      };
+    }) as any;
+    try {
+      const clickRes = await executeComputerAction({ action: "click", x: 10, y: 20, settleMs: 0, maxSettleMs: 0 });
+      expect(clickRes.success).toBe(true);
+      expect(clickRes.images).toHaveLength(1);
+      expect(captures).toBe(1);
+
+      captures = 0;
+      const batchRes = await executeComputerAction({
+        action: "batch",
+        settleMs: 0,
+        maxSettleMs: 0,
+        actions: [
+          { action: "click", x: 10, y: 20 },
+          { action: "type", text: "hello" },
+        ],
+      });
+      expect(batchRes.success).toBe(true);
+      expect(batchRes.images).toHaveLength(1);
+      expect(captures).toBe(1);
     } finally { Bun.spawn = originalSpawn; }
   });
 });

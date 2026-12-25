@@ -18,6 +18,17 @@ export interface ImageAttachment {
   mediaType: string;
   /** Raw base64 (no data: URL prefix). */
   data: string;
+  /** Optional decoded/encoded pixel dimensions (never sent on wire; feeds token estimation). */
+  width?: number;
+  height?: number;
+  /** Optional vision detail hint (forwarded to OpenAI/Responses; drives epoch compaction). */
+  detail?: "high" | "low" | "auto";
+  /** Optional perceptual hash (64-bit dHash hex) for screen-change tracking. */
+  hash?: string;
+  /** Optional compaction epoch watermark assigned when downscaled to archived thumbnail. */
+  epoch?: number;
+  /** Optional externalized temp-frame reference filename for lightweight session persistence. */
+  ref?: string;
 }
 
 export interface Message {

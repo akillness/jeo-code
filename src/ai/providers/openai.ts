@@ -52,7 +52,13 @@ export function openaiRequest(messages: Message[], options: CallOptions, credent
     const content = msg.images?.length
       ? [
           ...(msg.content ? [{ type: "text", text: msg.content }] : []),
-          ...msg.images.map(img => ({ type: "image_url", image_url: { url: `data:${img.mediaType};base64,${img.data}` } })),
+          ...msg.images.map(img => ({
+            type: "image_url",
+            image_url: {
+              url: `data:${img.mediaType};base64,${img.data}`,
+              ...(img.detail ? { detail: img.detail } : {}),
+            },
+          })),
         ]
       : msg.content;
     openaiMessages.push({ role: msg.role, content });

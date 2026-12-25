@@ -163,16 +163,37 @@ export async function createSession(
   return { id, path: file };
 }
 
+export interface PersistMessageOptions {
+  /** When false (default, or JEO_PERSIST_SCREENSHOTS !== "1"), strip raw inline screenshot base64
+   *  from session JSONL and persist compact metadata references (`imageRefs`) instead. */
+  persistScreenshots?: boolean;
+}
+
+function sanitizeMessageForPersistence(message: Message, persistScreenshots: boolean): Record<string, unknown> {
+  if (persistScreenshots || !message.images?.length) return message as unknown as Record<string, unknown>;
+  const { images, ...rest } = message;
+  const imageRefs = images.map(img => ({
+    mediaType: img.mediaType,
+    ...(img.ref ? { ref: img.ref } : {}),
+    ...(img.width !== undefined ? { width: img.width } : {}),
+    ...(img.height !== undefined ? { height: img.height } : {}),
+    ...(img.hash ? { hash: img.hash } : {}),
+  }));
+  return { ...rest, imageRefs };
+}
+
 export async function appendMessage(
   id: string,
   message: Message,
-  cwd = process.cwd()
+  cwd = process.cwd(),
+  opts?: PersistMessageOptions,
 ): Promise<void> {
   const file = sessionPath(id, cwd);
-  const entry: SessionEntry = {
-    type: "message",
+  const keepImages = opts?.persistScreenshots ?? process.env.JEO_PERSIST_SCREENSHOTS === "1";
+  const entry = {
+    type: "message" as const,
     timestamp: new Date().toISOString(),
-    message,
+    message: sanitizeMessageForPersistence(message, keepImages),
   };
 
   await withSessionWrite(file, () => fs.appendFile(file, JSON.stringify(entry) + "\n", "utf8"));
@@ -184,13 +205,20 @@ export async function appendMessages(
   id: string,
   messages: readonly Message[],
   cwd = process.cwd(),
-  responseIds?: readonly (string | undefined)[]
+  responseIds?: readonly (string | undefined)[],
+  opts?: PersistMessageOptions,
 ): Promise<void> {
   if (messages.length === 0) return;
   const file = sessionPath(id, cwd);
   const timestamp = new Date().toISOString();
+  const keepImages = opts?.persistScreenshots ?? process.env.JEO_PERSIST_SCREENSHOTS === "1";
   const chunk = messages
-    .map((message, index) => JSON.stringify({ type: "message", timestamp, message, ...(responseIds?.[index] ? { responseId: responseIds[index] } : {}) } satisfies SessionEntry))
+    .map((message, index) => JSON.stringify({
+      type: "message",
+      timestamp,
+      message: sanitizeMessageForPersistence(message, keepImages),
+      ...(responseIds?.[index] ? { responseId: responseIds[index] } : {}),
+    }))
     .join("\n") + "\n";
   await withSessionWrite(file, () => fs.appendFile(file, chunk, "utf8"));
 }

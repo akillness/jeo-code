@@ -303,6 +303,7 @@ export const ConfigSchema = z
     computer: z
       .object({
         enabled: z.boolean().optional(),
+        persistScreenshots: z.boolean().optional(),
       })
       .optional(),
     /** Threaded through the existing compaction/summary settings.

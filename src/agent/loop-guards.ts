@@ -68,6 +68,10 @@ export const GUARD_LIMITS = Object.freeze({
   MAX_PARSE_BOUNCES: 2,
   /** Recent-signature window scanned for an A↔B (≤2 distinct calls) cycle. */
   CYCLE_WINDOW: 6,
+  /** Hard ceiling on consecutive identical CUA poll actions (screenshot/wait/scroll) even if the screen changes (anti-video-loop). */
+  MAX_CUA_SAME_POLL: 8,
+  /** Hard ceiling on consecutive identical CUA clicks at the same coords even if the screen changes. */
+  MAX_CUA_SAME_CLICK: 3,
   /** Mid-stream transient-network drops (Bun/undici socket-closed, ECONNRESET, stream
    *  idle, 5xx, …) tolerated per turn before surfacing a terminal error. Distinct from
    *  the refusal ladder: these are infra/transport faults, not content-classifier trips,

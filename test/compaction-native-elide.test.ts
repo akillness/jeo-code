@@ -271,10 +271,11 @@ test("maybeCompact degraded summary-failure path: caps images within perMessageB
   expect(history).toHaveLength(2);
 
   const kept = history[1]!;
-  // 2500 budget fits 2 images (2200 tokens), dropping the 3rd, and clamps toolResults into the ~296 leftover tokens.
+  // 2500 budget fits 2 images (2200 tokens); retains the NEWEST two ([IMG2, IMG3]), dropping IMG1,
+  // and clamps toolResults into the ~296 leftover tokens.
   expect(kept.images).toEqual([
-    { mediaType: "image/png", data: "IMG1" },
     { mediaType: "image/png", data: "IMG2" },
+    { mediaType: "image/png", data: "IMG3" },
   ]);
   expect(kept.toolResults).toHaveLength(1);
   expect(kept.toolResults![0]!.id).toBe("r_img");

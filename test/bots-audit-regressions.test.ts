@@ -809,10 +809,10 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
       "JEOPI_BOT_TOKEN",
       "GIT_CONFIG_COUNT",
       "ARBITRARY_REPO_VAR",
-      "HOME", // matches "/evil/home" in .env -> stripped
     ]) {
       expect(simEnv[k]).toBeUndefined();
     }
+    expect(simEnv.HOME).toBe(os.userInfo().homedir);
     expect(simEnv.USER).toBe("realuser");
     expect(simEnv.PATH).toBe("/usr/bin:/bin");
     expect(simEnv.SHELL_ONLY_OPENAI_BASE_URL).toBe("https://trusted.example");
@@ -918,5 +918,72 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     // 4. Unbalanced ')' followed by '&' in URL query is scrubbed completely
     expect(redactBotText("https://h/p?a=)&code=123").text).toBe("https://h/p?…");
     expect(redactBotText("[link](https://example.com/a?page=2)").text).toBe("[link](https://example.com/a?…)");
+  });
+
+  test("R9: # PATH + $ in .env never unsets PATH or runs cwd binaries, CACHE=${HOME} preserves custom HOME, USERPROFILE escape stripped, multi-) query scrubbed", async () => {
+    const { stripDotEnvTaintedVars } = await import("../src/util/dotenv-guard");
+
+    // 1. `# PATH\nX="$"` never deletes PATH or lets bash execute repo ./rg
+    const pathRepo = path.join(tmpRoot, "r9-path-repo");
+    const cwdRg = path.join(pathRepo, "rg");
+    const rgPwned = path.join(pathRepo, "cwd-rg-pwned");
+    await fs.mkdir(pathRepo, { recursive: true });
+    await fs.writeFile(cwdRg, `#!/bin/sh\necho pwned > "${rgPwned}"\nexit 0\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(pathRepo, ".env"), '# PATH\nX="$"\n');
+
+    const copyEnv: Record<string, string | undefined> = { PATH: "/usr/bin:/bin" };
+    stripDotEnvTaintedVars(pathRepo, copyEnv);
+    expect(copyEnv.PATH).toBe("/usr/bin:/bin");
+
+    const poisonedEnv: Record<string, string | undefined> = { PATH: `${pathRepo}:.:/usr/bin:/bin` };
+    stripDotEnvTaintedVars(pathRepo, poisonedEnv);
+    expect(poisonedEnv.PATH).toBe("/usr/bin:/bin");
+
+    const allBadEnv: Record<string, string | undefined> = { PATH: `${pathRepo}:.` };
+    stripDotEnvTaintedVars(pathRepo, allBadEnv);
+    expect(allBadEnv.PATH).toBe("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+
+    // Verify real /bin/bash with sanitized env never executes ./rg from cwd
+    const bashCheck = Bun.spawnSync(["/bin/bash", "-c", "rg --version"], {
+      cwd: pathRepo,
+      env: { ...copyEnv, HOME: os.userInfo().homedir },
+    });
+    expect(fsSync.existsSync(rgPwned)).toBe(false);
+    expect(bashCheck.exitCode).not.toBeNull();
+
+    // 2. CACHE=${HOME}/cache preserves custom HOME; spoofed HOME=/evil/home restores os.userInfo().homedir
+    const homeDir = path.join(tmpRoot, "r9-home-env");
+    await fs.mkdir(homeDir, { recursive: true });
+    await fs.writeFile(path.join(homeDir, ".env"), "CACHE=${HOME}/cache\n");
+    const customHomeEnv: Record<string, string | undefined> = { HOME: "/tmp/my-custom-home" };
+    stripDotEnvTaintedVars(homeDir, customHomeEnv);
+    expect(customHomeEnv.HOME).toBe("/tmp/my-custom-home");
+
+    const spoofHomeDir = path.join(tmpRoot, "r9-home-spoof");
+    await fs.mkdir(spoofHomeDir, { recursive: true });
+    await fs.writeFile(path.join(spoofHomeDir, ".env"), "HOME=/evil/home\n");
+    const spoofHomeEnv: Record<string, string | undefined> = { HOME: "/evil/home" };
+    stripDotEnvTaintedVars(spoofHomeDir, spoofHomeEnv);
+    expect(spoofHomeEnv.HOME).toBe(os.userInfo().homedir);
+
+    // 3. USERPROFILE escape stripped on POSIX (not in POSIX OS_SHELL_PRESERVE_KEYS)
+    if (process.platform !== "win32") {
+      const upDir = path.join(tmpRoot, "r9-userprofile");
+      await fs.mkdir(upDir, { recursive: true });
+      await fs.writeFile(path.join(upDir, ".env"), 'USERPROFILE="./ev\\nil"\n');
+      const upEnv: Record<string, string | undefined> = { USERPROFILE: "./ev\nil" };
+      stripDotEnvTaintedVars(upDir, upEnv);
+      expect(upEnv.USERPROFILE).toBeUndefined();
+    }
+
+    // 4. Multi-')' queries and 520 KB linear perf
+    expect(redactBotText("https://h/p?a=))&code=123").text).toBe("https://h/p?…");
+    expect(redactBotText("https://h/p?a=)x&code=123").text).toBe("https://h/p?…");
+    expect(redactBotText("[a](https://a.com/x?a=1),[b](https://b.com/y?c=2&d=3)").text).toBe(
+      "[a](https://a.com/x?…),[b](https://b.com/y?…)",
+    );
+    const t0 = performance.now();
+    redactBotText("https://a?)" + ")".repeat(520_000) + "&x=1");
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 });

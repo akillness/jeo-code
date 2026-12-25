@@ -47,7 +47,7 @@ if (!isCompiled && !process.execArgv.includes("--no-env-file") && process.argv[1
         stderr: "inherit",
       },
     );
-    const onSigInt = () => { try { child.kill("SIGINT"); } catch {} };
+    const onSigInt = () => {};
     const onSigTerm = () => { try { child.kill("SIGTERM"); } catch {} };
     const onSigHup = () => { try { child.kill("SIGHUP"); } catch {} };
     process.on("SIGINT", onSigInt);

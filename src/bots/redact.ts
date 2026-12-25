@@ -201,6 +201,7 @@ function scrubUrlQueries(line: string): { line: string; count: number } {
     let cursor = 0;
     let nextHttp = lower.indexOf("http://", 0);
     let nextHttps = lower.indexOf("https://", 0);
+    let nextAmp = token.indexOf("&", 0);
     let res = "";
     let changed = false;
     while (cursor < token.length) {
@@ -239,7 +240,20 @@ function scrubUrlQueries(line: string): { line: string; count: number } {
         if (token[end] === "(") qParenDepth++;
         else if (token[end] === ")") {
           if (qParenDepth > 0) qParenDepth--;
-          else if (token[end + 1] !== "&") break;
+          else {
+            if (nextAmp !== -1 && nextAmp <= end) nextAmp = token.indexOf("&", end + 1);
+            if (nextHttp !== -1 && nextHttp <= end) nextHttp = lower.indexOf("http://", end + 1);
+            if (nextHttps !== -1 && nextHttps <= end) nextHttps = lower.indexOf("https://", end + 1);
+            const nextUrl =
+              nextHttp !== -1 && nextHttps !== -1
+                ? Math.min(nextHttp, nextHttps)
+                : nextHttp !== -1
+                  ? nextHttp
+                  : nextHttps !== -1
+                    ? nextHttps
+                    : token.length;
+            if (nextAmp === -1 || nextAmp >= nextUrl) break;
+          }
         }
         end++;
       }

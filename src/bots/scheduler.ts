@@ -597,8 +597,8 @@ export async function runBotsSchedulerLoop(opts: { botsHome: string; intervalMs?
   const onStop = () => {
     stopping = true;
   };
-  process.once("SIGINT", onStop);
-  process.once("SIGTERM", onStop);
+  process.on("SIGINT", onStop);
+  process.on("SIGTERM", onStop);
 
   console.log(`jeo bots scheduler started (home=${opts.botsHome}, interval=${intervalMs}ms). Press Ctrl+C to stop.`);
   try {

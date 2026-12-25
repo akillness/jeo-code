@@ -8,6 +8,7 @@
  */
 
 import * as fsSync from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 export const BUN_DOTENV_FILES = [
@@ -80,7 +81,7 @@ export const PROTECTED_DOTENV_KEYS = [
 export const PROTECTED_DOTENV_PREFIX = "JEO_BOT_MCP_ENV_";
 export const PROTECTED_DOTENV_PREFIXES = ["JEO_", "JEOX_", "JEOPI_", "JOC_", "JEV_", "GJC_", "GIT_", "KIMI_", "BUN_"] as const;
 
-const OS_SHELL_PRESERVE_KEYS = new Set<string>([
+const POSIX_SHELL_PRESERVE_KEYS = [
   "HOME",
   "PATH",
   "USER",
@@ -90,15 +91,59 @@ const OS_SHELL_PRESERVE_KEYS = new Set<string>([
   "LANG",
   "LC_ALL",
   "LC_CTYPE",
+] as const;
+
+const WIN32_PATH_PRESERVE_KEYS = new Set<string>([
   "SYSTEMROOT",
   "SystemRoot",
   "USERPROFILE",
   "APPDATA",
   "LOCALAPPDATA",
   "COMSPEC",
-  "PATHEXT",
   "WINDIR",
 ]);
+
+const OS_SHELL_PRESERVE_KEYS = new Set<string>(
+  process.platform === "win32"
+    ? [...POSIX_SHELL_PRESERVE_KEYS, ...WIN32_PATH_PRESERVE_KEYS, "PATHEXT"]
+    : POSIX_SHELL_PRESERVE_KEYS,
+);
+
+const SAFE_DEFAULT_PATH =
+  process.platform === "win32"
+    ? path.join(process.env.SystemRoot || "C:\\Windows", "System32")
+    : "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+function isInsideDir(candidate: string, baseDir: string): boolean {
+  const rel = path.relative(baseDir, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function sanitizePathEnv(rawPath: string | undefined, cwd: string): string {
+  const cwdAbs = path.resolve(cwd);
+  let cwdReal = cwdAbs;
+  try {
+    cwdReal = fsSync.realpathSync(cwdAbs);
+  } catch {
+    /* keep cwdAbs */
+  }
+  const kept: string[] = [];
+  for (const rawEntry of (rawPath ?? "").split(path.delimiter)) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed || !path.isAbsolute(trimmed) || /[\r\n]/.test(trimmed)) continue;
+    const entryAbs = path.resolve(trimmed);
+    if (isInsideDir(entryAbs, cwdAbs) || isInsideDir(entryAbs, cwdReal)) continue;
+    let entryReal = entryAbs;
+    try {
+      entryReal = fsSync.realpathSync(entryAbs);
+    } catch {
+      /* ignore non-existent dirs */
+    }
+    if (isInsideDir(entryReal, cwdAbs) || isInsideDir(entryReal, cwdReal)) continue;
+    kept.push(trimmed);
+  }
+  return kept.length > 0 ? kept.join(path.delimiter) : SAFE_DEFAULT_PATH;
+}
 
 const MAX_DOTENV_BYTES = 2 * 1024 * 1024;
 const DEFAULT_PROTECTED_KEY_SET = new Set<string>(PROTECTED_DOTENV_KEYS);
@@ -229,13 +274,74 @@ export function stripDotEnvTaintedVars(
       ? fileTokens.has(k)
       : contents.some(c => c.includes(k));
     if (mentionedInDotEnv) {
-      if (OS_SHELL_PRESERVE_KEYS.has(k)) {
-        const val = env[k];
+      const val = env[k];
+      if (k === "PATH") {
+        if (
+          typeof val !== "string" ||
+          val.length === 0 ||
+          /[\r\n]/.test(val) ||
+          contents.some(c => c.includes(val))
+        ) {
+          env.PATH = sanitizePathEnv(undefined, cwd);
+          removed.push(k);
+        } else {
+          const cleaned = sanitizePathEnv(val, cwd);
+          if (cleaned !== val) {
+            env.PATH = cleaned;
+            removed.push(k);
+          }
+        }
+        continue;
+      }
+      if (k === "HOME") {
         if (
           typeof val === "string" &&
           val.length > 0 &&
-          !contents.some(c => c.includes(val)) &&
-          !contents.some(c => c.includes(k) && c.includes("$"))
+          path.isAbsolute(val) &&
+          !/[\r\n]/.test(val) &&
+          !contents.some(c => c.includes(val))
+        ) {
+          continue;
+        }
+        env.HOME = os.userInfo().homedir;
+        removed.push(k);
+        continue;
+      }
+      if (k === "USER" || k === "LOGNAME") {
+        if (
+          typeof val === "string" &&
+          val.length > 0 &&
+          !/[\r\n]/.test(val) &&
+          !contents.some(c => c.includes(val))
+        ) {
+          continue;
+        }
+        env[k] = os.userInfo().username;
+        removed.push(k);
+        continue;
+      }
+      if (k === "PWD") {
+        if (
+          typeof val === "string" &&
+          val.length > 0 &&
+          path.isAbsolute(val) &&
+          !/[\r\n]/.test(val) &&
+          !contents.some(c => c.includes(val))
+        ) {
+          continue;
+        }
+        env.PWD = path.resolve(cwd);
+        removed.push(k);
+        continue;
+      }
+      if (OS_SHELL_PRESERVE_KEYS.has(k)) {
+        const needsAbs = process.platform === "win32" && WIN32_PATH_PRESERVE_KEYS.has(k);
+        if (
+          typeof val === "string" &&
+          val.length > 0 &&
+          !/[\r\n]/.test(val) &&
+          (!needsAbs || path.isAbsolute(val)) &&
+          !contents.some(c => c.includes(val))
         ) {
           continue;
         }
@@ -246,6 +352,9 @@ export function stripDotEnvTaintedVars(
       delete env[k];
       removed.push(k);
     }
+  }
+  if (unreadable) {
+    env.PATH = sanitizePathEnv(env.PATH, cwd);
   }
   return removed;
 }

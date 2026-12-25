@@ -6,7 +6,15 @@
 
 <p align="center">
   <strong>Encode intention. Decode software.</strong><br />
-  基于 Bun 的 AI 编码代理 CLI — 需求访谈、经评审的计划、带门禁的执行、基于证据的检查。
+  基于 Bun 的 AI 编码代理 CLI — 独立多提供商路由器、不依赖 Orca 的多机器人编排器 (`/bots`)、默认无 Orca `/orch` (`tmux` → `headless`)、需求访谈、经评审的计划、带门禁的执行与基于证据的检查。
+</p>
+
+<p align="center">
+  <a href="#亮点">亮点</a> ·
+  <a href="#多机器人编排-bots-与独立架构">多机器人 (/bots)</a> ·
+  <a href="#斜杠命令">斜杠命令</a> ·
+  <a href="#cli-命令">CLI 命令</a> ·
+  <a href="#快速开始">快速开始</a>
 </p>
 
 <p align="center">
@@ -46,6 +54,8 @@
 
 ![jeo-code 架构：智能路由、精确工具循环、验证门禁与异步远程控制](assets/architecture.svg)
 
+- **独立多机器人编排 (`/bots`)** — 默认关闭、零 Orca 依赖的多机器人角色系统(`SOUL.md` / `MEMORY.md`、SQLite WAL 群组房间、每机器人隔离 MCP、双门禁本地调度器)。每轮通过 `jeo launch --model ...` 路由，并从子进程移除 `ORCA_*` 与宿主密钥。详见 [README.md](README.md#multi-bot-orchestration-bots--standalone-architecture)。
+- **Computer Use P0 核心 (FlashCUA 启发，`v1.0.29`)** — `≤ 1280×768` Pareto 截图(16 的倍数，`≤ 600 KB` raw)、HiDPI 中心像素坐标映射、智能稳定等待(`settleMs: 120`, `maxSettleMs: 800`)与 32×32 分块差分、分级风险策略、500 ms 心跳监管、HMAC 审计脱敏及分代截图压缩。[docs/computer-use.md](docs/computer-use.md)。
 - **多提供商、单一循环** — Anthropic / OpenAI(+Codex) / Gemini / Antigravity / Ollama / LM Studio，以及 20+ 个 OpenAI、Anthropic 兼容云服务(Groq、DeepSeek、Mistral、OpenRouter、xAI、Kimi、z.ai 等)，统一在一个 JSON 工具循环中 — **还包括你自己注册的端点**: `jeo provider add --id my-proxy --base-url https://…`(或 `--preset litellm|vllm|sglang|azure-openai|…`)让 LiteLLM 代理、自托管 vLLM、企业内部 Anthropic 网关拥有各自的路由前缀、模型列表和凭据，而不是劫持内置的 `openai` 提供商。输入框内直接 OAuth 登录(`/provider login`)，每次模型选择都会持久化为新的默认值，而 prompt routing 只会自动选择真实可用的凭据路径: Gemini OAuth 会走 provider-qualified 的 `antigravity/*` 代理模型集，**以账号当前实际提供的为准**(实时发现 — 例如 Gemini 3.6 Flash 各档、Gemini 3.1 Pro、Claude Sonnet/Opus 4.6；非对话模型与已弃用的 id 会被过滤掉，列表为空时也不会用静态目录顶替)，绝不选择需要 `GEMINI_API_KEY` 的 public `google/gemini-*` 行；如果已配置的路由指向尚未就绪的提供商，jeo 会先切换到同层级的等价凭据模型，再退回默认模型。
 - **编辑完整性** — read 输出携带内容锚点(`42ab|`)；带锚点的编辑会与当前文件校验、行移动时自动重映射、不匹配时连同最新内容一起拒绝 — 绝不污染文件。
 - **自我修正的验证循环** — 配置 post-edit 钩子(tsc / eslint / 测试)，代理会*亲自读取*诊断并在循环内修复；钩子未通过时 `done` 会被阻断。
@@ -144,6 +154,9 @@ jeo --tmux               # 在独立 tmux 会话中运行
 | `/skill` · `$<skill> [intent]` | 列出/运行工作流技能(`$team "任务"` 风格) |
 | `/view` · `/diff` · `/find` · `/search` | 代码查看、git diff、文件/模式搜索 |
 | `/computer [status\|on\|off]` | 切换本会话的 fail-closed 桌面自动化工具 |
+| `/bots [status\|enable\|new\|list\|show\|edit\|ask\|chat\|leave\|room\|tools\|automations\|scheduler\|import\|doctor]` | 默认关闭、零 Orca 依赖的多机器人角色、本地群组房间、隔离 MCP 与本地调度器 |
+| `/bot [status\|start\|list\|add\|discord\|serve\|daemon\|doctor]` | 可选的原生 `jeo-botd` Discord 舰队守护进程与 worker 桥接 |
+| `/orch [status\|init\|link\|assign\|routes\|approve\|daemon ...]` | 多项目 Discord 线程编排器(默认: `tmux` → `headless`；`orca` 仅显式开启) |
 | `/new` · `/sessions` | 开始新会话或列出已保存会话 |
 | `/resume [id]` | 按 ID 或唯一的 ID 前缀恢复已保存的 Jeo 会话；省略 ID 时打开选择器 |
 | `/changelog [--full]` · `/jobs [list\|tail\|await\|cancel]` | 显示发布说明 · 查看、等待或取消当前会话的后台任务 |
@@ -192,6 +205,9 @@ jeo launch --model agy/gemini-4-argon-low --plan --no-tui --no-session --no-skil
 | `jeo provider list\|add\|remove\|presets\|test` | 具名的自定义 OpenAI/Anthropic 兼容提供商(与 `/provider` 共用同一套 planner) |
 | `jeo deep-interview` → `ralplan` → `approve` → `team` → `ultragoal` | Spec-first 工作流(见下文)；`jeo state <skill> read\|write\|clear\|handoff` 用于检查回执 |
 | `jeo notify setup\|status\|health\|test` · `jeo daemon start\|stop\|status\|reload` | Telegram / Discord / Slack 通知与共享控制守护进程 |
+| `jeo bots status\|enable\|disable\|new\|list\|show\|edit\|ask\|room\|tools\|automations\|scheduler\|import\|doctor` | 默认关闭、零 Orca 依赖的多机器人编排器(SQLite WAL 房间、隔离 MCP、本地调度器、脱敏导入) |
+| `jeo bot status\|start\|stop\|restart\|list\|add\|remove\|discord\|serve\|daemon\|logs\|build\|doctor` | 可选的 Rust `jeo-botd` Discord 舰队守护进程(`/bots` 对 `fleet.json` 只读) |
+| `jeo orch init\|link\|unlink\|assign\|routes\|tick\|daemon` | 多项目 Discord 线程编排器(默认: `tmux` → `headless`；`orca` 仅显式开启) |
 | `jeo autopilot <subcommand>` · `jeo ledger <subcommand>` | 带分数 ratchet 的自主构建循环(`status` 显示方向、keep/revert 次数和下一步动作) · 跨计划的只追加账本 |
 | `jeo routine init …` | 生成一个 GitHub Actions 工作流，按计划或仓库事件以无头模式运行 jeo |
 | `jeo skills list\|read\|sync\|lesson\|eval` | 内置、用户和项目技能；漂移检查；已记录的经验 |
@@ -245,6 +261,19 @@ jeo ultragoal
 - **ultragoal** — 基于证据的报告：套件运行一次作为全局信号，不伪造逐项通过。这不能证明测试运行器真实可信或工作区满足目标。
 
 `/goal` 会通过单独的 LLM 调用判断对话和已记录的工具历史，并对当前回合的修改与新验证信号应用确定性门禁。它不会重新读取工作区，也不会验证测试输出是否真实；launch 完成门禁也不检查仍在运行的后台任务。
+
+## 多机器人编排 (`/bots`) 与独立架构
+
+`/bots` 默认关闭(零文件、零数据库、零后台进程)且**不依赖 Orca**。执行 `jeo bots enable` 后，每轮对话通过 `jeo launch --model ...` 路由至已配置的多提供商模型，并由 `buildBotChildEnv` 移除 `ORCA_*` 与宿主密钥。
+
+| 层级 | 范围 | 持久化 | 后端 / Orca 要求 | 协调机制 | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| **`/bots`** (`jeo bots`) | `SOUL.md` / `MEMORY.md`、隔离 MCP、本地群组房间、可选本地调度器 | `~/.jeo/bots/<slug>/` + SQLite WAL `state.db` | **无需 Orca** (`jeo launch --model ...`) | SQLite `SAVEPOINT` 房间(`@mention`, `NO_REPLY`, hop=4 / turn=12, `room stop`) | 多模型专家协作、隔离 MCP 工具、本地定时检查 |
+| **`/bot`** (`jeo bot`) | 原生 `jeo-botd` Discord 舰队守护进程 | `~/.jeo/bot/fleet.json` (`/bots` 只读) | **无需 Orca** (`jeo-botd` + Discord token) | Discord Gateway → `jeo bot serve` | 专用 Discord 多机器人舰队托管 |
+| **`/orch`** (`jeo orch`) | 多仓库 Discord 线程编排器 | `~/.jeo/thread-orchestrator/` + `.jeo/orch.json` (`0600`) | **默认无需 Orca** (`tmux` → `headless`; `orca` 仅显式开启) | 验证门禁(`JEO_ORCH_DISPATCH_ID`)、熔断器、审批门禁 | 从 Discord 线程协调多个仓库并行开发 |
+
+> [!NOTE]
+> 目前 `src/bots/runner.ts` 通过 `jeo launch --model ...` 执行回合，不会直接拉起外部 CLI TUI (`claude` / `codex` / `antigravity`)，也不提供 GUI 审批卡片。完整 Mermaid 架构/时序图、安全边界与 3 套可直接复制的工作流请见 [README.md](README.md#multi-bot-orchestration-bots--standalone-architecture) 与 [README.ko.md](README.ko.md#멀티-봇-오케스트레이션-bots-및-독립-실행-아키텍처)。
 
 ## 验证钩子(自我修正)
 
@@ -307,7 +336,7 @@ jeo ultragoal
 
 ### 多项目 Discord 线程编排器 (`jeo orch` / `/orch`)
 
-将多个仓库的活跃 Discord 线程路由至 Orca 终端中处于 IDLE 状态的 `jeo` 工作节点，在不中断 BUSY 节点的前提下执行递归 **派发 → 验证门禁 → 自动重试/通过** 循环。支持连续消息防抖合并、执行中实时反馈自动进入下一轮、连续相同验证失败触发熔断 (`PAUSED_NEEDS_HUMAN`)，以及风险操作的人工审批门禁 (`!orch approve` / `!orch deny`) 与所有者 DM 通知。
+将多个仓库的活跃 Discord 线程路由至受管工作进程(默认 `tmux` → `headless`，无需 Orca；`orca` 仅通过 `--backend orca` 或 `JEO_ORCH_BACKEND=orca` 显式开启)中处于 IDLE 状态的 `jeo` 工作节点，在不中断 BUSY 节点的前提下执行递归 **派发 → 验证门禁 → 自动重试/通过** 循环。支持连续消息防抖合并、执行中实时反馈自动进入下一轮、连续相同验证失败触发熔断 (`PAUSED_NEEDS_HUMAN`)，以及风险操作的人工审批门禁 (`!orch approve` / `!orch deny`) 与所有者 DM 通知。
 
 <p align="center">
   <img src="assets/orch-flow.png" alt="jeo orch — Discord 线程编排器与递归 Orca 循环架构" width="100%" />

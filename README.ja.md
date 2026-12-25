@@ -6,7 +6,15 @@
 
 <p align="center">
   <strong>Encode intention. Decode software.</strong><br />
-  Bun ベースの AI コーディングエージェント CLI — インタビュー、レビュー済みプラン、ゲート付き実行、証拠に基づくチェック。
+  Bun ベースの AI コーディングエージェント CLI — スタンドアロンなマルチプロバイダールーター、Orca 非依存のマルチボットオーケストレーター (`/bots`)、既定 Orca-free `/orch` (`tmux` → `headless`)、インタビュー、レビュー済みプラン、ゲート付き実行、証拠に基づくチェック。
+</p>
+
+<p align="center">
+  <a href="#ハイライト">ハイライト</a> ·
+  <a href="#マルチボットオーケストレーション-bots-とスタンドアロン構成">マルチボット (/bots)</a> ·
+  <a href="#スラッシュコマンド">スラッシュコマンド</a> ·
+  <a href="#cli-コマンド">CLI コマンド</a> ·
+  <a href="#クイックスタート">クイックスタート</a>
 </p>
 
 <p align="center">
@@ -46,6 +54,8 @@
 
 ![jeo-code アーキテクチャ: スマートルーティング、精密ツールループ、検証ゲート、非同期・リモート制御](assets/architecture.svg)
 
+- **スタンドアロンなマルチボットオーケストレーション (`/bots`)** — オプトイン・Orca 非依存のマルチボットペルソナ(`SOUL.md` / `MEMORY.md`、SQLite WAL ルーム、ボット別隔離 MCP、二重ゲートローカルスケジューラ)。全ターンは `jeo launch --model ...` で実行し、`ORCA_*` とホストシークレットを子プロセスから除去します。詳細は [README.md](README.md#multi-bot-orchestration-bots--standalone-architecture)。
+- **Computer Use P0 コア (FlashCUA 由来、`v1.0.29`)** — `≤ 1280×768` パレートキャプチャ(16 の倍数、`≤ 600 KB` raw)、HiDPI 中心座標マッピング、スマートセトル(`settleMs: 120`, `maxSettleMs: 800`)と 32×32 タイル差分、階層型リスクポリシー、500 ms ハートビート監視、HMAC 監査マスキング、エポック単位のスクリーンショット圧縮。[docs/computer-use.md](docs/computer-use.md)。
 - **マルチプロバイダ・単一ループ** — Anthropic / OpenAI(+Codex) / Gemini / Antigravity / Ollama / LM Studio に加え、OpenAI・Anthropic 互換クラウド20以上(Groq、DeepSeek、Mistral、OpenRouter、xAI、Kimi、z.ai など)を均一な JSON ツールループで — **さらに自分で登録したエンドポイントも**: `jeo provider add --id my-proxy --base-url https://…`(または `--preset litellm|vllm|sglang|azure-openai|…`)で、LiteLLM プロキシ・自前ホストの vLLM・社内 Anthropic ゲートウェイが、組み込みの `openai` プロバイダを乗っ取ることなく独自のルーティング接頭辞・モデル一覧・認証情報を持てます。入力欄から OAuth ログイン(`/provider login`)、モデル選択は毎回新しいデフォルトとして永続化。プロンプトルーティングは実際に使える認証済み経路だけを自動選択します: Gemini OAuth は provider-qualified な `antigravity/*` エージェントセットへ、**アカウントが現在提供している構成のまま**向かい(ライブ検出 — 例: Gemini 3.6 Flash 各ティア、Gemini 3.1 Pro、Claude Sonnet/Opus 4.6; チャット以外や非推奨の ID は除外され、一覧が空でも静的カタログで代用しません)、`GEMINI_API_KEY` が必要な public `google/gemini-*` 行は決して選びません。設定済みルートが未準備のプロバイダを指している場合、jeo はデフォルトへフォールバックする前に同等ティアの認証済みモデルへ切り替えます。
 - **編集の完全性** — read 出力にコンテンツアンカー(`42ab|`)が付き、アンカー付き編集は現在のファイルと照合・行移動時は自動再マッピング・不一致時は最新内容と共に拒否されます。
 - **自己修正の検証ループ** — post-edit フック(tsc / eslint / テスト)を設定すると、エージェントが診断を*自ら読み*ループ内で修正します。フックが赤のままだと `done` はブロックされます。
@@ -144,6 +154,9 @@ jeo --tmux               # 独立した tmux セッションで実行
 | `/skill` · `$<skill> [intent]` | ワークフロースキルの一覧/実行(`$team "task"` 形式) |
 | `/view` · `/diff` · `/find` · `/search` | コード表示、git diff、ファイル/パターン検索 |
 | `/computer [status\|on\|off]` | このセッションのフェイルクローズドなデスクトップ自動化ツールを切替 |
+| `/bots [status\|enable\|new\|list\|show\|edit\|ask\|chat\|leave\|room\|tools\|automations\|scheduler\|import\|doctor]` | オプトイン・Orca 非依存のマルチボットペルソナ、ローカルグループルーム、隔離 MCP、ローカルスケジューラ |
+| `/bot [status\|start\|list\|add\|discord\|serve\|daemon\|doctor]` | 任意のネイティブ `jeo-botd` Discord フリートデーモンとワーカーブリッジ |
+| `/orch [status\|init\|link\|assign\|routes\|approve\|daemon ...]` | マルチプロジェクト Discord スレッドオーケストレーター(既定: `tmux` → `headless`、`orca` は明示オプトインのみ) |
 | `/new` · `/sessions` | 新しいセッションを開始、または保存済みセッションを一覧表示 |
 | `/resume [id]` | 保存済みの Jeo セッションを ID または一意の ID 接頭辞で再開。ID を省略すると選択画面を開く |
 | `/changelog [--full]` · `/jobs [list\|tail\|await\|cancel]` | リリースノートを表示 · 現在のセッションのバックグラウンドジョブを確認・待機・キャンセル |
@@ -192,6 +205,9 @@ jeo のセッション保存が有効な場合、再開にはそのセッショ�
 | `jeo provider list\|add\|remove\|presets\|test` | 名前付きカスタム OpenAI/Anthropic 互換プロバイダ(`/provider` と同じプランナー) |
 | `jeo deep-interview` → `ralplan` → `approve` → `team` → `ultragoal` | Spec-first ワークフロー(後述); `jeo state <skill> read\|write\|clear\|handoff` でレシートを確認 |
 | `jeo notify setup\|status\|health\|test` · `jeo daemon start\|stop\|status\|reload` | Telegram / Discord / Slack 通知と共有制御デーモン |
+| `jeo bots status\|enable\|disable\|new\|list\|show\|edit\|ask\|room\|tools\|automations\|scheduler\|import\|doctor` | オプトイン・Orca 非依存のマルチボットオーケストレーター(SQLite WAL ルーム、ボット別 MCP、ローカルスケジューラ、秘密マスク付きインポート) |
+| `jeo bot status\|start\|stop\|restart\|list\|add\|remove\|discord\|serve\|daemon\|logs\|build\|doctor` | 任意の Rust 製 `jeo-botd` Discord フリートデーモン(`/bots` からは `fleet.json` 読み取り専用) |
+| `jeo orch init\|link\|unlink\|assign\|routes\|tick\|daemon` | マルチプロジェクト Discord スレッドオーケストレーター(既定: `tmux` → `headless`、`orca` は明示オプトインのみ) |
 | `jeo autopilot <subcommand>` · `jeo ledger <subcommand>` | スコアラチェット付きの自律ビルドループ(`status` は方向、keep/revert 数、次アクションを表示) · プラン横断の追記専用台帳 |
 | `jeo routine init …` | スケジュールまたはリポジトリイベントで jeo をヘッドレス実行する GitHub Actions ワークフローを生成 |
 | `jeo skills list\|read\|sync\|lesson\|eval` | バンドル・ユーザー・プロジェクトのスキル; ドリフトチェック; 記録済みレッスン |
@@ -245,6 +261,19 @@ jeo ultragoal
 - **ultragoal** — 証拠に基づく報告: スイートはグローバル信号として1回実行され、基準ごとの合格は捏造されません。テストランナーが本物か、ワークスペースが目標を満たすかを証明するものではありません。
 
 `/goal` は会話と記録されたツール履歴を別の LLM 呼び出しで判定し、現在ターンの変更と新しい検証シ그ナルを決定的にゲートします。ワークスペースを再読したりテスト出力の真正性を確認したりはせず、launch の完了ゲートは実行中のバックグラウンドジョブも検査しません。
+
+## マルチボットオーケストレーション (`/bots`) とスタンドアロン構成
+
+`/bots` は既定で無効(ファイル・DB・常駐プロセスゼロ)かつ **Orca 非依存**です。`jeo bots enable` 後に `jeo launch --model ...` で各ボットのターンをマルチプロバイダーへルーティングし、`buildBotChildEnv` で `ORCA_*` とホストシークレットを除去します。
+
+| レイヤー | 範囲 | 永続化 | バックエンド / Orca 要件 | 調整機構 | 主な用途 |
+| --- | --- | --- | --- | --- | --- |
+| **`/bots`** (`jeo bots`) | `SOUL.md` / `MEMORY.md`、ボット別 MCP、ローカルルーム、任意スケジューラ | `~/.jeo/bots/<slug>/` + SQLite WAL `state.db` | **Orca 不要** (`jeo launch --model ...`) | SQLite `SAVEPOINT` ルーム(`@mention`, `NO_REPLY`, hop=4 / turn=12, `room stop`) | マルチモデル専門チーム・隔離 MCP・ローカル定期点検 |
+| **`/bot`** (`jeo bot`) | ネイティブ `jeo-botd` Discord フリートデーモン | `~/.jeo/bot/fleet.json` (`/bots` からは読み取り専用) | **Orca 不要** (`jeo-botd` + Discord トークン) | Discord Gateway → `jeo bot serve` | 専用 Discord マルチボットフリート運用 |
+| **`/orch`** (`jeo orch`) | 複数リポジトリの Discord スレッドオーケストレーター | `~/.jeo/thread-orchestrator/` + `.jeo/orch.json` (`0600`) | **既定 Orca 不要** (`tmux` → `headless`; `orca` は明示オプトインのみ) | 検証ゲート(`JEO_ORCH_DISPATCH_ID`)・サーキットブレーカー・承認ゲート | 複数リポジトリの並列作業管理 |
+
+> [!NOTE]
+> 現在 `src/bots/runner.ts` は外部 CLI TUI (`claude` / `codex` / `antigravity`) を直接起動したり GUI 承認カードを描画したりせず、`jeo launch --model ...` 経由で実行します。Mermaid 図・セキュリティ詳細・3つのコピー＆ペースト手順は [README.md](README.md#multi-bot-orchestration-bots--standalone-architecture) と [README.ko.md](README.ko.md#멀티-봇-오케스트레이션-bots-및-독립-실행-아키텍처) を参照してください。
 
 ## 検証フック(自己修正)
 
@@ -307,7 +336,7 @@ jeo ultragoal
 
 ### マルチプロジェクト Discord スレッドオーケストレーター (`jeo orch` / `/orch`)
 
-複数リポジトリのアクティブな Discord スレッドを Orca ターミナル上の IDLE `jeo` ワーカーへルーティングし、BUSY ワーカーを中断せずに再帰的な **ディスパッチ → 検証ゲート → 自動リトライ/通過** ループを実行します。連続メッセージのデバウンス集約、実行中フィードバックの次サイクル反映、同一失敗連続時のサーキットブレーカー (`PAUSED_NEEDS_HUMAN`)、危険操作の承認ゲート (`!orch approve` / `!orch deny`) とオーナー DM 通知を備えています。
+複数リポジトリのアクティブな Discord スレッドを管理ワーカー(既定: `tmux` → `headless`、Orca 不要; `orca` は `--backend orca` または `JEO_ORCH_BACKEND=orca` の明示オプトインのみ)上の IDLE `jeo` ワーカーへルーティングし、BUSY ワーカーを中断せずに再帰的な **ディスパッチ → 検証ゲート → 自動リトライ/通過** ループを実行します。連続メッセージのデバウンス集約、実行中フィードバックの次サイクル反映、同一失敗連続時のサーキットブレーカー (`PAUSED_NEEDS_HUMAN`)、危険操作の承認ゲート (`!orch approve` / `!orch deny`) とオーナー DM 通知を備えています。
 
 <p align="center">
   <img src="assets/orch-flow.png" alt="jeo orch — Discord スレッドオーケストレーターと再帰 Orca ループ" width="100%" />

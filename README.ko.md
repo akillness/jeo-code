@@ -6,12 +6,13 @@
 
 <p align="center">
   <strong>Encode intention. Decode software.</strong><br />
-  Bun 기반 AI 코딩 에이전트 CLI — 인터뷰, 검토된 플랜, 게이트된 실행, 증거 기반 점검.
+  Bun 기반 AI 코딩 에이전트 CLI — 독립 멀티 프로바이더 라우터, Orca 비의존 멀티 봇 오케스트레이터(`/bots`), 기본 Orca-free `/orch`(`tmux` → `headless`), 인터뷰, 검토된 플랜, 게이트된 실행, 증거 기반 점검.
 </p>
 
 <p align="center">
   <a href="#주요-기능-overview">주요 기능</a> ·
-  <a href="#핵심-워크플로우">핵심 워크플로우</a> ·
+  <a href="#핵심-워크플로우-core-workflows">핵심 워크플로우</a> ·
+  <a href="#멀티-봇-오케스트레이션-bots-및-독립-실행-아키텍처">멀티 봇 (/bots)</a> ·
   <a href="#슬래시-명령">슬래시 명령</a> ·
   <a href="#cli-명령">CLI 명령</a> ·
   <a href="#빠른-시작">빠른 시작</a>
@@ -68,6 +69,8 @@ jeo-code는 단순한 코드 완성을 넘어 실제 엔지니어링 사이클(�
 - **엄격한 Done 게이트**: 수정 사항이 남아있거나 검증 테스트가 누락/실패된 상태에서는 `done` 완료 호출을 차단
 
 ### 3. 멀티 에이전트 오케스트레이션 & 비동기 작업 관리
+- **독립 멀티 봇 페르소나 (`/bots`)**: 옵트인·Orca 비의존 멀티 봇 시스템으로 격리 세션, 펜싱된 `SOUL.md`/`MEMORY.md`, 원자적 로컬 그룹 룸(`DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12`), 봇별 격리 MCP(`stdio`·`127.0.0.1` 루프백 릴레이), 이중 게이트 로컬 스케줄러 제공
+- **기본 Orca-free 스레드 오케스트레이터 (`/orch`)**: Discord 스레드를 관리 워커에 라우팅하며 기본 백엔드는 `tmux` → `headless`(`orca`는 `--backend orca` 또는 `JEO_ORCH_BACKEND=orca` 명시적 옵트인 전용)
 - **서브에이전트 역할 분담**: `planner`, `architect`, `executor`, `critic` 등 세분화된 역할군 모델 및 추론 예산 독립 구성 (`/agents`)
 - **비동기 팬아웃 (`task` / `eval`)**: 턴을 블로킹하지 않고 독립 작업을 병렬로 분산 실행하며, 백그라운드 job/monitor를 통해 실시간 상태 추적
 - **저비용 채점 라우팅**: 검증기(`/goal`), 비평기(`critic`), 배치 팬아웃 작업은 저비용 모델로 자동 라우팅하여 토큰 비용 최적화
@@ -75,7 +78,7 @@ jeo-code는 단순한 코드 완성을 넘어 실제 엔지니어링 사이클(�
 ### 4. 확장된 에이전트 기능 및 원격 제어
 - **헤드리스 브라우저 도구**: Playwright Chromium 기반의 브라우저 상호작용(`open`, `act`, `observe`) 및 비전 모델을 활용한 자동 시각 QA 루프 완결
 - **원격 알림 & 제어 데몬 (Telegram, Discord, Slack)**: 공유 데몬(`jeo daemon start`)이 각 세션의 전체 기능 미러(`session-endpoint` — 루트 세션 신원, 턴 시작/종료 컨텍스트, 최종 응답 스트림, 양방향 자유 텍스트/이미지 입력, `/verbose`·`/lean`·`/redact` 설정, 서브에이전트 상태 전환)와 연결되어 실시간 알림 및 양방향 제어(`/steer`, `/cancel`, `/sessions`, `/send`)를 수행합니다.
-- **데스크톱 자동화 (Computer Use)**: 엄격한 킬스위치와 감독 하에 스크린샷 캡처, 클릭, 타이핑 등 GUI 조작 지원 (`/computer`)
+- **데스크톱 자동화 (Computer Use, FlashCUA 기반 `v1.0.29`)**: `≤ 1280×768` 파레토 캡처(16배수, `≤ 600 KB` raw / `≤ 800 KB` base64), HiDPI/Retina 중심 픽셀 매핑, 스마트 정착(`settleMs: 120`, `maxSettleMs: 800`) + 32×32 타일 diff, 계층형 위험 정책, 500 ms 호스트 하트비트 감독, HMAC 감사 로그 마스킹, 워터마크 에포크 스크린샷 전용 컴팩션 지원 (`/computer`)
 
 ---
 
@@ -180,6 +183,9 @@ jeo --tmux               # 독립 tmux 세션에서 실행
 | `/skill` · `$<skill> [intent]` | 워크플로 스킬 목록/실행(`$team "task"` 스타일) |
 | `/view` · `/diff` · `/find` · `/search` | 코드 보기, git diff, 파일/패턴 검색 |
 | `/computer [status\|on\|off]` | 이 세션의 fail-closed 데스크톱 자동화 도구 켜기/끄기 |
+| `/bots [status\|enable\|new\|list\|show\|edit\|ask\|chat\|leave\|room\|tools\|automations\|scheduler\|import\|doctor]` | 옵트인·Orca 비의존 멀티 봇 페르소나, 로컬 그룹 룸, 격리 MCP 서버, 로컬 스케줄러 관리 |
+| `/bot [status\|start\|list\|add\|discord\|serve\|daemon\|doctor]` | 선택적 네이티브 `jeo-botd` Discord 플릿 데몬 및 워커 브리지 관리 |
+| `/orch [status\|init\|link\|assign\|routes\|approve\|daemon ...]` | 멀티 프로젝트 Discord 스레드 오케스트레이터(기본: `tmux` → `headless`; `orca` 명시적 옵트인 전용) |
 | `/new` · `/sessions` | 새 세션 시작 또는 저장된 세션 목록 표시 |
 | `/resume [id]` | 저장된 Jeo 세션을 id 또는 고유 id 접두사로 재개; id를 생략하면 선택 창 열기 |
 | `/changelog [--full]` · `/jobs [list\|tail\|await\|cancel]` | 릴리스 노트 표시 · 이 세션의 백그라운드 job 조회·대기·취소 |
@@ -227,6 +233,9 @@ jeo 세션 저장이 켜져 있으면 재개 시 해당 세션에 저장된 CLI 
 | `jeo provider list\|add\|remove\|presets\|test` | 이름 붙인 커스텀 OpenAI/Anthropic 호환 프로바이더(`/provider`와 같은 플래너) |
 | `jeo deep-interview` → `ralplan` → `approve` → `team` → `ultragoal` | Spec-first 워크플로(아래 참조); `jeo state <skill> read\|write\|clear\|handoff`로 기록(receipt)을 확인 |
 | `jeo notify setup\|status\|health\|test` · `jeo daemon start\|stop\|status\|reload` | Telegram / Discord / Slack 알림과 공유 제어 데몬 |
+| `jeo bots status\|enable\|disable\|new\|list\|show\|edit\|ask\|room\|tools\|automations\|scheduler\|import\|doctor` | 옵트인·Orca 비의존 멀티 봇 오케스트레이터 (SQLite WAL 룸, 봇별 MCP, 로컬 스케줄러, 비밀 마스킹 임포터) |
+| `jeo bot status\|start\|stop\|restart\|list\|add\|remove\|discord\|serve\|daemon\|logs\|build\|doctor` | 선택적 Rust 기반 `jeo-botd` Discord 플릿 데몬 (`/bots`에서는 `fleet.json` 읽기 전용) |
+| `jeo orch init\|link\|unlink\|assign\|routes\|tick\|daemon` | 멀티 프로젝트 Discord 스레드 오케스트레이터(기본: `tmux` → `headless`; `orca` 명시적 옵트인 전용; 저장소 로컬 `.jeo/orch.json` 지원) |
 | `jeo autopilot <subcommand>` · `jeo ledger <subcommand>` | 점수 ratchet이 있는 자율 빌드 루프(`status`는 방향, keep/revert 횟수, 다음 액션 표시) · 플랜 간 append-only 원장 |
 | `jeo routine init …` | 스케줄 또는 저장소 이벤트에서 jeo를 헤드리스로 실행하는 GitHub Actions 워크플로 생성 |
 | `jeo skills list\|read\|sync\|lesson\|eval` | 번들·사용자·프로젝트 스킬; 드리프트 점검; 기록된 레슨 |
@@ -301,6 +310,124 @@ jeo ultragoal                                      # 5. 최종 증거 기반 종
 
 `/goal`은 대화와 기록된 도구 이력을 별도 LLM 호출로 판단하고, 현재 턴의 변경·최신 검증 증거를 결정론적으로 게이트합니다. 워크스페이스를 다시 읽거나 테스트 출력의 진위를 확인하지 않으며, launch 완료 게이트는 진행 중인 백그라운드 작업도 검사하지 않습니다.
 
+## 멀티 봇 오케스트레이션 (`/bots`) 및 독립 실행 아키텍처
+
+`jeo`는 **외부 워크스페이스 오케스트레이터 없이** 단독 실행됩니다. `/bots`는 로컬 상태(`~/.jeo/bots/` 및 SQLite WAL `state.db`)만 사용하며, 모든 턴을 `jeo launch --model ...`로 라우팅하고 자식 프로세스에서 `ORCA_*` 및 호스트 시크릿을 제거합니다. `/orch` 역시 기본 백엔드가 `tmux` → `headless`이며 `orca`는 명시적 옵트인(`--backend orca` 또는 `JEO_ORCH_BACKEND=orca`)에서만 사용됩니다.
+
+### Zero-Orca 독립 멀티 봇 아키텍처
+
+```mermaid
+flowchart TD
+  USER["사용자 (CLI / TUI / Daemon)"] --> JEO["jeo CLI 및 인라인 TUI"]
+  JEO --> BOTS["/bots 제어 계층 (gate.ts, store.ts, state.db WAL, admission.ts, rooms.ts, scheduler.ts)"]
+  BOTS --> RUNNER["runner.ts (buildBotChildEnv: ORCA_* 및 호스트 시크릿 제거)"]
+  RUNNER --> LAUNCH["jeo launch --model ... (멀티 프로바이더 라우터)"]
+  LAUNCH --> PROVIDERS["라우팅 프로바이더 (Anthropic / OpenAI / Gemini / Ollama / Custom)"]
+  LAUNCH --> MCP["봇별 MCP (stdio 격리 env / 127.0.0.1 루프백 릴레이)"]
+  LAUNCH --> CUA["Computer Use (FlashCUA 파레토 캡처 및 fail-closed 감독자)"]
+  IMPORT["선택적 옵트인: jeo bots import (Orca / OpenClaw / Hermes / OpenBot)"] -.-> BOTS
+  JEO -.-> ORCH["선택적 /orch (기본: tmux -> headless; orca 옵트인 전용)"]
+  BOTD["선택적 /bot (jeo-botd Discord 전송 계층, fleet.json 읽기 전용)"] -.-> BOTS
+```
+
+### 멀티 봇 룸 `@mention` 핸드오프 및 Stop 펜스
+
+```mermaid
+sequenceDiagram
+  participant Human as 사용자
+  participant RoomDB as Room 엔진 (SQLite WAL)
+  participant Arch as 봇 (@architect)
+  participant Rev as 봇 (@reviewer)
+
+  Human->>RoomDB: @architect 멘션 메시지 전송
+  Note over RoomDB: extractRoomMentions는 코드 블록, 인라인 코드, > 인용줄 무시
+  RoomDB->>RoomDB: SAVEPOINT로 hop 1 원자적 예약 (UNIQUE room_id, source_seq, to_bot)
+  Note over RoomDB: 상한 적용: DEFAULT_ROOM_MAX_HOPS = 4, DEFAULT_ROOM_MAX_TURNS = 12
+  RoomDB->>Arch: jeo launch --model ... 로 격리 턴 실행
+  Arch-->>RoomDB: @reviewer 멘션 응답
+  RoomDB->>RoomDB: SAVEPOINT로 hop 2 원자적 예약
+  RoomDB->>Rev: jeo launch --model ... 로 격리 턴 실행
+  Rev-->>RoomDB: NO_REPLY
+  Note over RoomDB: 무음 억제 (status = quiet, 룸 메시지 미추가)
+  Human->>RoomDB: room stop (roomId)
+  RoomDB->>RoomDB: SAVEPOINT로 stopped_through_seq 전진, <= cutoff 취소, 활성 턴 중단
+  Note over RoomDB: cutoff 이후 sequence의 새 메시지는 정상 실행
+```
+
+### `/bots` vs `/bot` vs `/orch` 3계층 비교
+
+| 계층 | 범위 | 영속 저장 | 백엔드 / Orca 필요 여부 | 조정 메커니즘 | 권장 용도 |
+| --- | --- | --- | --- | --- | --- |
+| **`/bots`** (`jeo bots`) | `SOUL.md`, `MEMORY.md`, 봇별 MCP, 로컬 룸, 선택적 스케줄러를 갖춘 AI 봇 페르소나 | `~/.jeo/bots/<slug>/` + 격리 `.sessions/<slug>/` + SQLite WAL `state.db` | **Orca 불필요** (`jeo launch --model ...`로 로컬 실행; `import`는 선택 사항) | 원자적 SQLite `SAVEPOINT` 룸 (`@mention`, `NO_REPLY`, 홉/턴 상한, 시퀀스 펜스 `room stop`) + 크론/간격 스케줄러 | 멀티 모델 전문가 팀, 격리된 MCP 도구 스코프, 로컬 예약 점검 |
+| **`/bot`** (`jeo bot`) | 네이티브 `jeo-botd` Discord 플릿 데몬 및 워커 브리지 | `~/.jeo/bot/fleet.json` (`/bots`에서는 읽기 전용) + `botd.log` | **Orca 불필요** (`jeo-botd` 바이너리 + Discord 봇 토큰 env/파일 필요) | Discord Gateway 이벤트를 `jeo bot serve` 워커로 전달 (`jeo bots connect`로 페르소나 연결 가능) | 네이티브 데몬 기반 전용 Discord 멀티 봇 플릿 운영 |
+| **`/orch`** (`jeo orch`) | 다중 저장소 워커를 디스패치/검증/재시도 루프로 구동하는 Discord 스레드 오케스트레이터 | `~/.jeo/thread-orchestrator/` + 저장소 로컬 `.jeo/orch.json` (`0600`) | **기본 Orca 불필요** (`tmux` → `headless`; `orca`는 명시적 옵트인 전용) | 디바운스 Discord 스레드 라우팅, 검증 게이트(`JEO_ORCH_DISPATCH_ID`), 서킷 브레이커, 승인 게이트 | Discord 스레드에서 여러 저장소의 동시 코딩 작업 관리 |
+
+### 주요 기능 및 보안 가드레일
+
+- **기본 비활성화 & `.env*` 방어**: `config.bots.enabled !== true`이면 파일·DB·백그라운드 프로세스를 전혀 생성하지 않습니다. 전역 `~/.jeo/config.json`에서만 활성화되며, 클론된 저장소의 `.env*`가 설정·홈·경로를 하이재킹하지 못하도록 Round 1–12 시작 가드가 오염 변수를 제거합니다.
+- **엄격한 `accessMode`**:
+  - `readonly` (기본값): `toolsAllow`는 `READONLY_BOT_TOOLS`(`read`, `find`, `search`, `ls`, `jeox`)와의 교집합으로만 제한되며 빈 집합은 `--no-tools`를 전달합니다. `bot.json`에 `allowMcpInReadonly: true`가 없으면 턴 실행 시 MCP가 차단됩니다.
+  - `worktree-write`: `~/.jeo` 및 `botsHome` 외부의 격리된 형제 git worktree에서 실행됩니다(git 저장소 필수).
+  - `full`: 봇의 워크스페이스를 직접 사용합니다(`toolsAllow` / `skillsAllow` 적용).
+- **환경 및 시크릿 격리**: `buildBotChildEnv`는 최소 허용 목록만 통과시키며 `ORCA_*`, 메신저 토큰, 호스트 시크릿을 제거합니다. `assertNoRawBotSecrets`는 `bot.json`·`tools.json`의 원문 시크릿 필드를 거부합니다(`0600` 파일, `0700` 디렉터리). 페르소나·메모리는 `<bot-persona>` / `<bot-memory>`로 펜싱됩니다(`BOT_MEMORY_LINE_CAP = 200`, `BOT_SOUL_SPECIALTY_CAP = 120`, `BOT_READD_GUARD_MS` 14일 재추가 방지). 워크스페이스 검증은 `~/.jeo`, `JEO_CONFIG_DIR`, `botsHome` 중첩을 거부합니다.
+- **봇별 MCP 격리**: `stdio` 서버는 `envRefs`/`secretRefs`를 해당 서버 프로세스에만 전달하고, HTTP 서버는 `127.0.0.1` 루프백 릴레이(`timingSafeEqual` 일회성 Bearer 토큰, 브라우저 `Origin` CSRF `403` 차단, `redirect: "manual"` `3xx` → `502`)를 거칩니다.
+- **안전한 옵트인 임포트 & 수신 가드**: `jeo bots import`는 파일당 `512 KiB`(`READ_MAX_BYTES`) 상한, 민감 디렉터리·심볼릭 링크 탈출 차단, 시크릿·URL 자격증명·키 블록 마스킹을 수행하고 임포트된 스케줄을 모두 `PAUSED`로 강제합니다. 수신 가드는 1시간 거부 쿨다운(`REFUSAL_COOLDOWN_MS`), 미인가 발화 20줄 태깅(`MAX_TEAMMATE_CONTEXT_LINES`), 연속 봇 턴 6회(`MAX_BOT_ASKS_IN_A_ROW`), 5분당 신규 대화 20건(`MAX_BOT_STARTS_PER_WINDOW`)을 적용합니다.
+- **Computer Use 주요 개선 (`v1.0.29`, FlashCUA 기반)**: 종횡비 유지 파레토 캡처 `≤ 1280×768`(16배수, `≤ 600 KB` raw / `≤ 800 KB` base64, JPEG 품질 사다리 `80 → 65 → 50` + 순수 TS PNG 폴백), Retina/HiDPI 중심 픽셀 좌표 매핑(`NSScreen.frame` / `xrandr`), 스마트 정착(`settleMs: 120`, `maxSettleMs: 800`) + 64비트 dHash & 32×32 타일 diff(상단 28 px 메뉴바 마스킹), 계층형 `CuaRiskPolicy`(파괴적 단축키, 이름 및 `bundleIdentifier` 기반 보안 앱 차단, OS Secure Input, 분할 페이로드 스머글링 방지), 500 ms fail-closed 호스트 하트비트 감독자, 세션별 HMAC-SHA256 감사 로그 마스킹, 워터마크 에포크 스크린샷 전용 컴팩션(`DEFAULT_IMAGE_EPOCH_SIZE = 8`, `DEFAULT_KEEP_FULL_IMAGES = 2`, 아카이브 썸네일 `≤ 448×288` `detail: "low"`, `DEFAULT_KEEP_THUMB_IMAGES = 16`, `12 MB` 상한, TTL 자동 정리 `~/.jeo/tmp-frames/`). 자세한 내용은 [docs/computer-use.md](docs/computer-use.md)를 참고하세요.
+
+> [!NOTE]
+> **현재 실행 모델 안내**: `src/bots/runner.ts`는 현재 외부 CLI TUI(`claude`, `codex`, `antigravity`)를 직접 스폰하거나 GUI 승인 카드를 표시하는 대신 `jeo launch --model ...`로 라우팅된 프로바이더에 턴을 위임합니다. 외부 러너 어댑터 플러그인은 향후 확장 지점입니다.
+
+### 바로 복사해 쓰는 `/bots` 워크플로우 3가지
+
+#### 1. 멀티 모델 팀 룸 (아키텍트 + 리뷰어 + 구현자)
+
+```bash
+jeo bots enable
+
+jeo bots new "Architect" --workspace /path/to/repo --template research-analyst \
+  --model <provider/architect-model> --thinking high --access readonly
+jeo bots new "Reviewer" --workspace /path/to/repo --template coding-reviewer \
+  --model <provider/reviewer-model> --access readonly
+jeo bots new "Implementer" --workspace /path/to/repo \
+  --purpose "Implements approved changes inside an isolated git worktree" \
+  --model <provider/coding-model> --access worktree-write
+
+jeo bots room create "eng-team" --members architect,reviewer,implementer --max-hops 4 --max-turns 12
+jeo bots room send <roomId> "@architect 재시도 가드를 설계하고 @implementer 와 @reviewer 에게 인계해줘"
+jeo bots room show <roomId>
+jeo bots room stop <roomId>    # 시퀀스 펜스 정지; 이후 새 메시지는 정상 실행
+```
+
+#### 2. 봇별 MCP 도구 및 옵트인 로컬 스케줄러 / 자동화
+
+```bash
+# 봇별 격리 MCP 서버 연결 (HTTP 루프백 릴레이 또는 stdio 격리 env)
+jeo bots tools reviewer add docs --url https://mcp.example.com/mcp
+jeo bots tools reviewer add local-fs --stdio npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg /path/to/repo
+jeo bots tools reviewer list
+jeo bots tools reviewer test     # 노출된 도구 목록 연결 테스트
+# 참고: readonly 봇은 bot.json에 allowMcpInReadonly: true가 없으면 턴 실행 시 MCP를 건너뜁니다.
+
+# 이중 게이트 로컬 스케줄러 (bots.enabled 및 bots.schedulerEnabled 모두 필요)
+jeo bots scheduler enable
+jeo bots automations reviewer add --name "Weekday Triage" --cron "0 9 * * 1-5" \
+  --prompt "Review recent changes and summarize risks" --delivery on_change
+jeo bots automations reviewer list
+jeo bots automations reviewer run-now <autoId>
+jeo bots runs reviewer
+jeo bots scheduler status
+jeo bots scheduler start         # 포그라운드 실행 (macOS launchd 등록은 `jeo bots scheduler install`)
+```
+
+#### 3. 선택적 비밀 마스킹 임포트 (Orca 미설치 환경에서도 정상 동작)
+
+```bash
+jeo bots import sources          # Orca/OpenClaw/Hermes/OpenBot 디렉터리가 없으면 빈 목록 반환
+jeo bots import plan /path/to/exported-bot --workspace /path/to/repo --name "Imported Assistant"
+jeo bots import apply <planId>   # readonly 봇으로 생성되며 임포트된 스케줄은 모두 PAUSED
+jeo bots doctor                  # 옵트인 게이트, 워크스페이스, 샌드박스, Discord 충돌 점검
+```
+
 ## 검증 훅 (자기수정)
 
 전역에서 한 번 활성화(`~/.jeo/config.json`에 `"hooks": { "enabled": true }`)한 뒤 프로젝트별 post-edit 검사를 추가하면, 에이전트가 실패를 읽고 `done` 전에 고칩니다:
@@ -362,7 +489,7 @@ jeo ultragoal                                      # 5. 최종 증거 기반 종
 
 ### 멀티 프로젝트 Discord 스레드 오케스트레이터 (`jeo orch` / `/orch`)
 
-여러 저장소의 활성 Discord 스레드를 Orca 터미널에서 실행 중인 IDLE `jeo` 워커에 라우팅하고, BUSY 워커를 중단하지 않은 채 재귀적인 **디스패치 → 검증 게이트 → 자동 재시도/통과** 루프를 실행합니다. 연속된 사용자 메시지는 디바운스 병합되고, 실행 중 도착한 실시간 피드백은 다음 사이클에 자동 반영되며, 동일 검증 실패가 연속되면 서킷 브레이커(`PAUSED_NEEDS_HUMAN`)로 일시 정지하고 위험 작업은 승인 게이트(`!orch approve` / `!orch deny`) 및 소유자 DM 알림을 거칩니다.
+여러 저장소의 활성 Discord 스레드를 관리 워커(기본: `tmux` → `headless`, Orca 불필요; `orca`는 `--backend orca` 또는 `JEO_ORCH_BACKEND=orca` 명시적 옵트인 전용)에서 실행 중인 IDLE `jeo` 워커에 라우팅하고, BUSY 워커를 중단하지 않은 채 재귀적인 **디스패치 → 검증 게이트 → 자동 재시도/통과** 루프를 실행합니다. 연속된 사용자 메시지는 디바운스 병합되고, 실행 중 도착한 실시간 피드백은 다음 사이클에 자동 반영되며, 동일 검증 실패가 연속되면 서킷 브레이커(`PAUSED_NEEDS_HUMAN`)로 일시 정지하고 위험 작업은 승인 게이트(`!orch approve` / `!orch deny`) 및 소유자 DM 알림을 거칩니다.
 
 <p align="center">
   <img src="assets/orch-flow.png" alt="jeo orch — Discord 스레드 오케스트레이터 및 재귀 Orca 루프 아키텍처" width="100%" />

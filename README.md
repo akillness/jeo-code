@@ -6,12 +6,13 @@
 
 <p align="center">
   <strong>Encode intention. Decode software.</strong><br />
-  A Bun-based AI coding-agent CLI — interviews, reviewed plans, gated execution, evidence-aware checks.
+  A Bun-based AI coding-agent CLI — standalone multi-provider router, Orca-independent multi-bot orchestrator (`/bots`), default Orca-free `/orch` (`tmux` → `headless`), interviews, reviewed plans, gated execution, and evidence-aware checks.
 </p>
 
 <p align="center">
   <a href="#key-features-overview">Key Features</a> ·
   <a href="#core-workflows">Core Workflows</a> ·
+  <a href="#multi-bot-orchestration-bots--standalone-architecture">Multi-Bot (/bots)</a> ·
   <a href="#slash-commands">Slash Commands</a> ·
   <a href="#cli-commands">CLI Commands</a> ·
   <a href="#quick-start">Quick Start</a>
@@ -88,6 +89,8 @@ jeo-code is a **local-first AI coding agent CLI** designed to safely drive entir
 - **Deterministic Completion Gates**: Enforces proof of execution; `done` cannot be called while mutations remain unverified or verification hooks are failing.
 
 ### 3. Multi-Agent Orchestration & Asynchronous Fan-Out
+- **Standalone Multi-Bot Personas (`/bots`)**: Opt-in, Orca-independent multi-bot personas with isolated sessions, fenced `SOUL.md`/`MEMORY.md`, atomic local group rooms (`DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12`), per-bot isolated MCP servers (`stdio` or `127.0.0.1` loopback relay), and a double-gated local cron/interval scheduler.
+- **Default Orca-Free Thread Orchestrator (`/orch`)**: Routes Discord threads to managed workers defaulting to `tmux` → `headless` (`orca` is explicit opt-in only via `--backend orca` or `JEO_ORCH_BACKEND=orca`).
 - **Specialized Roles**: Independently configure models, reasoning budgets, and step limits for `planner`, `architect`, `executor`, and `critic` roles (`/agents`).
 - **Async Subagent Fan-Out (`task` & `eval`)**: Concurrently dispatch background tasks without blocking parent interactive turns, monitorable via `/jobs` and the inline TUI.
 - **Economical Grader Allocation**: Subagents assigned to review (`critic`), verification (`/goal`), and batch jobs default to low-cost credentialed models.
@@ -95,7 +98,7 @@ jeo-code is a **local-first AI coding agent CLI** designed to safely drive entir
 ### 4. Advanced Interaction, Desktop Automation & Remote Ops
 - **Headless Browser Tool**: First-class Playwright Chromium automation (`open`, `act`, `observe`) paired with vision-capable models to perform visual QA and element-level verification.
 - **Remote Bot Daemon (Telegram, Discord, Slack)**: Background daemon (`jeo daemon start`) connects to each session's full-capability `session-endpoint` mirror (root session identity, turn start/end context, finalized turn stream, inbound free-text/image prompts, `/verbose`·`/lean`·`/redact` config toggles, and subagent lifecycle transitions) and accepts authorized steering commands (`/steer`, `/cancel`, `/sessions`, `/send`).
-- **Fail-Closed Computer Use**: Opt-in desktop GUI automation under explicit heartbeat supervisors and kill-switches (`/computer`).
+- **Fail-Closed Computer Use (FlashCUA-inspired, `v1.0.29`)**: Opt-in desktop GUI automation with Pareto capture (`≤ 1280×768`, multiple-of-16, `≤ 600 KB` raw / `≤ 800 KB` base64), HiDPI/Retina center-pixel mapping, smart settle (`settleMs: 120`, `maxSettleMs: 800`) + 32×32 tile diff, tiered risk policy, 500 ms host heartbeat supervisor, HMAC audit redaction, and watermarked epoch screenshot-only compaction (`/computer`).
 
 ---
 
@@ -184,7 +187,9 @@ Inside the `jeo` REPL (Tab autocompletes; `/` opens the palette).
 | `/skill` · `$<skill> [intent]` | List/run workflow skills (`$team "task"` style) |
 | `/view` · `/diff` · `/find` · `/search` | Code view, git diff, file/pattern search |
 | `/computer [status\|on\|off]` | Toggle the fail-closed desktop-automation tool for this session |
-| `/orch [status\|init\|link\|assign\|routes\|approve\|daemon ...]` | Manage the multi-project Discord thread orchestrator & recursive Orca worker loop |
+| `/bots [status\|enable\|new\|list\|show\|edit\|ask\|chat\|leave\|room\|tools\|automations\|scheduler\|import\|doctor]` | Opt-in, Orca-independent multi-bot personas, local group rooms, isolated MCP servers, and local scheduler |
+| `/bot [status\|start\|list\|add\|discord\|serve\|daemon\|doctor]` | Manage the optional native `jeo-botd` Discord fleet daemon and worker bridge |
+| `/orch [status\|init\|link\|assign\|routes\|approve\|daemon ...]` | Manage the multi-project Discord thread orchestrator (default: `tmux` → `headless`; `orca` explicit opt-in only) |
 | `/new` · `/sessions` | Start a fresh session or list saved sessions |
 | `/resume [id]` | Resume a saved Jeo session by id or unique id prefix; with no id, open the picker |
 | `/changelog [--full]` · `/jobs [list\|tail\|await\|cancel]` | Show release notes · inspect, await, or cancel this session's background jobs |
@@ -232,7 +237,9 @@ When jeo session persistence is enabled, resume uses that session's saved CLI co
 | `jeo provider list\|add\|remove\|presets\|test` | Named custom OpenAI/Anthropic-compatible providers (same planners as `/provider`) |
 | `jeo deep-interview` → `ralplan` → `approve` → `team` → `ultragoal` | Spec-first workflow (see below); `jeo state <skill> read\|write\|clear\|handoff` inspects the receipts |
 | `jeo notify setup\|status\|health\|test` · `jeo daemon start\|stop\|status\|reload` | Telegram / Discord / Slack notifications and the shared control daemon |
-| `jeo orch init\|link\|unlink\|assign\|routes\|tick\|daemon` | Multi-project Discord thread orchestrator & recursive Orca worker loop (supports repo-local `.jeo/orch.json`) |
+| `jeo bots status\|enable\|disable\|new\|list\|show\|edit\|ask\|room\|tools\|automations\|scheduler\|import\|doctor` | Opt-in, Orca-independent multi-bot orchestrator with SQLite WAL rooms, per-bot MCP, local scheduler, and redacted importer |
+| `jeo bot status\|start\|stop\|restart\|list\|add\|remove\|discord\|serve\|daemon\|logs\|build\|doctor` | Optional Rust-backed `jeo-botd` Discord fleet daemon (`fleet.json` read-only from `/bots`) |
+| `jeo orch init\|link\|unlink\|assign\|routes\|tick\|daemon` | Multi-project Discord thread orchestrator (default: `tmux` → `headless`; `orca` explicit opt-in only; supports repo-local `.jeo/orch.json`) |
 | `jeo autopilot <subcommand>` · `jeo ledger <subcommand>` | Autonomous build loop with a score ratchet (`status` shows direction, keep/revert counts, next action) · cross-plan append-only ledger |
 | `jeo routine init …` | Generate a GitHub Actions workflow that runs jeo headlessly on a schedule or repo event |
 | `jeo skills list\|read\|sync\|lesson\|eval` | Bundled, user, and project skills; drift check; recorded lessons |
@@ -305,6 +312,124 @@ Designed for unassisted optimization runs and serverless repo event handling.
 - **`jeo autopilot`**: Autonomous code-evolution loop driven by a ratchet mechanism — retains commits on test score improvements (`keep`) and cleanly rolls back on regressions (`revert`).
 - **`jeo routine init`**: Generates GitHub Actions workflows (`.github/workflows/`) to trigger headless jeo runs on cron schedules or GitHub issues, opening ready-to-merge PRs.
 
+## Multi-Bot Orchestration (`/bots`) & Standalone Architecture
+
+`jeo` runs cleanly with **zero external workspace orchestrator required**: `/bots` operates purely on local state (`~/.jeo/bots/` and SQLite WAL `state.db`), routes every turn through `jeo launch --model ...` across your configured providers, and strips `ORCA_*` and host secrets from child processes. `/orch` also defaults to `tmux` → `headless`, treating `orca` strictly as an explicit opt-in backend (`--backend orca` or `JEO_ORCH_BACKEND=orca`).
+
+### Standalone Zero-Orca Multi-Bot Architecture
+
+```mermaid
+flowchart TD
+  USER["User (CLI / TUI / Daemon)"] --> JEO["jeo CLI and Inline TUI"]
+  JEO --> BOTS["/bots Control Plane (gate.ts, store.ts, state.db WAL, admission.ts, rooms.ts, scheduler.ts)"]
+  BOTS --> RUNNER["runner.ts (buildBotChildEnv: strips ORCA_* and host secrets)"]
+  RUNNER --> LAUNCH["jeo launch --model ... (Multi-Provider Router)"]
+  LAUNCH --> PROVIDERS["Routed Providers (Anthropic / OpenAI / Gemini / Ollama / Custom)"]
+  LAUNCH --> MCP["Per-Bot MCP (stdio scoped env / 127.0.0.1 loopback relay)"]
+  LAUNCH --> CUA["Computer Use (FlashCUA Pareto capture and fail-closed supervisor)"]
+  IMPORT["Optional Opt-In: jeo bots import (Orca / OpenClaw / Hermes / OpenBot)"] -.-> BOTS
+  JEO -.-> ORCH["Optional /orch (default: tmux to headless; orca opt-in only)"]
+  BOTD["Optional /bot (jeo-botd Discord transport, fleet.json read-only)"] -.-> BOTS
+```
+
+### Multi-Bot Room `@mention` Handoff & Stop Fence
+
+```mermaid
+sequenceDiagram
+  participant Human as Human
+  participant RoomDB as Room Engine (SQLite WAL)
+  participant Arch as Bot (@architect)
+  participant Rev as Bot (@reviewer)
+
+  Human->>RoomDB: room send message mentioning @architect
+  Note over RoomDB: extractRoomMentions ignores code blocks, inline code, and > quotes
+  RoomDB->>RoomDB: SAVEPOINT reserve hop 1 (UNIQUE room_id, source_seq, to_bot)
+  Note over RoomDB: Caps enforced: DEFAULT_ROOM_MAX_HOPS = 4, DEFAULT_ROOM_MAX_TURNS = 12
+  RoomDB->>Arch: Run isolated turn via jeo launch --model ...
+  Arch-->>RoomDB: Reply mentioning @reviewer
+  RoomDB->>RoomDB: SAVEPOINT reserve hop 2 (atomic)
+  RoomDB->>Rev: Run isolated turn via jeo launch --model ...
+  Rev-->>RoomDB: NO_REPLY
+  Note over RoomDB: Quiet suppression (status = quiet, no room message appended)
+  Human->>RoomDB: room stop (roomId)
+  RoomDB->>RoomDB: SAVEPOINT advance stopped_through_seq, cancel <= cutoff, abort active turns
+  Note over RoomDB: Post-stop messages with sequence > cutoff run normally
+```
+
+### Comparing `/bots` vs `/bot` vs `/orch`
+
+| Layer | Scope | Persistence | Backend / Orca Requirement | Coordination Mechanism | When to Use |
+| --- | --- | --- | --- | --- | --- |
+| **`/bots`** (`jeo bots`) | Named AI bot personas with `SOUL.md`, `MEMORY.md`, per-bot MCP, local rooms, and optional local scheduler | `~/.jeo/bots/<slug>/` + isolated `.sessions/<slug>/` + SQLite WAL `state.db` | **Zero Orca** (runs turns locally via `jeo launch --model ...`; `import` is optional) | Atomic SQLite `SAVEPOINT` rooms (`@mention`, `NO_REPLY`, hop/turn caps, sequence-fenced `room stop`) + cron/interval scheduler | Multi-model specialist teams, isolated MCP tool scopes, and local scheduled checks |
+| **`/bot`** (`jeo bot`) | Native `jeo-botd` Discord fleet daemon and event worker bridge | `~/.jeo/bot/fleet.json` (read-only from `/bots`) + `botd.log` | **Zero Orca** (requires `jeo-botd` binary + Discord bot token env/file) | Discord Gateway events relayed to `jeo bot serve` workers (optional persona link via `jeo bots connect`) | Dedicated multi-bot Discord fleet hosting with native daemon process management |
+| **`/orch`** (`jeo orch`) | Multi-project Discord thread orchestrator driving repo workers in a dispatch/verify/retry loop | `~/.jeo/thread-orchestrator/` + optional repo-local `.jeo/orch.json` (`0600`) | **Zero Orca by default** (`tmux` → `headless`; `orca` is explicit opt-in only) | Debounced Discord thread routing, verification gates (`JEO_ORCH_DISPATCH_ID`), circuit breaker, approval gates | Managing concurrent coding tasks across multiple repos from Discord threads |
+
+### Key Features & Security Guardrails
+
+- **Strictly default-off & `.env*`-hardened**: When `config.bots.enabled !== true`, `/bots` creates zero files, DBs, or background processes. Only global `~/.jeo/config.json` enables `/bots` or `bots.schedulerEnabled`; cloned repository `.env*` startup guards (Rounds 1–12) strip tainted variables before config/home/path resolution.
+- **Strict `accessMode` enforcement**:
+  - `readonly` (default): `toolsAllow` is strictly intersected with `READONLY_BOT_TOOLS` (`read`, `find`, `search`, `ls`, `jeox`); an empty effective set passes `--no-tools`. Per-bot MCP is disabled unless `allowMcpInReadonly: true` is set in `bot.json`.
+  - `worktree-write`: Runs inside an isolated sibling git worktree outside `~/.jeo` and `botsHome` (requires a git repo workspace).
+  - `full`: Uses the bot's workspace directly (subject to configured `toolsAllow` / `skillsAllow`).
+- **Environment & secret isolation**: `buildBotChildEnv` applies a minimal allowlist and strips `ORCA_*`, messaging tokens, and host secrets from child bot processes. `assertNoRawBotSecrets` refuses raw secret keys in `bot.json` and `tools.json` (`0600` files, `0700` directories). Persona/memory prompts are fenced in `<bot-persona>` / `<bot-memory>` tags (`BOT_MEMORY_LINE_CAP = 200`, `BOT_SOUL_SPECIALTY_CAP = 120`, 14-day forget guard via `BOT_READD_GUARD_MS`). Workspace validation rejects `~/.jeo`, `JEO_CONFIG_DIR`, and `botsHome`.
+- **Per-bot MCP isolation**: `stdio` servers receive scoped `envRefs`/`secretRefs` only inside the MCP server process; HTTP servers route through a `127.0.0.1` loopback relay with an ephemeral `crypto.timingSafeEqual` bearer token, browser `Origin` CSRF rejection (`403`), and `redirect: "manual"` (`502` on `3xx`).
+- **Safe opt-in import & admission guards**: `jeo bots import` enforces a `512 KiB` per-file cap (`READ_MAX_BYTES`), blocks forbidden credential/session directories and symlinks escaping source root, redacts secrets/URL credentials/key blocks, and forces imported schedules into `PAUSED`. Discord admission guards enforce a 1-hour refusal cooldown (`REFUSAL_COOLDOWN_MS`), 20-line unauthorized chatter tagging (`MAX_TEAMMATE_CONTEXT_LINES`), 6 consecutive bot turns (`MAX_BOT_ASKS_IN_A_ROW`), and 20 new conversations per 5 min (`MAX_BOT_STARTS_PER_WINDOW`).
+- **Computer Use highlights (`v1.0.29`, FlashCUA-inspired)**: Aspect-preserving Pareto capture `≤ 1280×768` (multiple-of-16, `≤ 600 KB` raw / `≤ 800 KB` base64 under `MAX_FRAME_BYTES = 1_000_000`, JPEG quality ladder `80 → 65 → 50` with pure-TS PNG fallback), Retina/HiDPI center-pixel mapping (`NSScreen.frame` / `xrandr`), smart settle (`settleMs: 120`, `maxSettleMs: 800`) with 64-bit dHash & 32×32 tile diff (masking top 28 px menu bar), tiered `CuaRiskPolicy` (destructive hotkeys, credential/security apps by name & `bundleIdentifier`, OS Secure Input, split-payload anti-smuggling), 500 ms fail-closed host heartbeat supervisor, per-session HMAC-SHA256 audit redaction, and watermarked epoch screenshot-only compaction (`DEFAULT_IMAGE_EPOCH_SIZE = 8`, `DEFAULT_KEEP_FULL_IMAGES = 2`, archived thumbnails `≤ 448×288` `detail: "low"`, `DEFAULT_KEEP_THUMB_IMAGES = 16`, `12 MB` cap, TTL-pruned `~/.jeo/tmp-frames/`). See [docs/computer-use.md](docs/computer-use.md).
+
+> [!NOTE]
+> **Execution model today**: `src/bots/runner.ts` currently executes every bot turn via `jeo launch --model ...` across `jeo`'s routed providers — it does **not** spawn external CLI TUIs (`claude`, `codex`, `antigravity`) directly and does not render GUI approval cards. Adding pluggable external runner adapters is a future extension point.
+
+### Copy-Pasteable `/bots` Workflows
+
+#### 1. Multi-Model Team Room (Architect + Reviewer + Implementer)
+
+```bash
+jeo bots enable
+
+jeo bots new "Architect" --workspace /path/to/repo --template research-analyst \
+  --model <provider/architect-model> --thinking high --access readonly
+jeo bots new "Reviewer" --workspace /path/to/repo --template coding-reviewer \
+  --model <provider/reviewer-model> --access readonly
+jeo bots new "Implementer" --workspace /path/to/repo \
+  --purpose "Implements approved changes inside an isolated git worktree" \
+  --model <provider/coding-model> --access worktree-write
+
+jeo bots room create "eng-team" --members architect,reviewer,implementer --max-hops 4 --max-turns 12
+jeo bots room send <roomId> "@architect Outline the retry guard, then hand off to @implementer and @reviewer"
+jeo bots room show <roomId>
+jeo bots room stop <roomId>    # sequence-fenced stop; newer messages still run cleanly
+```
+
+#### 2. Per-Bot MCP Tools & Opt-In Local Scheduler / Automations
+
+```bash
+# Attach isolated per-bot MCP servers (HTTP loopback relay or stdio scoped env)
+jeo bots tools reviewer add docs --url https://mcp.example.com/mcp
+jeo bots tools reviewer add local-fs --stdio npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg /path/to/repo
+jeo bots tools reviewer list
+jeo bots tools reviewer test     # connects cleanly to verify advertised tools
+# Note: readonly bots skip MCP at turn time unless allowMcpInReadonly: true is set in bot.json.
+
+# Double-gated local scheduler (requires both bots.enabled and bots.schedulerEnabled)
+jeo bots scheduler enable
+jeo bots automations reviewer add --name "Weekday Triage" --cron "0 9 * * 1-5" \
+  --prompt "Review recent changes and summarize risks" --delivery on_change
+jeo bots automations reviewer list
+jeo bots automations reviewer run-now <autoId>
+jeo bots runs reviewer
+jeo bots scheduler status
+jeo bots scheduler start         # foreground loop (or `jeo bots scheduler install` on macOS launchd)
+```
+
+#### 3. Optional Secret-Redacted Import (Works With Zero Orca Installed)
+
+```bash
+jeo bots import sources          # returns empty list cleanly when no Orca/OpenClaw/Hermes/OpenBot dirs exist
+jeo bots import plan /path/to/exported-bot --workspace /path/to/repo --name "Imported Assistant"
+jeo bots import apply <planId>   # creates readonly bot; any imported schedules start PAUSED
+jeo bots doctor                  # audits opt-in gate, workspaces, sandbox, and Discord stack overlaps
+```
+
 ## Verification hooks (self-correction)
 
 Enable hooks once globally (`"hooks": { "enabled": true }` in `~/.jeo/config.json`), then add a post-edit check per project; the agent sees failures and fixes them before it may call `done`:
@@ -366,7 +491,7 @@ Opt-in: one shared daemon watches every live `jeo` session on the machine and pu
 
 ### Multi-project Discord Thread Orchestrator (`jeo orch` / `/orch`)
 
-Route active Discord threads across multiple repositories to IDLE `jeo` workers running inside Orca terminals, running a recursive **dispatch → verification gates → auto-retry / pass** loop without interrupting BUSY workers. Rapid human messages are debounce-coalesced, live feedback arriving mid-run is captured into the next cycle, consecutive identical verification failures trip a circuit breaker (`PAUSED_NEEDS_HUMAN`), and risky operations pause behind an approval gate (`!orch approve` / `!orch deny`) with owner DM alerts.
+Route active Discord threads across multiple repositories to IDLE `jeo` workers running on managed workers (defaulting to `tmux` → `headless` with zero Orca required; `orca` is explicit opt-in only via `--backend orca` or `JEO_ORCH_BACKEND=orca`), running a recursive **dispatch → verification gates → auto-retry / pass** loop without interrupting BUSY workers. Rapid human messages are debounce-coalesced, live feedback arriving mid-run is captured into the next cycle, consecutive identical verification failures trip a circuit breaker (`PAUSED_NEEDS_HUMAN`), and risky operations pause behind an approval gate (`!orch approve` / `!orch deny`) with owner DM alerts.
 
 <p align="center">
   <img src="assets/orch-flow.png" alt="jeo orch — Discord Thread Orchestrator & Recursive Orca Loop architecture" width="100%" />

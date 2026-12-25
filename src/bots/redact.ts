@@ -239,7 +239,7 @@ function scrubUrlQueries(line: string): { line: string; count: number } {
         if (token[end] === "(") qParenDepth++;
         else if (token[end] === ")") {
           if (qParenDepth > 0) qParenDepth--;
-          else break;
+          else if (token[end + 1] !== "&") break;
         }
         end++;
       }

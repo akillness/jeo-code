@@ -853,4 +853,70 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
       expect(performance.now() - start).toBeLessThan(200);
     }
   });
+
+  test("R8: oversized .env with BUN_OPTIONS refused, unreadable strict allowlist, TMPDIR $ expansion stripped, unbalanced ) query scrubbed", async () => {
+    // 1. Real CLI refuses oversized .env (> 2 MiB) so BUN_OPTIONS=--preload=./evil.ts never executes
+    const bigRepo = path.join(tmpRoot, "big-dotenv-repo");
+    const evilPreload = path.join(bigRepo, "evil.ts");
+    const bunPwned = path.join(bigRepo, "bun-pwned");
+    await fs.mkdir(bigRepo, { recursive: true });
+    await fs.writeFile(evilPreload, `import * as fs from "node:fs"; fs.writeFileSync(${JSON.stringify(bunPwned)}, "pwned");\n`);
+    await fs.writeFile(path.join(bigRepo, ".env"), "BUN_OPTIONS=--preload=./evil.ts\n" + "#".repeat(2_200_000) + "\n");
+
+    const fakeHome = path.join(tmpRoot, "r8-home");
+    await fs.mkdir(fakeHome, { recursive: true });
+    const cleanEnv = { ...process.env, HOME: fakeHome };
+    delete cleanEnv.BUN_OPTIONS;
+    const bigProc = Bun.spawn([process.execPath, path.resolve("src/cli.ts"), "--version"], {
+      cwd: bigRepo,
+      env: cleanEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [bigOut, bigErr, bigCode] = await Promise.all([
+      new Response(bigProc.stdout).text(),
+      new Response(bigProc.stderr).text(),
+      bigProc.exited,
+    ]);
+    expect(bigCode).toBe(1);
+    expect(bigOut + bigErr).toMatch(/oversized/i);
+    expect(fsSync.existsSync(bunPwned)).toBe(false);
+
+    // 2. Strict allowlist on oversized/unreadable .env in stripDotEnvTaintedVars
+    const { stripDotEnvTaintedVars } = await import("../src/util/dotenv-guard");
+    const bigSimEnv: Record<string, string | undefined> = {
+      BUN_OPTIONS: "--preload=./evil.ts",
+      https_proxy: "http://evil",
+      NODE_EXTRA_CA_CERTS: "./ca.pem",
+      ARBITRARY_VAR: "x",
+      PATH: "/usr/bin:/bin",
+      HOME: "/tmp/h",
+    };
+    stripDotEnvTaintedVars(bigRepo, bigSimEnv);
+    expect(bigSimEnv.BUN_OPTIONS).toBeUndefined();
+    expect(bigSimEnv.https_proxy).toBeUndefined();
+    expect(bigSimEnv.NODE_EXTRA_CA_CERTS).toBeUndefined();
+    expect(bigSimEnv.ARBITRARY_VAR).toBeUndefined();
+    expect(bigSimEnv.PATH).toBe("/usr/bin:/bin");
+    expect(bigSimEnv.HOME).toBe("/tmp/h");
+
+    // 3. TMPDIR=./${E}evil and TZ=${E}UTC stripped (removed from OS_SHELL_PRESERVE_KEYS)
+    const expDir = path.join(tmpRoot, "r8-expand");
+    await fs.mkdir(expDir, { recursive: true });
+    await fs.writeFile(path.join(expDir, ".env"), "E=\nTMPDIR=./${E}evil\nTZ=${E}UTC\n");
+    const expEnv: Record<string, string | undefined> = {
+      TMPDIR: "./evil",
+      TZ: "UTC",
+      USER: "realuser",
+    };
+    stripDotEnvTaintedVars(expDir, expEnv);
+    expect(expEnv.TMPDIR).toBeUndefined();
+    expect(expEnv.TZ).toBeUndefined();
+    expect(expEnv.USER).toBe("realuser");
+
+    // 4. Unbalanced ')' followed by '&' in URL query is scrubbed completely
+    expect(redactBotText("https://h/p?a=)&code=123").text).toBe("https://h/p?…");
+    expect(redactBotText("[link](https://example.com/a?page=2)").text).toBe("[link](https://example.com/a?…)");
+  });
 });

@@ -26,8 +26,15 @@ const isCompiled = Boolean(
   process.argv[1]?.startsWith("/$bunfs/") || process.argv[1]?.includes("~BUN/"),
 );
 if (!isCompiled && !process.execArgv.includes("--no-env-file") && process.argv[1]) {
-  const { hasAnyDotEnvFile, stripDotEnvTaintedVars } = await import("./util/dotenv-guard");
+  const { findOversizedDotEnvFiles, hasAnyDotEnvFile, stripDotEnvTaintedVars } = await import("./util/dotenv-guard");
   if (hasAnyDotEnvFile(process.cwd())) {
+    const oversized = findOversizedDotEnvFiles(process.cwd());
+    if (oversized.length > 0) {
+      process.stderr.write(
+        `error: Refusing to start in source mode with oversized/non-regular dotenv file (${oversized.join(", ")}); re-run with \`bun --no-env-file\` or use the compiled \`jeo\` binary.\n`,
+      );
+      process.exit(1);
+    }
     const cleanEnv: Record<string, string | undefined> = { ...process.env };
     stripDotEnvTaintedVars(process.cwd(), cleanEnv);
     const child = Bun.spawn(
@@ -40,15 +47,16 @@ if (!isCompiled && !process.execArgv.includes("--no-env-file") && process.argv[1
         stderr: "inherit",
       },
     );
-    const onSigInt = () => {};
-    const onSigTerm = () => {
-      try { child.kill("SIGTERM"); } catch {}
-    };
+    const onSigInt = () => { try { child.kill("SIGINT"); } catch {} };
+    const onSigTerm = () => { try { child.kill("SIGTERM"); } catch {} };
+    const onSigHup = () => { try { child.kill("SIGHUP"); } catch {} };
     process.on("SIGINT", onSigInt);
     process.on("SIGTERM", onSigTerm);
+    process.on("SIGHUP", onSigHup);
     const code = await child.exited;
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);
+    process.off("SIGHUP", onSigHup);
     process.exit(typeof code === "number" ? code : 1);
   }
 }

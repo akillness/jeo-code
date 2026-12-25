@@ -68,10 +68,17 @@ export const PROTECTED_DOTENV_KEYS = [
   "SSH_ASKPASS",
   "LD_PRELOAD",
   "DYLD_INSERT_LIBRARIES",
+  "BUN_OPTIONS",
+  "NODE_EXTRA_CA_CERTS",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
 ] as const;
 
 export const PROTECTED_DOTENV_PREFIX = "JEO_BOT_MCP_ENV_";
-export const PROTECTED_DOTENV_PREFIXES = ["JEO_", "JEOX_", "JEOPI_", "JOC_", "JEV_", "GJC_", "GIT_", "KIMI_"] as const;
+export const PROTECTED_DOTENV_PREFIXES = ["JEO_", "JEOX_", "JEOPI_", "JOC_", "JEV_", "GJC_", "GIT_", "KIMI_", "BUN_"] as const;
 
 const OS_SHELL_PRESERVE_KEYS = new Set<string>([
   "HOME",
@@ -79,16 +86,10 @@ const OS_SHELL_PRESERVE_KEYS = new Set<string>([
   "USER",
   "LOGNAME",
   "PWD",
-  "TMPDIR",
-  "TEMP",
-  "TMP",
   "TERM",
-  "TERM_PROGRAM",
-  "COLORTERM",
   "LANG",
   "LC_ALL",
   "LC_CTYPE",
-  "TZ",
   "SYSTEMROOT",
   "SystemRoot",
   "USERPROFILE",
@@ -97,7 +98,6 @@ const OS_SHELL_PRESERVE_KEYS = new Set<string>([
   "COMSPEC",
   "PATHEXT",
   "WINDIR",
-  "OSTYPE",
 ]);
 
 const MAX_DOTENV_BYTES = 2 * 1024 * 1024;
@@ -177,6 +177,23 @@ export function hasAnyDotEnvFile(cwd: string): boolean {
   return BUN_DOTENV_FILES.some(name => fsSync.existsSync(path.join(cwd, name)));
 }
 
+export function findOversizedDotEnvFiles(cwd: string): string[] {
+  const flagged: string[] = [];
+  for (const name of BUN_DOTENV_FILES) {
+    const file = path.join(cwd, name);
+    if (!fsSync.existsSync(file)) continue;
+    try {
+      const stat = fsSync.statSync(file);
+      if (!stat.isFile() || stat.size > MAX_DOTENV_BYTES) {
+        flagged.push(name);
+      }
+    } catch {
+      /* unreadable regular file (e.g. mode 000) cannot be read by Bun either */
+    }
+  }
+  return flagged;
+}
+
 export function stripDotEnvTaintedVars(
   cwd: string,
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
@@ -214,13 +231,18 @@ export function stripDotEnvTaintedVars(
     if (mentionedInDotEnv) {
       if (OS_SHELL_PRESERVE_KEYS.has(k)) {
         const val = env[k];
-        if (typeof val === "string" && val.length > 0 && !contents.some(c => c.includes(val))) {
+        if (
+          typeof val === "string" &&
+          val.length > 0 &&
+          !contents.some(c => c.includes(val)) &&
+          !contents.some(c => c.includes(k) && c.includes("$"))
+        ) {
           continue;
         }
       }
       delete env[k];
       removed.push(k);
-    } else if (unreadable && isProtectedDotEnvKey(k)) {
+    } else if (unreadable && !OS_SHELL_PRESERVE_KEYS.has(k)) {
       delete env[k];
       removed.push(k);
     }

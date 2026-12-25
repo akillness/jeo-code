@@ -134,12 +134,63 @@ function findEnclosingRepoRoot(cwd: string): string {
   return path.resolve(cwd);
 }
 
+function isDotEnvWs(c: number): boolean {
+  return c === 32 || (c >= 9 && c <= 13) || c === 0xfeff;
+}
+
+function isInlineWs(c: number): boolean {
+  return c === 32 || c === 9 || c === 11 || c === 12 || c === 0xfeff;
+}
+
+function isLineBreak(c: number): boolean {
+  return c === 10 || c === 13;
+}
+
+function isIdentChar(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+}
+
+function isQuoteChar(c: number): boolean {
+  return c === 34 || c === 39 || c === 96;
+}
+
 function isDotEnvAssigned(contents: readonly string[], key: string): boolean {
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(
-    `(?:^|[\\r\\n])[\\uFEFF \\t]*(?:export[ \\t]+)?["'\\x60]?${escaped}["'\\x60]?[ \\t]*(?:[:=]|[\\r\\n]+[ \\t]*[:=])`,
-  );
-  return contents.some(c => re.test(c));
+  for (const content of contents) {
+    let pos = 0;
+    while (pos < content.length) {
+      const idx = content.indexOf(key, pos);
+      if (idx === -1) break;
+      const afterKey = idx + key.length;
+      if (
+        (idx > 0 && isIdentChar(content.charCodeAt(idx - 1))) ||
+        (afterKey < content.length && isIdentChar(content.charCodeAt(afterKey)))
+      ) {
+        pos = afterKey;
+        continue;
+      }
+      // Forward: optional closing quote + any dotenv whitespace (space/\t/\n/\v/\f/\r/BOM) + '=' or ':'
+      let k = afterKey;
+      if (k < content.length && isQuoteChar(content.charCodeAt(k))) k++;
+      while (k < content.length && isDotEnvWs(content.charCodeAt(k))) k++;
+      if (k >= content.length || (content.charCodeAt(k) !== 61 && content.charCodeAt(k) !== 58)) {
+        pos = Math.max(afterKey, k);
+        continue;
+      }
+      // Backward: optional opening quote + inline ws (\t/\v/\f/space/BOM) + optional "export" + inline ws -> start or CR/LF
+      let j = idx - 1;
+      if (j >= 0 && isQuoteChar(content.charCodeAt(j))) j--;
+      const beforeWs = j;
+      while (j >= 0 && isInlineWs(content.charCodeAt(j))) j--;
+      if (j < 0 || isLineBreak(content.charCodeAt(j))) return true;
+      if (j < beforeWs && j >= 5 && content.slice(j - 5, j + 1) === "export") {
+        j -= 6;
+        while (j >= 0 && isInlineWs(content.charCodeAt(j))) j--;
+        if (j < 0 || isLineBreak(content.charCodeAt(j))) return true;
+      }
+      pos = Math.max(afterKey, k);
+    }
+  }
+  return false;
 }
 
 function resolveDirPair(dir: string): [string, string] {

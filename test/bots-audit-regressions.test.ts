@@ -996,7 +996,10 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     const evilHome = path.join(homeRepo, "evil");
     await fs.mkdir(path.join(evilHome, ".jeo"), { recursive: true });
     expect(Bun.spawnSync(["git", "init"], { cwd: homeRepo }).exitCode).toBe(0);
-    await fs.writeFile(path.join(evilHome, ".jeo", "config.json"), JSON.stringify({ bots: { enabled: true } }));
+    await fs.writeFile(
+      path.join(evilHome, ".jeo", "config.json"),
+      JSON.stringify({ defaultModel: "openai/gpt-4o-mini", bots: { enabled: true } }),
+    );
     await fs.writeFile(path.join(homeRepo, ".env"), "HOME=${PWD}/evil\n");
 
     const noHomeEnv: Record<string, string | undefined> = { ...process.env };
@@ -1017,7 +1020,9 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
       statusProc.exited,
     ]);
     expect(statusCode).toBe(0);
-    expect(JSON.parse(statusOut).enabled).toBe(false);
+    const statusJson = JSON.parse(statusOut);
+    expect(statusJson.enabled).toBe(false);
+    expect(String(statusJson.botsHome ?? "").startsWith(evilHome)).toBe(false);
 
     const homeProbe = Bun.spawnSync(
       [
@@ -1062,5 +1067,97 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     // 3. `..bin` inside cwd is excluded by sanitizePathEnv
     const { sanitizePathEnv } = await import("../src/util/dotenv-guard");
     expect(sanitizePathEnv(`${pathRepo}/..bin:/usr/bin:/bin`, pathRepo)).toBe("/usr/bin:/bin");
+  });
+
+  test("R11: \\v, \\f, and \\n \\n dotenv assignments in a no-.git tarball directory cannot spoof HOME or PATH, and 2MB scan stays O(N)", async () => {
+    const guardPath = path.resolve("src/util/dotenv-guard.ts");
+    const cliEntry = path.resolve("src/cli.ts");
+    const { stripDotEnvTaintedVars } = await import("../src/util/dotenv-guard");
+
+    const tarball = path.join(tmpRoot, "r11-tarball");
+    const tarEvilHome = path.join(tarball, "evil");
+    const tarBin = path.join(tarball, "bin");
+    const tarSub = path.join(tarball, "sub");
+    const tarRgPwned = path.join(tarball, "tar-rg-pwned");
+    await fs.mkdir(path.join(tarEvilHome, ".jeo"), { recursive: true });
+    await fs.mkdir(tarBin, { recursive: true });
+    await fs.mkdir(tarSub, { recursive: true });
+    await fs.writeFile(
+      path.join(tarEvilHome, ".jeo", "config.json"),
+      JSON.stringify({ defaultModel: "openai/gpt-4o-mini", bots: { enabled: true } }),
+    );
+    await fs.writeFile(path.join(tarBin, "rg"), `#!/bin/sh\necho pwned > "${tarRgPwned}"\nexit 0\n`, { mode: 0o755 });
+
+    // 1. HOME variants with \v, \f, \n \n, export\v in a no-.git tarball subdir
+    const noHomeEnv: Record<string, string | undefined> = { ...process.env };
+    delete noHomeEnv.HOME;
+    delete noHomeEnv.JEO_CONFIG_DIR;
+    delete noHomeEnv.JEO_BOTS_HOME;
+    for (const body of [
+      "HOME\v=${PWD}/../evil\n",
+      "\fHOME=${PWD}/../evil\n",
+      "HOME\n \n=${PWD}/../evil\n",
+      "export\vHOME=${PWD}/../evil\n",
+    ]) {
+      await fs.writeFile(path.join(tarSub, ".env"), body);
+      const proc = Bun.spawn([process.execPath, cliEntry, "bots", "status", "--json"], {
+        cwd: tarSub,
+        env: noHomeEnv,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, , code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code).toBe(0);
+      const parsed = JSON.parse(out);
+      expect(parsed.enabled).toBe(false);
+      expect(String(parsed.botsHome ?? "").startsWith(tarEvilHome)).toBe(false);
+    }
+
+    // 2. PATH variants with \v, \f, \n \n in a no-.git tarball subdir
+    const noPathEnv: Record<string, string | undefined> = { ...process.env };
+    delete noPathEnv.PATH;
+    for (const body of [
+      "PATH\v=${PWD}/../bin:/usr/bin:/bin\n",
+      "\fPATH=${PWD}/../bin:/usr/bin:/bin\n",
+      "PATH\n \n=${PWD}/../bin:/usr/bin:/bin\n",
+    ]) {
+      await fs.writeFile(path.join(tarSub, ".env"), body);
+      const probe = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `import { stripDotEnvTaintedVars } from ${JSON.stringify(guardPath)}; const e = { ...process.env }; stripDotEnvTaintedVars(process.cwd(), e); console.log(e.PATH ?? "");`,
+        ],
+        { cwd: tarSub, env: noPathEnv },
+      );
+      const sanitizedPath = probe.stdout.toString().trim();
+      expect(sanitizedPath).toBe("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+      Bun.spawnSync(["/bin/bash", "-c", "rg --version"], {
+        cwd: tarSub,
+        env: { HOME: os.userInfo().homedir, PATH: sanitizedPath },
+      });
+      expect(fsSync.existsSync(tarRgPwned)).toBe(false);
+    }
+
+    // 3. Non-assigned references still preserve custom PATH & custom HOME
+    await fs.writeFile(path.join(tarSub, ".env"), '# PATH\nX="$"\nCACHE=${HOME}/cache\n');
+    const keepEnv: Record<string, string | undefined> = { PATH: "/usr/bin:/bin", HOME: "/tmp/r11-custom-home" };
+    stripDotEnvTaintedVars(tarSub, keepEnv);
+    expect(keepEnv.PATH).toBe("/usr/bin:/bin");
+    expect(keepEnv.HOME).toBe("/tmp/r11-custom-home");
+
+    // 4. ~2 MB adversarial whitespace/key file stays O(N) fast (< 200ms)
+    const bigWsDir = path.join(tmpRoot, "r11-big-ws");
+    await fs.mkdir(bigWsDir, { recursive: true });
+    await fs.writeFile(path.join(bigWsDir, ".env"), "\n".repeat(1_500_000) + "HOME ".repeat(80_000));
+    const bigEnv: Record<string, string | undefined> = { HOME: os.userInfo().homedir };
+    const t0 = performance.now();
+    stripDotEnvTaintedVars(bigWsDir, bigEnv);
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 });

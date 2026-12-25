@@ -656,11 +656,11 @@ CI는 `.github/workflows/npm-publish.yml`로 배포합니다 — GitHub 릴리�
 ## 변경 이력 (Changelog)
 
 <!-- CHANGELOG:START (auto-generated from CHANGELOG.md — run `bun run changelog:sync`) -->
+- **[1.0.29]** (2026-12-25) — Fix stale Linux `xdotool` drag test assertion (`mousemove --`) and publish the Computer Use P0 Core release to npm (forward-only from `v1.0.28`).
 - **[1.0.28]** (2026-12-25) — Computer Use P0 Core (FlashCUA-inspired Pareto capture, HiDPI/multi-monitor coords, smart settle, epoch screenshot compaction, hardened risk policy & sandbox framing) plus `@types/bun` 1.5 typecheck fix.
 - **[1.0.27]** (2026-12-23) — Prevent and automatically recover from `finish_reason=length` / `max_output_tokens` / `stop_reason=max_tokens` / `MAX_TOKENS` output-budget exhaustion turns.
 - **[1.0.26]** (2026-12-23) — Enforce routing default-off everywhere (including `ralplan` consensus critic failover, fresh `jeo setup` configs, `jeo status`, and explicit `--route`/`--no-route` launch flags).
 - **[1.0.25]** (2026-12-23) — Eliminate empty `done` summaries (`(done in N steps — the model returned no summary)`) across native tool providers and the agent loop, and exclude ambient indexer/daemon/lock churn (such as `.zvec-grep/locks/daemon.json`, `.second-brain/`, `.mex/*.db-wal`, `.harness2/traces`) from workspace snapshots so read-only shell turns complete cleanly.
-- **[1.0.24]** (2026-12-23) — Fix completion-gate false-positive `UNVERIFIED` / `Stopped` halts for standalone scripts (including Windows PowerShell `.ps1`), net-zero scratch cleanups, and external temp scratch files while preserving strict verification for real project code.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 <!-- CHANGELOG:END -->

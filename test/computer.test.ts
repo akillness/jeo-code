@@ -192,7 +192,7 @@ describe("Computer Use Command & Actions", () => {
       expect((await executeComputerAction({ action: "drag", x: 40, y: 50, captureAfter: false }, { secureInputEnabled: false })).success).toBe(true);
       expect(commands[0]).toEqual(process.platform === "darwin"
         ? ["cliclick", "dd:.", "dm:40,50", "du:40,50"]
-        : ["xdotool", "mousedown", "1", "mousemove", "40", "50", "mouseup", "1"]);
+        : ["xdotool", "mousedown", "1", "mousemove", "--", "40", "50", "mouseup", "1"]);
       expect((await executeComputerAction({ action: "scroll", deltaY: 2, deltaX: -1, captureAfter: false }, { secureInputEnabled: false })).success).toBe(true);
       if (process.platform === "darwin") {
         expect(commands[1]![0]).toBe("/usr/bin/osascript");

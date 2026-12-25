@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The README mirrors the latest 5 entries — regenerate with `bun run changelog:sync`.
 
+## [1.0.29] - 2026-12-25
+_Fix stale Linux `xdotool` drag test assertion (`mousemove --`) and publish the Computer Use P0 Core release to npm (forward-only from `v1.0.28`)._
+
+### Fixed
+- **Linux `xdotool` drag test assertion (`test/computer.test.ts`):** Expect the `--` end-of-options separator before coordinates in the Linux `mousemove -- 40 50` drag assertion so Ubuntu CI publishes cleanly. Carries forward all `v1.0.28` Computer Use P0 Core upgrades and security hardening (which were tagged on `v1.0.28` before stopping on this single test failure).
+
 ## [1.0.28] - 2026-12-25
 _Computer Use P0 Core (FlashCUA-inspired Pareto capture, HiDPI/multi-monitor coords, smart settle, epoch screenshot compaction, hardened risk policy & sandbox framing) plus `@types/bun` 1.5 typecheck fix._
 

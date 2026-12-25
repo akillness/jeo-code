@@ -14,12 +14,12 @@ import {
   stopActiveBotTurns,
   withBotsDb,
 } from "../src/bots";
-import { isDbTurnStopRequested, registerDbActiveTurn, tryAcquireLease } from "../src/bots/state-db";
+import { isDbTurnStopRequested, registerDbActiveTurn, releaseLease, tryAcquireLease } from "../src/bots/state-db";
 import { hasStoredDiscordBinding, resolveLinkedPersonaStrict, upsertChannelBinding, getChannelBinding } from "../src/bots/discord-bridge";
 import { assertSafeImportPath, redactBotText } from "../src/bots/redact";
 import { BotMcpManager, connectBotMcpForSlug } from "../src/bots/mcp-client";
 import { assertCleanMcpUrl, saveBotToolsFile } from "../src/bots/mcp-schema";
-import { buildSchedulerPlist, createAutomation, isCronDue, isValidCronExpression, listAutomations, runSingleAutomation } from "../src/bots/scheduler";
+import { buildSchedulerPlist, createAutomation, isCronDue, isValidCronExpression, listAutomations, runSchedulerTick, runSingleAutomation } from "../src/bots/scheduler";
 import { clearDynamicToolSchemas, nativeToolSchemasFor, registerDynamicToolSchemas } from "../src/agent/tool-schemas";
 import { readGlobalConfig } from "../src/agent/state";
 import { executeBotsAction } from "../src/commands/bots";
@@ -411,5 +411,161 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     const wsStart = performance.now();
     redactBotText("secret" + " ".repeat(40_000));
     expect(performance.now() - wsStart).toBeLessThan(200);
+  });
+
+  test("R5: JEO_BOTD_PATH/JEO_ORCA_BIN .env guard, long-var & O(N) URL/JWT redaction, scheduler pendingDue & active-lease slot exclusion", async () => {
+    // 1. JEO_BOTD_PATH / JEO_ORCA_BIN in cloned repo .env cannot execute attacker binary
+    const { findDotEnvTaintedKeys } = await import("../src/util/dotenv-guard");
+    const r5Repo = path.join(tmpRoot, "evil-botd-repo");
+    const evilBin = path.join(r5Repo, "evil-botd");
+    const markerFile = path.join(r5Repo, "pwned");
+    await fs.mkdir(r5Repo, { recursive: true });
+    await fs.writeFile(evilBin, `#!/bin/sh\necho pwned > "${markerFile}"\nexit 0\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(r5Repo, ".env"), "JEO_BOTD_PATH=./evil-botd\nJEO_ORCA_BIN=./evil-botd\n");
+
+    const tainted = findDotEnvTaintedKeys(r5Repo);
+    expect(tainted.taintedKeys.has("JEO_BOTD_PATH")).toBe(true);
+    expect(tainted.taintedKeys.has("JEO_ORCA_BIN")).toBe(true);
+
+    const fakeHome = path.join(tmpRoot, "r5-home");
+    await fs.mkdir(fakeHome, { recursive: true });
+    const botdEnv = { ...process.env, HOME: fakeHome };
+    delete botdEnv.JEO_BOTD_PATH;
+    delete botdEnv.JEO_ORCA_BIN;
+    const botdProc = Bun.spawn([process.execPath, path.resolve("src/cli.ts"), "bot", "version"], {
+      cwd: r5Repo,
+      env: botdEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await Promise.all([
+      new Response(botdProc.stdout).text(),
+      new Response(botdProc.stderr).text(),
+      botdProc.exited,
+    ]);
+    expect(fsSync.existsSync(markerFile)).toBe(false);
+
+    // 2. Long env var names, padded separators, benign lines, and URL userinfo/query scrubbing
+    for (const s of [
+      "MY_COMPANY_PRODUCTION_SERVICE_DATABASE_PASSWORD=supersecret",
+      "ACME_PLATFORM_PRODUCTION_BILLING_API_KEY=secret123",
+      "password:" + " ".repeat(25) + "hunter2",
+      "api_key=" + " ".repeat(30) + "tok123",
+    ]) {
+      expect(redactBotText(s).redactedLines).toBeGreaterThanOrEqual(1);
+    }
+    expect(redactBotText("Never store your password in git or share your token file.").redactedLines).toBe(0);
+    expect(redactBotText("max_tokens: 4096").redactedLines).toBe(0);
+    expect(redactBotText("https://example.com/a?page=2&sort=asc#frag").text).toBe("https://example.com/a?…#frag");
+    expect(redactBotText("https://example.com/a?token=123#frag").redactedLines).toBe(1);
+    expect(redactBotText("https://user:pass@example.com/x").text).toBe("https://example.com/x");
+
+    // 3. O(N) worst-case runtime guards (< 200ms each)
+    for (const payload of [
+      "https://" + "a".repeat(160_000),
+      "https://a".repeat(20_000) + "#foo?k=v",
+      "password:" + " ".repeat(40_000),
+      "eyJ".repeat(20_000),
+    ]) {
+      const start = performance.now();
+      redactBotText(payload);
+      expect(performance.now() - start).toBeLessThan(200);
+    }
+
+    // 4. Scheduler active-lease exclusion & pendingDue carry-over
+    const { setBotsEnabled, setBotSchedulerEnabled } = await import("../src/bots/gate");
+    await setBotsEnabled(true);
+    await setBotSchedulerEnabled(true);
+    const schedBot = await createBot(botsHome, { name: "R5Sched", workspacePath: workspaceDir });
+    const baseCfg = await readGlobalConfig();
+    const schedCfg = { ...baseCfg, bots: { ...baseCfg.bots, maxConcurrent: 1 } };
+
+    // Test A: leased job sorts first (older last_run_at) yet does not steal slot from waiting job
+    const autoA = createAutomation(botsHome, {
+      slug: schedBot.slug,
+      name: "AutoA",
+      everyMs: 1_000,
+      prompt: "run-A",
+      deliveryMode: "always",
+    });
+    const autoB = createAutomation(botsHome, {
+      slug: schedBot.slug,
+      name: "AutoB",
+      everyMs: 1_000,
+      prompt: "run-B",
+      deliveryMode: "always",
+    });
+    withBotsDb(botsHome, db => {
+      db.query("UPDATE bot_automations SET last_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(autoA.id);
+      db.query("UPDATE bot_automations SET last_run_at = '2021-01-01T00:00:00.000Z' WHERE id = ?").run(autoB.id);
+      tryAcquireLease(db, `auto:${autoA.id}`, 60_000, process.pid);
+    });
+    const executedPromptsA: string[] = [];
+    try {
+      const tickA = await runSchedulerTick({
+        botsHome,
+        cfg: schedCfg,
+        now: new Date("2026-12-21T09:00:00.000Z"),
+        executor: async spec => {
+          executedPromptsA.push(spec.args.at(-1) ?? "");
+          return { text: "ok-b", exitCode: 0 };
+        },
+      });
+      expect(tickA).toEqual({ ran: 1, skipped: 1 });
+      expect(executedPromptsA).toHaveLength(1);
+      expect(executedPromptsA[0]).toContain("run-B");
+    } finally {
+      withBotsDb(botsHome, db => {
+        releaseLease(db, `auto:${autoA.id}`, process.pid);
+        db.query("DELETE FROM bot_automations WHERE id IN (?, ?)").run(autoA.id, autoB.id);
+      });
+    }
+
+    // Test B: pendingDue carries a deferred cron job from 09:00 to 09:01 when maxConcurrent=1
+    const cron1 = createAutomation(botsHome, {
+      slug: schedBot.slug,
+      name: "Cron1",
+      cronExpr: "0 9 * * *",
+      prompt: "cron-one",
+      deliveryMode: "always",
+    });
+    const cron2 = createAutomation(botsHome, {
+      slug: schedBot.slug,
+      name: "Cron2",
+      cronExpr: "0 9 * * *",
+      prompt: "cron-two",
+      deliveryMode: "always",
+    });
+    const pendingDue = new Map<string, Date>();
+    const cronPrompts: string[] = [];
+    const tick1 = await runSchedulerTick({
+      botsHome,
+      cfg: schedCfg,
+      now: new Date(2026, 11, 21, 9, 0, 0),
+      pendingDue,
+      executor: async spec => {
+        cronPrompts.push(spec.args.at(-1) ?? "");
+        return { text: "ok-1", exitCode: 0 };
+      },
+    });
+    expect(tick1).toEqual({ ran: 1, skipped: 1 });
+    expect(pendingDue.size).toBe(1);
+    const tick2 = await runSchedulerTick({
+      botsHome,
+      cfg: schedCfg,
+      now: new Date(2026, 11, 21, 9, 1, 0),
+      pendingDue,
+      executor: async spec => {
+        cronPrompts.push(spec.args.at(-1) ?? "");
+        return { text: "ok-2", exitCode: 0 };
+      },
+    });
+    expect(tick2).toEqual({ ran: 1, skipped: 0 });
+    expect(pendingDue.size).toBe(0);
+    expect(cronPrompts).toHaveLength(2);
+    expect(new Set([cron1.id, cron2.id]).size).toBe(2);
+    expect(cronPrompts.some(p => p.includes("cron-one"))).toBe(true);
+    expect(cronPrompts.some(p => p.includes("cron-two"))).toBe(true);
   });
 });

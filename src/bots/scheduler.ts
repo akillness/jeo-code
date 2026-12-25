@@ -533,20 +533,33 @@ export async function runSchedulerTick(opts: {
     if (dueAt) matched.push({ auto: a, dueAt });
     else opts.pendingDue?.delete(a.id);
   }
-  matched.sort((x, y) => (x.auto.last_run_at ?? "").localeCompare(y.auto.last_run_at ?? ""));
+  const eligible: Array<{ auto: BotAutomationRow; dueAt: Date }> = [];
+  let leasedSkipped = 0;
+  if (matched.length > 0) {
+    withBotsDb(opts.botsHome, db => {
+      for (const item of matched) {
+        if (hasActiveLease(db, `auto:${item.auto.id}`)) {
+          leasedSkipped++;
+        } else {
+          eligible.push(item);
+        }
+      }
+    });
+  }
+  eligible.sort((x, y) => (x.auto.last_run_at ?? "").localeCompare(y.auto.last_run_at ?? ""));
 
   const maxConc = Math.max(1, opts.cfg.bots?.maxConcurrent ?? DEFAULT_SCHEDULER_MAX_CONCURRENT);
   const availableSlots = Math.max(0, maxConc - activeAutomationCount);
   if (availableSlots === 0) {
     if (opts.pendingDue) {
-      for (const item of matched) {
+      for (const item of eligible) {
         if (!opts.pendingDue.has(item.auto.id)) opts.pendingDue.set(item.auto.id, item.dueAt);
       }
     }
-    return { ran: 0, skipped: matched.length };
+    return { ran: 0, skipped: eligible.length + leasedSkipped };
   }
-  const batch = matched.slice(0, availableSlots);
-  const deferred = matched.slice(availableSlots);
+  const batch = eligible.slice(0, availableSlots);
+  const deferred = eligible.slice(availableSlots);
   if (opts.pendingDue) {
     for (const item of batch) opts.pendingDue.delete(item.auto.id);
     for (const item of deferred) {
@@ -554,7 +567,7 @@ export async function runSchedulerTick(opts: {
     }
   }
   let ran = 0;
-  let skipped = deferred.length;
+  let skipped = deferred.length + leasedSkipped;
   const results = await Promise.all(
     batch.map(({ auto, dueAt }) =>
       runSingleAutomation({

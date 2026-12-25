@@ -100,16 +100,63 @@ export function assertSafeImportPath(inputPath: string, opts: { mustBeFile?: boo
   return real;
 }
 
-// Fast O(N) substring pre-filter + bounded whitespace `[ \t]{0,16}` / `[ \t]{1,16}` prevents ReDoS on long lines (N3).
+// Fast O(N) substring pre-filter + linear delimiters prevents ReDoS while matching long env var names & padded separators.
 const SECRET_LINE_HINT_RE = /(?:key|token|secret|credential|pass|pwd|authorization|bearer)/i;
 const SECRET_LINE_RE =
-  /\b[\w-]{0,32}(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|authorization|bearer|token)["']?[ \t]{0,16}(?:[:=][ \t]{0,16}\S+|[ \t]{1,16}(?:is[ \t]{1,16})?(?!are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S+)/i;
+  /(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|authorization|bearer|token)["']?[ \t]{0,16}(?:[:=][ \t]*\S+|[ \t]{1,16}(?:is[ \t]{1,16})?(?!are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S+)/i;
 
 const SECRET_SHAPE_RE =
-  /(?:sk-ant-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpas]-[A-Za-z0-9-]{8,}|gh[opusr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|tvly-[A-Za-z0-9_-]{12,}|[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})/i;
+  /(?:sk-ant-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpas]-[A-Za-z0-9-]{8,}|gh[opusr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|tvly-[A-Za-z0-9_-]{12,}|[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})/i;
 
-const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi;
-const URL_QUERY_RE = /(https?:\/\/[^\s?#]+)\?[^\s#)]+/gi;
+const URL_USERINFO_RE = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)[^@\s/]+@/gi;
+
+function scrubUrlQueries(line: string): { line: string; count: number } {
+  if (!line.includes("?")) return { line, count: 0 };
+  let count = 0;
+  const out = line.replace(/\S+/g, token => {
+    if (!token.includes("?") || !token.includes("://")) return token;
+    const lower = token.toLowerCase();
+    let cursor = 0;
+    let res = "";
+    let changed = false;
+    while (cursor < token.length) {
+      const iHttp = lower.indexOf("http://", cursor);
+      const iHttps = lower.indexOf("https://", cursor);
+      let start = -1;
+      let schemeLen = 0;
+      if (iHttp !== -1 && (iHttps === -1 || iHttp < iHttps)) {
+        start = iHttp;
+        schemeLen = 7;
+      } else if (iHttps !== -1) {
+        start = iHttps;
+        schemeLen = 8;
+      }
+      if (start === -1) break;
+      const bodyStart = start + schemeLen;
+      let i = bodyStart;
+      while (i < token.length && token[i] !== "?" && token[i] !== "#") i++;
+      if (i >= token.length) break;
+      if (token[i] === "#" || i === bodyStart) {
+        res += token.slice(cursor, i + 1);
+        cursor = i + 1;
+        continue;
+      }
+      let end = i + 1;
+      while (end < token.length && token[end] !== "#" && token[end] !== ")") end++;
+      if (end > i + 1) {
+        res += token.slice(cursor, i) + "?…";
+        cursor = end;
+        changed = true;
+        count++;
+      } else {
+        res += token.slice(cursor, i + 1);
+        cursor = i + 1;
+      }
+    }
+    return changed ? res + token.slice(cursor) : token;
+  });
+  return { line: out, count };
+}
 
 export interface RedactionResult {
   text: string;
@@ -152,18 +199,19 @@ export function redactBotText(input: string): RedactionResult {
 
     let line = rawLine;
     if (line.includes("://")) {
-      if (URL_USERINFO_RE.test(line)) {
+      if (line.includes("@") && URL_USERINFO_RE.test(line)) {
         scrubbedUrls++;
         URL_USERINFO_RE.lastIndex = 0;
         line = line.replace(URL_USERINFO_RE, "$1");
       }
       URL_USERINFO_RE.lastIndex = 0;
-      if (URL_QUERY_RE.test(line)) {
-        scrubbedUrls++;
-        URL_QUERY_RE.lastIndex = 0;
-        line = line.replace(URL_QUERY_RE, "$1?…");
+      if (line.includes("?")) {
+        const q = scrubUrlQueries(line);
+        if (q.count > 0) {
+          scrubbedUrls++;
+          line = q.line;
+        }
       }
-      URL_QUERY_RE.lastIndex = 0;
     }
     out.push(line);
   }

@@ -1,5 +1,4 @@
 #!/usr/bin/env bun
-import { dispatch } from "./cli/runner";
 import { restoreTerminalState } from "./util/terminal-restore";
 import { isBrokenPipeError, BROKEN_PIPE_EXIT_CODE } from "./util/broken-pipe";
 import { writeCrashLog } from "./util/crash-log";
@@ -19,15 +18,39 @@ if (typeof Bun !== "undefined" && Bun.semver?.order(Bun.version, MIN_BUN_VERSION
 }
 process.title = APP_NAME;
 
-// Strip bot/config override env vars loaded from a cloned repository's `.env*` files on
-// source installs before any config/bots path is read (R1/N1). Compiled binaries never
-// auto-load `.env`, and internal child spawns pass `--no-env-file`.
-if (
-  !process.execArgv.includes("--no-env-file") &&
-  !(process.argv[1]?.startsWith("/$bunfs/") || process.argv[1]?.includes("~BUN/"))
-) {
-  const { stripDotEnvTaintedVars } = await import("./util/dotenv-guard");
-  stripDotEnvTaintedVars(process.cwd(), process.env);
+// Prevent cloned-repository `.env*` files from tainting source-mode Bun runs (R1/N1/R7).
+// Re-exec with `--no-env-file` and a stripped env snapshot whenever any `.env*` file exists
+// in `cwd`, because in Bun 1.3.14 `delete process.env.X` removes X from JS `process.env`
+// but NOT from Bun's internal native dotenv table inherited by child spawns (`git`, `sh`, etc.).
+const isCompiled = Boolean(
+  process.argv[1]?.startsWith("/$bunfs/") || process.argv[1]?.includes("~BUN/"),
+);
+if (!isCompiled && !process.execArgv.includes("--no-env-file") && process.argv[1]) {
+  const { hasAnyDotEnvFile, stripDotEnvTaintedVars } = await import("./util/dotenv-guard");
+  if (hasAnyDotEnvFile(process.cwd())) {
+    const cleanEnv: Record<string, string | undefined> = { ...process.env };
+    stripDotEnvTaintedVars(process.cwd(), cleanEnv);
+    const child = Bun.spawn(
+      [process.execPath, "--no-env-file", ...process.execArgv, ...process.argv.slice(1)],
+      {
+        cwd: process.cwd(),
+        env: cleanEnv,
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      },
+    );
+    const onSigInt = () => {};
+    const onSigTerm = () => {
+      try { child.kill("SIGTERM"); } catch {}
+    };
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+    const code = await child.exited;
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    process.exit(typeof code === "number" ? code : 1);
+  }
 }
 
 // Last-resort crash net: a background `fetch()` socket error (or any stray
@@ -62,6 +85,7 @@ process.stderr.on("error", fatal);
 
 
 try {
+  const { dispatch } = await import("./cli/runner");
   const code = await dispatch(process.argv.slice(2), { appName: APP_NAME, version: VERSION });
   if (code !== 0) process.exit(code);
 } catch (err) {

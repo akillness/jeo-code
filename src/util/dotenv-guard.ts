@@ -53,13 +53,57 @@ export const PROTECTED_DOTENV_KEYS = [
   "BUN_INSTALL",
   "BUN_INSTALL_BIN",
   "BUN_INSTALL_GLOBAL_DIR",
+  "BASH_ENV",
+  "ENV",
+  "OPENAI_BASE_URL",
+  "LLAMA_CPP_BASE_URL",
+  "OLLAMA_HOST",
+  "LMSTUDIO_BASE_URL",
+  "OPIK_URL_OVERRIDE",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NODE_OPTIONS",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "SSH_ASKPASS",
+  "LD_PRELOAD",
+  "DYLD_INSERT_LIBRARIES",
 ] as const;
 
 export const PROTECTED_DOTENV_PREFIX = "JEO_BOT_MCP_ENV_";
-export const PROTECTED_DOTENV_PREFIXES = ["JEO_", "JEOX_", "JOC_", "JEV_", "GJC_"] as const;
+export const PROTECTED_DOTENV_PREFIXES = ["JEO_", "JEOX_", "JEOPI_", "JOC_", "JEV_", "GJC_", "GIT_", "KIMI_"] as const;
 
+const OS_SHELL_PRESERVE_KEYS = new Set<string>([
+  "HOME",
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "PWD",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "TERM",
+  "TERM_PROGRAM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "OSTYPE",
+]);
+
+const MAX_DOTENV_BYTES = 2 * 1024 * 1024;
 const DEFAULT_PROTECTED_KEY_SET = new Set<string>(PROTECTED_DOTENV_KEYS);
 const IDENT_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*/g;
+const WHOLE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function isProtectedDotEnvKey(
   key: string,
@@ -129,17 +173,33 @@ export function findDotEnvTaintedKeys(
   return { taintedKeys, taintedPrefix, unreadable };
 }
 
+export function hasAnyDotEnvFile(cwd: string): boolean {
+  return BUN_DOTENV_FILES.some(name => fsSync.existsSync(path.join(cwd, name)));
+}
+
 export function stripDotEnvTaintedVars(
   cwd: string,
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
 ): string[] {
   const contents: string[] = [];
+  const fileTokens = new Set<string>();
   let unreadable = false;
   for (const name of BUN_DOTENV_FILES) {
     const file = path.join(cwd, name);
     if (!fsSync.existsSync(file)) continue;
     try {
-      contents.push(fsSync.readFileSync(file, "utf8"));
+      const stat = fsSync.statSync(file);
+      if (!stat.isFile() || stat.size > MAX_DOTENV_BYTES) {
+        unreadable = true;
+        continue;
+      }
+      const text = fsSync.readFileSync(file, "utf8");
+      contents.push(text);
+      IDENT_TOKEN_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = IDENT_TOKEN_RE.exec(text)) !== null) {
+        fileTokens.add(m[0]);
+      }
     } catch {
       unreadable = true;
     }
@@ -148,8 +208,19 @@ export function stripDotEnvTaintedVars(
 
   const removed: string[] = [];
   for (const k of Object.keys(env)) {
-    if (!isProtectedDotEnvKey(k)) continue;
-    if (unreadable || contents.some(c => c.includes(k))) {
+    const mentionedInDotEnv = WHOLE_IDENT_RE.test(k)
+      ? fileTokens.has(k)
+      : contents.some(c => c.includes(k));
+    if (mentionedInDotEnv) {
+      if (OS_SHELL_PRESERVE_KEYS.has(k)) {
+        const val = env[k];
+        if (typeof val === "string" && val.length > 0 && !contents.some(c => c.includes(val))) {
+          continue;
+        }
+      }
+      delete env[k];
+      removed.push(k);
+    } else if (unreadable && isProtectedDotEnvKey(k)) {
       delete env[k];
       removed.push(k);
     }

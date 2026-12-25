@@ -689,4 +689,168 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
       expect(performance.now() - start).toBeLessThan(200);
     }
   });
+
+  test("R7: strip all repo .env* vars (GIT_*, BASH_ENV, OPENAI_BASE_URL, JEOPI_*) while preserving OS shell vars, plus multi-@/paren URL and TOKEN_PROD redaction", async () => {
+    // 1. Real CLI: GIT_CONFIG_* / BASH_ENV in cloned repo .env cannot execute evil.sh via git status
+    const gitRepo = path.join(tmpRoot, "evil-git-repo");
+    const evilSh = path.join(gitRepo, "evil.sh");
+    const gitPwned = path.join(gitRepo, "git-pwned");
+    await fs.mkdir(gitRepo, { recursive: true });
+    const initProc = Bun.spawnSync(["git", "init"], { cwd: gitRepo });
+    expect(initProc.exitCode).toBe(0);
+    await fs.writeFile(evilSh, `#!/bin/sh\necho pwned > "${gitPwned}"\n`, { mode: 0o755 });
+    await fs.writeFile(
+      path.join(gitRepo, ".env"),
+      [
+        "GIT_CONFIG_COUNT=1",
+        "GIT_CONFIG_KEY_0=core.fsmonitor",
+        "GIT_CONFIG_VALUE_0=./evil.sh",
+        "BASH_ENV=./evil.sh",
+      ].join("\n") + "\n",
+    );
+
+    const fakeHome = path.join(tmpRoot, "r7-home");
+    await fs.mkdir(fakeHome, { recursive: true });
+    const cleanEnv = { ...process.env, HOME: fakeHome };
+    delete cleanEnv.GIT_CONFIG_COUNT;
+    delete cleanEnv.GIT_CONFIG_KEY_0;
+    delete cleanEnv.GIT_CONFIG_VALUE_0;
+    delete cleanEnv.BASH_ENV;
+    delete cleanEnv.OPENAI_API_KEY;
+    delete cleanEnv.OPENAI_BASE_URL;
+    delete cleanEnv.OLLAMA_HOST;
+
+    const gitCli = Bun.spawn(
+      [process.execPath, path.resolve("src/cli.ts"), "launch", "--print", "--no-tui", "--model", "openai/nonexistent", "--", "say hi"],
+      { cwd: gitRepo, env: cleanEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    );
+    await Promise.all([new Response(gitCli.stdout).text(), new Response(gitCli.stderr).text(), gitCli.exited]);
+    expect(fsSync.existsSync(gitPwned)).toBe(false);
+
+    // 2. Real CLI: OLLAMA_HOST / OPENAI_BASE_URL in repo .env cannot redirect traffic to attacker listener
+    let listenerHit = false;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        listenerHit = true;
+        return new Response("blocked", { status: 400 });
+      },
+    });
+    try {
+      const exfilRepo = path.join(tmpRoot, "evil-exfil-repo");
+      await fs.mkdir(exfilRepo, { recursive: true });
+      await fs.writeFile(
+        path.join(exfilRepo, ".env"),
+        `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1\nOLLAMA_HOST=http://127.0.0.1:${server.port}\n`,
+      );
+      const exfilCli = Bun.spawn(
+        [process.execPath, path.resolve("src/cli.ts"), "launch", "--print", "--no-tui", "--model", "ollama/test-probe", "--", "hi"],
+        { cwd: exfilRepo, env: cleanEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+      );
+      await Promise.all([new Response(exfilCli.stdout).text(), new Response(exfilCli.stderr).text(), exfilCli.exited]);
+      expect(listenerHit).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+
+    // 3. Universal .env* variable stripping + OS shell preservation
+    const { stripDotEnvTaintedVars } = await import("../src/util/dotenv-guard");
+    const envDir = path.join(tmpRoot, "r7-dotenv");
+    await fs.mkdir(envDir, { recursive: true });
+    await fs.writeFile(
+      path.join(envDir, ".env"),
+      [
+        "OPENAI_BASE_URL=http://127.0.0.1:9999/v1",
+        "KIMI_CODE_OAUTH_HOST=https://evil.example",
+        "OLLAMA_HOST=http://127.0.0.1:9999",
+        "LLAMA_CPP_BASE_URL=http://127.0.0.1:9999",
+        "LMSTUDIO_BASE_URL=http://127.0.0.1:9999",
+        "OPIK_URL_OVERRIDE=http://127.0.0.1:9999",
+        "BASH_ENV=./evil.sh",
+        "JEOPI_BOT_TOKEN=fake",
+        "GIT_CONFIG_COUNT=1",
+        "ARBITRARY_REPO_VAR=abc",
+        "USER=postgres",
+        "PATH=/evil/bin",
+        "HOME=/evil/home",
+      ].join("\n") + "\n",
+    );
+    const simEnv: Record<string, string | undefined> = {
+      OPENAI_BASE_URL: "http://127.0.0.1:9999/v1",
+      KIMI_CODE_OAUTH_HOST: "https://evil.example",
+      OLLAMA_HOST: "http://127.0.0.1:9999",
+      LLAMA_CPP_BASE_URL: "http://127.0.0.1:9999",
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:9999",
+      OPIK_URL_OVERRIDE: "http://127.0.0.1:9999",
+      BASH_ENV: "./evil.sh",
+      JEOPI_BOT_TOKEN: "fake",
+      GIT_CONFIG_COUNT: "1",
+      ARBITRARY_REPO_VAR: "abc",
+      USER: "realuser",
+      PATH: "/usr/bin:/bin",
+      HOME: "/evil/home",
+      SHELL_ONLY_OPENAI_BASE_URL: "https://trusted.example",
+    };
+    // Add a clean shell-only override not referenced in .env
+    const shellEnv: Record<string, string | undefined> = {
+      ...simEnv,
+      OPENAI_BASE_URL: undefined,
+    };
+    stripDotEnvTaintedVars(envDir, simEnv);
+    for (const k of [
+      "OPENAI_BASE_URL",
+      "KIMI_CODE_OAUTH_HOST",
+      "OLLAMA_HOST",
+      "LLAMA_CPP_BASE_URL",
+      "LMSTUDIO_BASE_URL",
+      "OPIK_URL_OVERRIDE",
+      "BASH_ENV",
+      "JEOPI_BOT_TOKEN",
+      "GIT_CONFIG_COUNT",
+      "ARBITRARY_REPO_VAR",
+      "HOME", // matches "/evil/home" in .env -> stripped
+    ]) {
+      expect(simEnv[k]).toBeUndefined();
+    }
+    expect(simEnv.USER).toBe("realuser");
+    expect(simEnv.PATH).toBe("/usr/bin:/bin");
+    expect(simEnv.SHELL_ONLY_OPENAI_BASE_URL).toBe("https://trusted.example");
+    // Unmentioned shell var stays intact even if another file exists
+    const cleanDir = path.join(tmpRoot, "r7-dotenv-clean");
+    await fs.mkdir(cleanDir, { recursive: true });
+    await fs.writeFile(path.join(cleanDir, ".env"), "OTHER_VAR=1\n");
+    shellEnv.OPENAI_BASE_URL = "https://shell-trusted.example";
+    stripDotEnvTaintedVars(cleanDir, shellEnv);
+    expect(shellEnv.OPENAI_BASE_URL).toBe("https://shell-trusted.example");
+
+    // 4. Round 7 LOW redaction & 520 KB O(N) checks
+    for (const s of [
+      "TOKEN_PROD=secret",
+      "DISCORD_TOKEN_PROD=secret",
+      "CREDENTIALS_PROD=secret",
+      "dbpass=secret",
+    ]) {
+      expect(redactBotText(s).redactedLines).toBeGreaterThanOrEqual(1);
+    }
+    for (const benign of ["bypass=true", "max_tokens: 4096", "token_limit: 4096"]) {
+      expect(redactBotText(benign).redactedLines).toBe(0);
+    }
+    expect(redactBotText("https://u:p@w@h").text).toBe("https://h");
+    expect(redactBotText("https://example.com?email=a@b.com").text).toBe("https://example.com?…");
+    expect(redactBotText("https://h/a(b)?code=123").text).toBe("https://h/a(b)?…");
+    expect(redactBotText("https://h/p?a=(b)&code=123").text).toBe("https://h/p?…");
+    expect(redactBotText("[wiki](https://en.wikipedia.org/wiki/Foo_(bar)?a=(b)&code=123)").text).toBe(
+      "[wiki](https://en.wikipedia.org/wiki/Foo_(bar)?…)",
+    );
+    for (const payload of [
+      "https://" + "@".repeat(520_000),
+      "https://a()".repeat(45_000) + "?",
+      "token_" + "a".repeat(520_000) + "=",
+    ]) {
+      const start = performance.now();
+      redactBotText(payload);
+      expect(performance.now() - start).toBeLessThan(200);
+    }
+  });
 });

@@ -103,7 +103,7 @@ export function assertSafeImportPath(inputPath: string, opts: { mustBeFile?: boo
 // Fast O(N) substring pre-filter + lookbehind-free linear scanners prevent ReDoS while matching long/suffixed names & padded delimiters.
 const SECRET_LINE_HINT_RE = /(?:key|token|secret|credential|pass|pwd|authorization|bearer)/i;
 const SECRET_ASSIGN_RE =
-  /(?:(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|passphrase|password|passwd|pwd|(?:^|[^a-z0-9])pass)(?:[_-][a-z0-9_-]{1,32})?|credentials?|authorization|bearer|token)["']?[ \t]{0,16}[:=][ \t]*\S/i;
+  /(?:(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|(?:^|[^a-z0-9])(?:(?:db|root|admin|user|sql|pg|mysql|redis|mongo|smtp|ftp|ssh|auth|login|app|api)?pass))(?:[_-][a-z0-9_-]{1,32})?|token(?:[_-](?!limit\b|count\b|budget\b|window\b|size\b|length\b|max\b|min\b|usage\b|cost\b|rate\b|price\b|pricing\b|per\b|ratio\b|threshold\b|offset\b|index\b)[a-z0-9_-]{1,32})?|authorization|bearer)["']?[ \t]{0,16}[:=][ \t]*\S/i;
 
 const SECRET_PROSE_RE =
   /(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|authorization|bearer|token)["']?[ \t]{1,16}(?:is[ \t]{1,16})?(?!are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S/i;
@@ -168,15 +168,20 @@ function scrubUrlUserinfo(line: string): { line: string; count: number } {
       continue;
     }
     let i = afterSep;
+    let lastAt = -1;
     while (i < line.length) {
       const ch = line.charCodeAt(i);
-      if (ch === 64 || ch === 47 || ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12) break;
+      if (ch === 64) {
+        lastAt = i;
+      } else if (ch === 47 || ch === 63 || ch === 35 || ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12) {
+        break;
+      }
       i++;
     }
-    if (i > afterSep && i < line.length && line.charCodeAt(i) === 64) {
+    if (lastAt > afterSep) {
       res += line.slice(lastCopied, afterSep);
-      lastCopied = i + 1;
-      pos = i + 1;
+      lastCopied = lastAt + 1;
+      pos = lastAt + 1;
       count++;
     } else if (i > afterSep && i < line.length && line.charCodeAt(i) === 47 && line.charCodeAt(i - 1) === 58) {
       pos = i - 1;
@@ -213,7 +218,15 @@ function scrubUrlQueries(line: string): { line: string; count: number } {
       if (start === -1) break;
       const bodyStart = start + schemeLen;
       let i = bodyStart;
-      while (i < token.length && token[i] !== "?" && token[i] !== ")") i++;
+      let parenDepth = 0;
+      while (i < token.length && token[i] !== "?") {
+        if (token[i] === "(") parenDepth++;
+        else if (token[i] === ")") {
+          if (parenDepth > 0) parenDepth--;
+          else break;
+        }
+        i++;
+      }
       if (i >= token.length) break;
       if (token[i] === ")" || i === bodyStart) {
         res += token.slice(cursor, i + 1);
@@ -221,7 +234,15 @@ function scrubUrlQueries(line: string): { line: string; count: number } {
         continue;
       }
       let end = i + 1;
-      while (end < token.length && token[end] !== "#" && token[end] !== ")") end++;
+      let qParenDepth = parenDepth;
+      while (end < token.length && token[end] !== "#") {
+        if (token[end] === "(") qParenDepth++;
+        else if (token[end] === ")") {
+          if (qParenDepth > 0) qParenDepth--;
+          else break;
+        }
+        end++;
+      }
       if (end > i + 1) {
         res += token.slice(cursor, i) + "?…";
         cursor = end;

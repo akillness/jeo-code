@@ -50,6 +50,32 @@ export function splitBotsSlashArgs(rest: string): string[] {
   return args;
 }
 
+const STARTER_BOT_TEMPLATES = [
+  { value: "coding-reviewer", label: "Code Reviewer", hint: "readonly · code & regression review" },
+  { value: "research-analyst", label: "Research Analyst", hint: "readonly · architecture investigation" },
+  { value: "release-ops", label: "Release Ops", hint: "readonly · CI & release checks" },
+  { value: "triage-assistant", label: "Triage Assistant", hint: "readonly · Q&A & triage" },
+] as const;
+
+async function pickAndCreateStarterBot(opts: {
+  title: string;
+  cancelMessage: string;
+  options: Array<{ value: string; label: string; hint?: string }>;
+  botsHome?: string;
+  cwd?: string;
+  hooks: BotsSlashPickerHooks;
+}): Promise<BotsSlashResult> {
+  const tpl = await opts.hooks.pickFromOptions!(opts.title, opts.options);
+  if (!tpl) return { lines: [opts.cancelMessage] };
+  const name = tpl.split("-").map(w => w[0]!.toUpperCase() + w.slice(1)).join(" ");
+  const created = await executeBotsAction(
+    ["new", name, "--template", tpl, "--workspace", opts.cwd ?? process.cwd(), "--access", "readonly"],
+    { botsHome: opts.botsHome, cwd: opts.cwd, prefix: "/bots" },
+  );
+  await opts.hooks.refreshBotIdsCache?.();
+  return { lines: created.lines };
+}
+
 export async function runBotsSlash(
   input: string,
   opts: { botsHome?: string; cwd?: string; hooks?: BotsSlashPickerHooks } = {},
@@ -100,20 +126,14 @@ export async function runBotsSlash(
       if (choice !== "enable") return { lines: ["Kept /bots disabled."] };
       await executeBotsAction(["enable"], { botsHome: opts.botsHome, cwd: opts.cwd, prefix: "/bots" });
       await hooks.refreshBotIdsCache?.();
-      const tpl = await hooks.pickFromOptions("Choose a starter persona template", [
-        { value: "coding-reviewer", label: "Code Reviewer", hint: "readonly · code & regression review" },
-        { value: "research-analyst", label: "Research Analyst", hint: "readonly · architecture investigation" },
-        { value: "release-ops", label: "Release Ops", hint: "readonly · CI & release checks" },
-        { value: "triage-assistant", label: "Triage Assistant", hint: "readonly · Q&A & triage" },
-      ]);
-      if (!tpl) return { lines: ["/bots enabled. Create a bot anytime with `/bots new <name> --workspace <dir>`."] };
-      const name = tpl.split("-").map(w => w[0]!.toUpperCase() + w.slice(1)).join(" ");
-      const created = await executeBotsAction(
-        ["new", name, "--template", tpl, "--workspace", opts.cwd ?? process.cwd(), "--access", "readonly"],
-        { botsHome: opts.botsHome, cwd: opts.cwd, prefix: "/bots" },
-      );
-      await hooks.refreshBotIdsCache?.();
-      return { lines: created.lines };
+      return pickAndCreateStarterBot({
+        title: "Choose a starter persona template",
+        cancelMessage: "/bots enabled. Create a bot anytime with `/bots new <name> --workspace <dir>`.",
+        options: [...STARTER_BOT_TEMPLATES],
+        botsHome: opts.botsHome,
+        cwd: opts.cwd,
+        hooks,
+      });
     }
 
     const status = await executeBotsAction(["status"], { botsHome: opts.botsHome, cwd: opts.cwd, prefix: "/bots" });
@@ -151,20 +171,14 @@ export async function runBotsSlash(
         return { lines: res.lines };
       }
       if (selected === "action:new") {
-        const tpl = await hooks.pickFromOptions("Choose a starter template", [
-          { value: "coding-reviewer", label: "Code Reviewer", hint: "readonly" },
-          { value: "research-analyst", label: "Research Analyst", hint: "readonly" },
-          { value: "release-ops", label: "Release Ops", hint: "readonly" },
-          { value: "triage-assistant", label: "Triage Assistant", hint: "readonly" },
-        ]);
-        if (!tpl) return { lines: ["Cancelled."] };
-        const name = tpl.split("-").map(w => w[0]!.toUpperCase() + w.slice(1)).join(" ");
-        const res = await executeBotsAction(
-          ["new", name, "--template", tpl, "--workspace", opts.cwd ?? process.cwd(), "--access", "readonly"],
-          { botsHome: opts.botsHome, cwd: opts.cwd, prefix: "/bots" },
-        );
-        await hooks.refreshBotIdsCache?.();
-        return { lines: res.lines };
+        return pickAndCreateStarterBot({
+          title: "Choose a starter template",
+          cancelMessage: "Cancelled.",
+          options: STARTER_BOT_TEMPLATES.map(t => ({ value: t.value, label: t.label, hint: "readonly" })),
+          botsHome: opts.botsHome,
+          cwd: opts.cwd,
+          hooks,
+        });
       }
       if (selected.startsWith("bot:")) {
         const slug = selected.slice(4);

@@ -260,6 +260,117 @@ export function reserveRoomHandoffs(
   });
 }
 
+function reconcileStaleRoomHandoffs(db: import("bun:sqlite").Database, roomId: string, now: string): void {
+  // Reconcile orphaned `running` hand-offs AND stale `queued` hand-offs past lease TTL (M4/N10).
+  const staleRunning = db
+    .query<BotRoomHandoffRow, [string]>("SELECT * FROM bot_room_handoffs WHERE room_id = ? AND status = 'running'")
+    .all(roomId);
+  for (const stale of staleRunning) {
+    if (!hasActiveLease(db, `room-bot:${roomId}:${stale.to_bot}`)) {
+      db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'stale_lease_reaped', updated_at = ? WHERE id = ?").run(
+        now,
+        stale.id,
+      );
+    }
+  }
+  const staleCutoff = new Date(Date.now() - ROOM_LEASE_TTL_MS).toISOString();
+  const staleQueued = db
+    .query<BotRoomHandoffRow, [string, string]>(
+      "SELECT * FROM bot_room_handoffs WHERE room_id = ? AND status = 'queued' AND created_at < ?",
+    )
+    .all(roomId, staleCutoff);
+  for (const stale of staleQueued) {
+    if (!hasActiveLease(db, `room-bot:${roomId}:${stale.to_bot}`)) {
+      db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'stale_queued_reaped', updated_at = ? WHERE id = ?").run(
+        now,
+        stale.id,
+      );
+    }
+  }
+}
+
+async function claimNextRoomHandoff(
+  botsHome: string,
+  roomId: string,
+  initialSequence: number,
+): Promise<
+  | null
+  | { kind: "cancelled" }
+  | { kind: "dead_mail" }
+  | { kind: "run"; handoff: BotRoomHandoffRow; room: BotRoomRow; leaseKey: string }
+> {
+  const next = withBotsDb(botsHome, db => {
+    const room = db.query<BotRoomRow, [string]>("SELECT * FROM bot_rooms WHERE id = ?").get(roomId);
+    if (!room) return null;
+    const candidate = db
+      .query<BotRoomHandoffRow, [string, number]>(
+        "SELECT * FROM bot_room_handoffs WHERE room_id = ? AND root_human_seq = ? AND status = 'queued' ORDER BY source_seq ASC, created_at ASC LIMIT 1",
+      )
+      .get(roomId, initialSequence);
+    if (!candidate) return null;
+    if (candidate.source_seq <= room.stopped_through_seq) {
+      db.query("UPDATE bot_room_handoffs SET status = 'cancelled_by_stop', updated_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        candidate.id,
+      );
+      return { kind: "cancelled" as const };
+    }
+    const leaseKey = `room-bot:${roomId}:${candidate.to_bot}`;
+    if (!tryAcquireLease(db, leaseKey, ROOM_LEASE_TTL_MS)) {
+      return { kind: "busy" as const, handoff: candidate, room };
+    }
+    db.query("UPDATE bot_room_handoffs SET status = 'running', updated_at = ? WHERE id = ?").run(
+      new Date().toISOString(),
+      candidate.id,
+    );
+    return { kind: "run" as const, handoff: candidate, room, leaseKey };
+  });
+
+  if (!next) return null;
+  if (next.kind === "cancelled" || next.kind === "run") return next;
+
+  // Retry briefly; on success RUN the hand-off instead of continuing past it (N6).
+  for (let retry = 0; retry < 3; retry++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const lk = `room-bot:${roomId}:${next.handoff.to_bot}`;
+    const got = withBotsDb(botsHome, db => {
+      if (!tryAcquireLease(db, lk, ROOM_LEASE_TTL_MS)) return false;
+      db.query("UPDATE bot_room_handoffs SET status = 'running', updated_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        next.handoff.id,
+      );
+      return true;
+    });
+    if (got) {
+      return { kind: "run", handoff: next.handoff, room: next.room, leaseKey: lk };
+    }
+  }
+  withBotsDb(botsHome, db => {
+    db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'bot_busy_lease_held', updated_at = ? WHERE id = ?").run(
+      new Date().toISOString(),
+      next.handoff.id,
+    );
+  });
+  return { kind: "dead_mail" };
+}
+
+function formatRoomContext(botsHome: string, room: BotRoomRow, hop: number): string {
+  const recentMsgs = withBotsDb(botsHome, db =>
+    db
+      .query<BotRoomMessageRow, [string, number]>(
+        "SELECT * FROM bot_room_messages WHERE room_id = ? ORDER BY sequence DESC LIMIT ?",
+      )
+      .all(room.id, 16)
+      .reverse(),
+  );
+  const transcript = recentMsgs.map(m => `[#${m.sequence} ${escapeRoomFence(m.sender)}]: ${escapeRoomFence(m.text)}`).join("\n");
+  return [
+    `<group-room id="${room.id}" name="${escapeRoomFence(room.name.replace(/"/g, "'"))}" hop="${hop}/${room.max_hops}">`,
+    transcript,
+    "</group-room>",
+  ].join("\n");
+}
+
 export async function sendRoomMessage(
   botsHome: string,
   roomId: string,
@@ -281,32 +392,7 @@ export async function sendRoomMessage(
   const now = new Date().toISOString();
 
   const initialSequence = withBotsDb(botsHome, db => {
-    // Reconcile orphaned `running` hand-offs AND stale `queued` hand-offs past lease TTL (M4/N10).
-    const staleRunning = db
-      .query<BotRoomHandoffRow, [string]>("SELECT * FROM bot_room_handoffs WHERE room_id = ? AND status = 'running'")
-      .all(roomId);
-    for (const stale of staleRunning) {
-      if (!hasActiveLease(db, `room-bot:${roomId}:${stale.to_bot}`)) {
-        db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'stale_lease_reaped', updated_at = ? WHERE id = ?").run(
-          now,
-          stale.id,
-        );
-      }
-    }
-    const staleCutoff = new Date(Date.now() - ROOM_LEASE_TTL_MS).toISOString();
-    const staleQueued = db
-      .query<BotRoomHandoffRow, [string, string]>(
-        "SELECT * FROM bot_room_handoffs WHERE room_id = ? AND status = 'queued' AND created_at < ?",
-      )
-      .all(roomId, staleCutoff);
-    for (const stale of staleQueued) {
-      if (!hasActiveLease(db, `room-bot:${roomId}:${stale.to_bot}`)) {
-        db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'stale_queued_reaped', updated_at = ? WHERE id = ?").run(
-          now,
-          stale.id,
-        );
-      }
-    }
+    reconcileStaleRoomHandoffs(db, roomId, now);
     const res = db
       .query(
         "INSERT INTO bot_room_messages (room_id, sender, text, root_human_seq, hop, created_at) VALUES (?, ?, ?, NULL, 0, ?)",
@@ -334,87 +420,19 @@ export async function sendRoomMessage(
 
   // Sequentially drain queued hand-offs (at most one active turn per bot).
   while (true) {
-    const next = withBotsDb(botsHome, db => {
-      const room = db.query<BotRoomRow, [string]>("SELECT * FROM bot_rooms WHERE id = ?").get(roomId);
-      if (!room) return null;
-      const candidate = db
-        .query<BotRoomHandoffRow, [string, number]>(
-          "SELECT * FROM bot_room_handoffs WHERE room_id = ? AND root_human_seq = ? AND status = 'queued' ORDER BY source_seq ASC, created_at ASC LIMIT 1",
-        )
-        .get(roomId, initialSequence);
-      if (!candidate) return null;
-      if (candidate.source_seq <= room.stopped_through_seq) {
-        db.query("UPDATE bot_room_handoffs SET status = 'cancelled_by_stop', updated_at = ? WHERE id = ?").run(
-          new Date().toISOString(),
-          candidate.id,
-        );
-        return { kind: "cancelled" as const, handoff: candidate, room };
-      }
-      const leaseKey = `room-bot:${roomId}:${candidate.to_bot}`;
-      if (!tryAcquireLease(db, leaseKey, ROOM_LEASE_TTL_MS)) {
-        return { kind: "busy" as const, handoff: candidate, room };
-      }
-      db.query("UPDATE bot_room_handoffs SET status = 'running', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        candidate.id,
-      );
-      return { kind: "run" as const, handoff: candidate, room, leaseKey };
-    });
-
-    if (!next) break;
-    let activeNext: { kind: "run"; handoff: BotRoomHandoffRow; room: BotRoomRow; leaseKey: string };
-    if (next.kind === "busy") {
-      // Retry briefly; on success RUN the hand-off instead of continuing past it (N6).
-      let acquiredKey: string | undefined;
-      for (let retry = 0; retry < 3; retry++) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-        const lk = `room-bot:${roomId}:${next.handoff.to_bot}`;
-        const got = withBotsDb(botsHome, db => {
-          if (!tryAcquireLease(db, lk, ROOM_LEASE_TTL_MS)) return false;
-          db.query("UPDATE bot_room_handoffs SET status = 'running', updated_at = ? WHERE id = ?").run(
-            new Date().toISOString(),
-            next.handoff.id,
-          );
-          return true;
-        });
-        if (got) {
-          acquiredKey = lk;
-          break;
-        }
-      }
-      if (!acquiredKey) {
-        withBotsDb(botsHome, db => {
-          db.query("UPDATE bot_room_handoffs SET status = 'dead_mail', error = 'bot_busy_lease_held', updated_at = ? WHERE id = ?").run(
-            new Date().toISOString(),
-            next.handoff.id,
-          );
-        });
-        deadMail++;
-        continue;
-      }
-      activeNext = { kind: "run", handoff: next.handoff, room: next.room, leaseKey: acquiredKey };
-    } else if (next.kind === "cancelled") {
+    const activeNext = await claimNextRoomHandoff(botsHome, roomId, initialSequence);
+    if (!activeNext) break;
+    if (activeNext.kind === "cancelled") {
       cancelled++;
       continue;
-    } else {
-      activeNext = next;
+    }
+    if (activeNext.kind === "dead_mail") {
+      deadMail++;
+      continue;
     }
 
     const { handoff, room, leaseKey } = activeNext;
-    const recentMsgs = withBotsDb(botsHome, db =>
-      db
-        .query<BotRoomMessageRow, [string, number]>(
-          "SELECT * FROM bot_room_messages WHERE room_id = ? ORDER BY sequence DESC LIMIT ?",
-        )
-        .all(roomId, 16)
-        .reverse(),
-    );
-    const transcript = recentMsgs.map(m => `[#${m.sequence} ${escapeRoomFence(m.sender)}]: ${escapeRoomFence(m.text)}`).join("\n");
-    const roomContext = [
-      `<group-room id="${room.id}" name="${escapeRoomFence(room.name.replace(/"/g, "'"))}" hop="${handoff.hop}/${room.max_hops}">`,
-      transcript,
-      "</group-room>",
-    ].join("\n");
+    const roomContext = formatRoomContext(botsHome, room, handoff.hop);
 
     const ac = new AbortController();
     const unregister = registerRoomController(roomId, ac);

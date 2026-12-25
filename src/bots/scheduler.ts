@@ -13,9 +13,7 @@
 import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { validateCron } from "../util/routine-template";
 import { readGlobalConfig, type Config } from "../agent/state";
 import {
   assertValidBotWorkspace,
@@ -26,6 +24,13 @@ import {
   setBotSchedulerEnabled,
 } from "./gate";
 import { isQuietReply, runBotAsk, type RunBotAskOptions } from "./runner";
+import { isAutomationDue, isCronDue, isValidCronExpression } from "./scheduler-cron";
+import {
+  bootoutSchedulerLaunchd,
+  BOTS_SCHEDULER_LAUNCHD_LABEL,
+  buildSchedulerPlist,
+  schedulerPlistPath,
+} from "./scheduler-launchd";
 import { readBot } from "./store";
 import {
   hasActiveLease,
@@ -37,7 +42,9 @@ import {
 } from "./state-db";
 import type { BotsActionResult } from "../commands/bots";
 
-export const BOTS_SCHEDULER_LAUNCHD_LABEL = "dev.jeo.bots-scheduler";
+export { isValidCronExpression, isCronDue, isAutomationDue };
+export { BOTS_SCHEDULER_LAUNCHD_LABEL, schedulerPlistPath, buildSchedulerPlist, bootoutSchedulerLaunchd };
+
 export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
 export const DEFAULT_SCHEDULER_MAX_CONCURRENT = 2;
 export const VALID_DELIVERY_MODES = ["always", "on_change", "on_error", "silent", "discord"] as const;
@@ -46,113 +53,6 @@ const AUTO_LEASE_TTL_MS = 10 * 60_000;
 
 function isValidDeliveryMode(raw: string): raw is AutomationDeliveryMode {
   return (VALID_DELIVERY_MODES as readonly string[]).includes(raw);
-}
-
-function matchCronField(field: string, value: number, min: number, max: number, normalizeSunday = false): boolean {
-  const parts = field.split(",");
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (!trimmed) return false;
-    const [rangePart, stepStr] = trimmed.split("/");
-    const step = stepStr !== undefined ? Number(stepStr) : 1;
-    if (!Number.isInteger(step) || step <= 0) return false;
-    if (rangePart === "*") {
-      if ((value - min) % step === 0 && value >= min && value <= max) return true;
-      continue;
-    }
-    if (rangePart?.includes("-")) {
-      const [loS, hiS] = rangePart.split("-");
-      const lo = Number(loS);
-      const hi = Number(hiS);
-      if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < min || hi > (normalizeSunday ? 7 : max) || lo > hi) return false;
-      const cmp = normalizeSunday && value === 0 && hi === 7 && lo > 0 ? 7 : value;
-      if (cmp >= lo && cmp <= hi && (cmp - lo) % step === 0) return true;
-      continue;
-    }
-    let single = Number(rangePart);
-    if (normalizeSunday && single === 7) single = 0;
-    if (!Number.isInteger(single) || single < min || single > max) return false;
-    if (value === single) return true;
-  }
-  return false;
-}
-
-export function isValidCronExpression(expr: string): boolean {
-  const fields = expr.trim().split(/\s+/);
-  if (fields.length !== 5) return false;
-  if (!validateCron(expr) && !fields.every(f => /^(?:\*(?:\/\d+)?|[0-9,\-\/]+)$/.test(f))) {
-    return false;
-  }
-  const bounds: ReadonlyArray<[number, number]> = [
-    [0, 59], // minute
-    [0, 23], // hour
-    [1, 31], // day of month
-    [1, 12], // month
-    [0, 7],  // day of week (0 or 7 = Sun)
-  ];
-  return fields.every((f, idx) => {
-    const [min, max] = bounds[idx]!;
-    return f.split(",").every(part => {
-      const [rangePart, stepStr] = part.split("/");
-      if (stepStr !== undefined && (!/^\d+$/.test(stepStr) || Number(stepStr) <= 0)) return false;
-      if (rangePart === "*") return true;
-      if (rangePart?.includes("-")) {
-        const [a, b] = rangePart.split("-");
-        if (!/^\d+$/.test(a ?? "") || !/^\d+$/.test(b ?? "")) return false;
-        return Number(a) >= min && Number(b) <= max && Number(a) <= Number(b);
-      }
-      if (!/^\d+$/.test(rangePart ?? "")) return false;
-      const n = Number(rangePart);
-      return n >= min && n <= max;
-    });
-  });
-}
-
-/**
- * Standard Vixie-cron match: supports `7` as Sunday and uses OR semantics when
- * BOTH day-of-month and day-of-week are restricted (not `*`).
- */
-export function isCronDue(expr: string, date: Date): boolean {
-  const fields = expr.trim().split(/\s+/);
-  if (fields.length !== 5) return false;
-  const minOk = matchCronField(fields[0]!, date.getMinutes(), 0, 59);
-  const hourOk = matchCronField(fields[1]!, date.getHours(), 0, 23);
-  const monOk = matchCronField(fields[3]!, date.getMonth() + 1, 1, 12);
-  if (!minOk || !hourOk || !monOk) return false;
-
-  // In standard Vixie cron, fields starting with `*` (including `*/2`) are treated as unrestricted for DOM/DOW OR semantics (R12).
-  const domWild = fields[2]!.startsWith("*");
-  const dowWild = fields[4]!.startsWith("*");
-  const domOk = matchCronField(fields[2]!, date.getDate(), 1, 31);
-  const dowOk = matchCronField(fields[4]!, date.getDay(), 0, 6, true);
-  if (!domWild && !dowWild) return domOk || dowOk;
-  return domOk && dowOk;
-}
-
-export function isAutomationDue(row: BotAutomationRow, now = new Date()): boolean {
-  if (!row.enabled) return false;
-  const lastMs = row.last_run_at ? Date.parse(row.last_run_at) : 0;
-  const nowMs = now.getTime();
-
-  if (row.schedule_kind === "cron") {
-    if (!row.cron_expr || !isCronDue(row.cron_expr, now)) return false;
-    const lastMinute = lastMs > 0 ? Math.floor(lastMs / 60_000) : -1;
-    const nowMinute = Math.floor(nowMs / 60_000);
-    return nowMinute > lastMinute;
-  }
-
-  if (row.schedule_kind === "interval") {
-    if (!row.every_ms || row.every_ms <= 0) return false;
-    return nowMs - lastMs >= row.every_ms;
-  }
-
-  if (row.schedule_kind === "once") {
-    if (!row.once_at) return false;
-    const dueMs = Date.parse(row.once_at);
-    return Number.isFinite(dueMs) && nowMs >= dueMs && lastMs === 0;
-  }
-
-  return false;
 }
 
 export type PreflightResult =
@@ -629,164 +529,72 @@ export async function runBotsSchedulerLoop(opts: { botsHome: string; intervalMs?
   }
 }
 
-export function schedulerPlistPath(home = os.homedir()): string {
-  return path.join(home, "Library", "LaunchAgents", `${BOTS_SCHEDULER_LAUNCHD_LABEL}.plist`);
-}
-
-function xmlEscape(s: string): string {
-  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-}
-
-function isJsRuntimeBinary(execPath: string): boolean {
-  const base = path.basename(execPath).toLowerCase();
-  return base === "bun" || base === "bun.exe" || base === "node" || base === "node.exe" || base === "deno" || base === "deno.exe";
-}
-
-export function buildSchedulerPlist(
-  botsHome: string,
-  opts: { execPath?: string; entryPath?: string; homeDir?: string; configDir?: string; pathEnv?: string } = {},
-): string {
-  const execPath = opts.execPath ?? process.execPath;
-  const homeDir = opts.homeDir ?? os.homedir();
-  const pathEnv =
-    opts.pathEnv ??
-    [
-      path.join(homeDir, ".bun", "bin"),
-      path.join(homeDir, ".local", "bin"),
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      "/usr/bin",
-      "/bin",
-    ].join(":");
-
-  const programArgs: string[] = [execPath];
-  if (isJsRuntimeBinary(execPath)) {
-    const rawEntry = opts.entryPath ?? process.argv[1];
-    if (!rawEntry) {
-      throw new Error("Cannot install launchd scheduler from a JS runtime without a resolved CLI entry script.");
-    }
-    const realEntry = fsSync.existsSync(rawEntry) ? fsSync.realpathSync(rawEntry) : rawEntry;
-    programArgs.push("--no-env-file", realEntry);
-  }
-  programArgs.push("bots", "scheduler", "start", "--daemon");
-
-  const argsXml = programArgs.map(a => `    <string>${xmlEscape(a)}</string>`).join("\n");
-  const envEntries = [
-    `    <key>JEO_BOTS_HOME</key>\n    <string>${xmlEscape(botsHome)}</string>`,
-    `    <key>PATH</key>\n    <string>${xmlEscape(pathEnv)}</string>`,
-    ...(opts.configDir ? [`    <key>JEO_CONFIG_DIR</key>\n    <string>${xmlEscape(opts.configDir)}</string>`] : []),
-  ].join("\n");
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${BOTS_SCHEDULER_LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-${argsXml}
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-${envEntries}
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>StandardOutPath</key>
-  <string>${xmlEscape(path.join(botsHome, "scheduler.log"))}</string>
-  <key>StandardErrorPath</key>
-  <string>${xmlEscape(path.join(botsHome, "scheduler.log"))}</string>
-</dict>
-</plist>
-`;
-}
-
-export function bootoutSchedulerLaunchd(): void {
-  if (process.platform !== "darwin") return;
-  const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-  Bun.spawnSync(["launchctl", "bootout", `gui/${uid}/${BOTS_SCHEDULER_LAUNCHD_LABEL}`], { stdout: "ignore", stderr: "ignore" });
-}
-
-export async function runSchedulerCommand(
-  sub: string,
+async function handleSchedulerAction(
   args: string[],
   opts: { botsHome: string; prefix: string; env: Record<string, string | undefined>; cfg: Config },
 ): Promise<BotsActionResult> {
-  if (sub === "runs") {
-    const slug = args[0];
-    const runs = listAutomationRuns(opts.botsHome, slug, 20);
-    if (runs.length === 0) return { lines: ["No automation runs recorded yet."], json: { runs: [] } };
+  const action = (args[0] ?? "status").toLowerCase();
+  const daemonFlag = args.includes("--daemon");
+  if (action === "status") {
+    const plist = schedulerPlistPath();
+    const enabled = isBotSchedulerEnabled(opts.cfg);
     return {
-      lines: runs.map(r => `${r.id}\t${r.slug}\t${r.status}\t${r.delivery_status ?? "-"}\t${r.started_at}`),
-      json: { runs },
+      lines: [
+        `Local bot scheduler: ${enabled ? "enabled" : "disabled"} (bots.enabled=${isBotsEnabled(opts.cfg)}, bots.schedulerEnabled=${opts.cfg.bots?.schedulerEnabled === true})`,
+        `launchd plist (${BOTS_SCHEDULER_LAUNCHD_LABEL}): ${fsSync.existsSync(plist) ? plist : "not installed"}`,
+        "Note: `jeo routine init` remains a GitHub Actions generator with zero local scheduling.",
+      ],
+      json: { enabled, botsEnabled: isBotsEnabled(opts.cfg), schedulerEnabled: opts.cfg.bots?.schedulerEnabled === true, plistExists: fsSync.existsSync(plist) },
     };
   }
-
-  if (sub === "scheduler") {
-    const action = (args[0] ?? "status").toLowerCase();
-    const daemonFlag = args.includes("--daemon");
-    if (action === "status") {
-      const plist = schedulerPlistPath();
-      const enabled = isBotSchedulerEnabled(opts.cfg);
-      return {
-        lines: [
-          `Local bot scheduler: ${enabled ? "enabled" : "disabled"} (bots.enabled=${isBotsEnabled(opts.cfg)}, bots.schedulerEnabled=${opts.cfg.bots?.schedulerEnabled === true})`,
-          `launchd plist (${BOTS_SCHEDULER_LAUNCHD_LABEL}): ${fsSync.existsSync(plist) ? plist : "not installed"}`,
-          "Note: `jeo routine init` remains a GitHub Actions generator with zero local scheduling.",
-        ],
-        json: { enabled, botsEnabled: isBotsEnabled(opts.cfg), schedulerEnabled: opts.cfg.bots?.schedulerEnabled === true, plistExists: fsSync.existsSync(plist) },
-      };
-    }
-    if (action === "enable") {
-      await setBotSchedulerEnabled(true);
-      return { lines: ["Enabled local bot scheduler (`bots.schedulerEnabled = true`). Run `jeo bots scheduler start` or `install` to execute due jobs."], json: { ok: true, schedulerEnabled: true } };
-    }
-    if (action === "disable") {
-      await setBotSchedulerEnabled(false);
-      bootoutSchedulerLaunchd();
-      return { lines: ["Disabled local bot scheduler (`bots.schedulerEnabled = false`) and stopped launchd agent if loaded. Existing automations are preserved."], json: { ok: true, schedulerEnabled: false } };
-    }
-    if (action === "start") {
-      if (!isBotSchedulerEnabled(opts.cfg)) {
-        if (daemonFlag) {
-          return { lines: ["Scheduler disabled; daemon exiting cleanly (0)."], exitCode: 0 };
-        }
-        throw new BotSchedulerDisabledError();
-      }
-      await runBotsSchedulerLoop({ botsHome: opts.botsHome });
-      return { lines: ["Scheduler stopped."], json: { ok: true } };
-    }
-    if (action === "install") {
-      if (process.platform !== "darwin") throw new Error("launchd installation is only supported on macOS.");
-      if (!isBotSchedulerEnabled(opts.cfg)) throw new BotSchedulerDisabledError();
-      const plist = schedulerPlistPath();
-      await fs.mkdir(path.dirname(plist), { recursive: true });
-      await fs.mkdir(opts.botsHome, { recursive: true, mode: 0o700 });
-      await fs.writeFile(plist, buildSchedulerPlist(opts.botsHome, { configDir: opts.env.JEO_CONFIG_DIR }), { encoding: "utf8", mode: 0o600 });
-      const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-      bootoutSchedulerLaunchd();
-      const boot = Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, plist], { stdout: "pipe", stderr: "pipe" });
-      if (boot.exitCode !== 0) {
-        throw new Error(`launchctl bootstrap failed: ${boot.stderr.toString().trim()}`);
-      }
-      return { lines: [`Installed and started ${BOTS_SCHEDULER_LAUNCHD_LABEL} (${plist}).`], json: { ok: true, plist } };
-    }
-    if (action === "uninstall") {
-      if (process.platform !== "darwin") throw new Error("launchd removal is only supported on macOS.");
-      const plist = schedulerPlistPath();
-      bootoutSchedulerLaunchd();
-      await fs.rm(plist, { force: true }).catch(() => undefined);
-      return { lines: [`Uninstalled ${BOTS_SCHEDULER_LAUNCHD_LABEL}.`], json: { ok: true } };
-    }
-    throw new Error(`Unknown scheduler action '${action}'. Expected status | enable | disable | start | install | uninstall.`);
+  if (action === "enable") {
+    await setBotSchedulerEnabled(true);
+    return { lines: ["Enabled local bot scheduler (`bots.schedulerEnabled = true`). Run `jeo bots scheduler start` or `install` to execute due jobs."], json: { ok: true, schedulerEnabled: true } };
   }
+  if (action === "disable") {
+    await setBotSchedulerEnabled(false);
+    bootoutSchedulerLaunchd();
+    return { lines: ["Disabled local bot scheduler (`bots.schedulerEnabled = false`) and stopped launchd agent if loaded. Existing automations are preserved."], json: { ok: true, schedulerEnabled: false } };
+  }
+  if (action === "start") {
+    if (!isBotSchedulerEnabled(opts.cfg)) {
+      if (daemonFlag) {
+        return { lines: ["Scheduler disabled; daemon exiting cleanly (0)."], exitCode: 0 };
+      }
+      throw new BotSchedulerDisabledError();
+    }
+    await runBotsSchedulerLoop({ botsHome: opts.botsHome });
+    return { lines: ["Scheduler stopped."], json: { ok: true } };
+  }
+  if (action === "install") {
+    if (process.platform !== "darwin") throw new Error("launchd installation is only supported on macOS.");
+    if (!isBotSchedulerEnabled(opts.cfg)) throw new BotSchedulerDisabledError();
+    const plist = schedulerPlistPath();
+    await fs.mkdir(path.dirname(plist), { recursive: true });
+    await fs.mkdir(opts.botsHome, { recursive: true, mode: 0o700 });
+    await fs.writeFile(plist, buildSchedulerPlist(opts.botsHome, { configDir: opts.env.JEO_CONFIG_DIR }), { encoding: "utf8", mode: 0o600 });
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+    bootoutSchedulerLaunchd();
+    const boot = Bun.spawnSync(["launchctl", "bootstrap", `gui/${uid}`, plist], { stdout: "pipe", stderr: "pipe" });
+    if (boot.exitCode !== 0) {
+      throw new Error(`launchctl bootstrap failed: ${boot.stderr.toString().trim()}`);
+    }
+    return { lines: [`Installed and started ${BOTS_SCHEDULER_LAUNCHD_LABEL} (${plist}).`], json: { ok: true, plist } };
+  }
+  if (action === "uninstall") {
+    if (process.platform !== "darwin") throw new Error("launchd removal is only supported on macOS.");
+    const plist = schedulerPlistPath();
+    bootoutSchedulerLaunchd();
+    await fs.rm(plist, { force: true }).catch(() => undefined);
+    return { lines: [`Uninstalled ${BOTS_SCHEDULER_LAUNCHD_LABEL}.`], json: { ok: true } };
+  }
+  throw new Error(`Unknown scheduler action '${action}'. Expected status | enable | disable | start | install | uninstall.`);
+}
 
+async function handleAutomationsAction(
+  args: string[],
+  opts: { botsHome: string; prefix: string; env: Record<string, string | undefined>; cfg: Config },
+): Promise<BotsActionResult> {
   // `automations <slug> [list|add|pause|resume|run-now|rm]`
   const slug = args[0];
   const action = (args[1] ?? "list").toLowerCase();
@@ -852,4 +660,22 @@ export async function runSchedulerCommand(
   }
 
   throw new Error(`Unknown automations action '${action}'. Expected list | add | pause | resume | run-now | rm.`);
+}
+
+export async function runSchedulerCommand(
+  sub: string,
+  args: string[],
+  opts: { botsHome: string; prefix: string; env: Record<string, string | undefined>; cfg: Config },
+): Promise<BotsActionResult> {
+  if (sub === "runs") {
+    const slug = args[0];
+    const runs = listAutomationRuns(opts.botsHome, slug, 20);
+    if (runs.length === 0) return { lines: ["No automation runs recorded yet."], json: { runs: [] } };
+    return {
+      lines: runs.map(r => `${r.id}\t${r.slug}\t${r.status}\t${r.delivery_status ?? "-"}\t${r.started_at}`),
+      json: { runs },
+    };
+  }
+  if (sub === "scheduler") return handleSchedulerAction(args, opts);
+  return handleAutomationsAction(args, opts);
 }

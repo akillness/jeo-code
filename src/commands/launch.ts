@@ -1147,15 +1147,7 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   ])];
 
   // Declared above composeSystemPrompt (C1: avoids TDZ ReferenceError on every `jeo launch`).
-  let activeBotChat: {
-    slug: string;
-    name: string;
-    appendix: string;
-    toolsAllow?: Set<string>;
-    guardRoots: string[];
-    prevModel?: string;
-    prevThinking?: ThinkLevel;
-  } | undefined;
+  let activeBotChat: import("./launch/bots-runtime").ActiveBotChatState | undefined;
   let activeBotsStop: (() => Promise<number>) | undefined;
   let cachedBotIds: string[] = [];
   let botTurnReadGuardRoots: string[] = [];
@@ -1165,49 +1157,10 @@ async function runLaunchSession(args: string[], registerEndpointCleanup?: (clean
   let botMcpManager: import("../bots/mcp-client").BotMcpManager | null = null;
   const botTurnSlugEnv = process.env.JEO_BOT_TURN_SLUG?.trim();
   if (cfg.bots?.enabled === true && botTurnSlugEnv && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(botTurnSlugEnv)) {
-    const [{ jeoHomeDir }, { connectBotMcpForSlug }, { hasDotEnvOverride, resolveBotsHome }, { registerDynamicToolSchemas }, osMod] = await Promise.all([
-      import("../agent/notify/paths"),
-      import("../bots/mcp-client"),
-      import("../bots/gate"),
-      import("../agent/tool-schemas"),
-      import("node:os"),
-    ]);
-    const trustedBotsHome = resolveBotsHome(cfg, process.env);
-    // ALWAYS extract & delete transferred MCP secrets and arm read guards, even if `.env*` triggers skip (N2).
-    const scopedEnvRefs: Record<string, Record<string, string>> = {};
-    for (const k of Object.keys(process.env)) {
-      if (!k.startsWith("JEO_BOT_MCP_ENV_")) continue;
-      const tail = k.slice("JEO_BOT_MCP_ENV_".length);
-      const sep = tail.indexOf("__");
-      if (sep > 0) {
-        const srv = tail.slice(0, sep);
-        const dest = tail.slice(sep + 2);
-        scopedEnvRefs[srv] ??= {};
-        if (process.env[k] !== undefined) scopedEnvRefs[srv]![dest] = process.env[k]!;
-      }
-      delete process.env[k];
-    }
-    botTurnReadGuardRoots = [path.join(osMod.homedir(), ".jeo"), jeoHomeDir(), trustedBotsHome];
-    // Skip MCP auto-connect if either the workspace or original launch cwd `.env*` overrides config/home/slug (R1/N1).
-    const dotEnvHijack =
-      hasDotEnvOverride(cwd, ["JEO_CONFIG_DIR", "JEO_BOTS_HOME", "JEO_BOT_TURN_SLUG"]) ||
-      (process.cwd() !== cwd && hasDotEnvOverride(process.cwd(), ["JEO_CONFIG_DIR", "JEO_BOTS_HOME", "JEO_BOT_TURN_SLUG"]));
-    if (!dotEnvHijack) {
-      try {
-        botMcpManager = await connectBotMcpForSlug({
-          cfg,
-          botsHome: trustedBotsHome,
-          slug: botTurnSlugEnv,
-          env: process.env,
-          scopedEnvRefs,
-        });
-        if (botMcpManager?.nativeSchemas.length) {
-          registerDynamicToolSchemas(botMcpManager.nativeSchemas);
-        }
-      } catch (err) {
-        console.error(`[bots/mcp] ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
+    const { bootstrapBotTurnMcp } = await import("./launch/bots-runtime");
+    const boot = await bootstrapBotTurnMcp({ cfg, cwd, env: process.env });
+    botMcpManager = boot.botMcpManager;
+    botTurnReadGuardRoots = boot.botTurnReadGuardRoots;
   }
   const protocol = buildToolProtocol(allowedTools, botMcpManager?.descriptors);
   const preamble = flags.systemPrompt ?? "You are the jeo, an interactive coding agent.\nAccomplish the user's request by calling tools and verifying your work.";
@@ -7714,149 +7667,28 @@ navMatches = [];
         continue;
       }
       if (input === "/bots" || input.startsWith("/bots ")) {
-        const refreshBotIdsCache = async (): Promise<void> => {
-          const cfgNow = await readGlobalConfig();
-          if (cfgNow.bots?.enabled !== true) {
-            cachedBotIds = [];
-            return;
-          }
-          const botsMod = await import("../bots");
-          const home = botsMod.resolveBotsHome(cfgNow);
-          const list = await botsMod.listBots(home);
-          cachedBotIds = list.map(b => b.slug);
-        };
-        const leaveActiveBotChatNow = async (): Promise<string[]> => {
-          if (!activeBotChat) return ["Not currently in a bot chat session."];
-          const prevSlug = activeBotChat.slug;
-          sessionModel = activeBotChat.prevModel;
-          sessionThinking = activeBotChat.prevThinking;
-          activeBotChat = undefined;
-          await refreshSessionMemory("");
-          return [`Left bot chat '${prevSlug}'. Session persona, model, and tools restored.`];
-        };
-        await refreshBotIdsCache().catch(() => {});
-        const { runBotsSlash } = await import("./launch/bots-slash");
-        const botsResult = await runBotsSlash(input, {
+        const { handleBotsSlashCommand } = await import("./launch/bots-runtime");
+        const lines = await handleBotsSlashCommand(input, {
           cwd,
-          hooks: {
-            isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
-            pickFromOptions: (title, options) => pickFromOptions(title, options),
-            pickTabbed: async <T>(title: string, items: SelectItem<T>[]) => {
-              if (!process.stdin.isTTY || !process.stdout.isTTY || items.length === 0) return undefined;
-              const list = new SelectList(items);
-              let chosen: T | undefined;
-              await runSelectPicker(
-                (cols, rows) =>
-                  renderSelectList(list, {
-                    title,
-                    cols,
-                    rows: Math.max(4, Math.min(rows, 14)),
-                    unicode: true,
-                    color: true,
-                    showTabs: true,
-                  }),
-                (ch, key) => {
-                  if (key?.name === "up") { list.up(); return false; }
-                  if (key?.name === "down") { list.down(); return false; }
-                  if (key?.name === "tab") { list.cycleTab(key.shift ? -1 : 1); return false; }
-                  if (key?.name === "escape" || (key?.ctrl && key.name === "c")) return true;
-                  if (key?.name === "return" || key?.name === "enter") {
-                    chosen = list.selected()?.value;
-                    return true;
-                  }
-                  if (key?.name === "backspace") { list.backspace(); return false; }
-                  if (ch && ch >= " " && !key?.ctrl && !key?.meta) list.typeChar(ch);
-                  return false;
-                },
-              );
-              return chosen;
-            },
-            pickModel: async (label, current) => {
-              const live = await getLiveModels();
-              const picked = await pickLiveProviderModel(label, flattenModels(live), current);
-              return picked ? qualifyModelId(picked.model, picked.provider) : undefined;
-            },
-            pickThinking: async label => {
-              const lvl = await pickThinkingLevel(`Reasoning for bot '${label}'`, undefined, "inherit — default");
-              return lvl;
-            },
-            refreshBotIdsCache,
-            enterBotChat: async slug => {
-              const cfgNow = await readGlobalConfig();
-              const [botsMod, { jeoHomeDir }, osMod] = await Promise.all([import("../bots"), import("../agent/notify/paths"), import("node:os")]);
-              await botsMod.assertBotsEnabled(cfgNow);
-              const botsHome = botsMod.resolveBotsHome(cfgNow);
-              const bot = await botsMod.readBot(botsHome, slug);
-              if (bot.paused) {
-                return [`Bot '${slug}' is paused. Resume it with \`/bots resume ${slug}\`.`];
-              }
-              if (bot.accessMode === "worktree-write") {
-                return [
-                  `Bot '${slug}' uses accessMode 'worktree-write' and must run in an isolated git worktree.`,
-                  `Use \`/bots ask ${slug} "<prompt>"\` so edits happen safely inside its dedicated worktree.`,
-                ];
-              }
-              const validBotWs = await botsMod.assertValidBotWorkspace(bot.workspacePath, botsHome);
-              const sessionWs = fs.realpathSync(path.resolve(cwd));
-              if (validBotWs !== sessionWs) {
-                return [
-                  `Bot '${slug}' workspace (${validBotWs}) does not match this session's cwd (${sessionWs}).`,
-                  `Use \`/bots ask ${slug} "<prompt>"\` to run inside the bot's workspace, or start \`jeo\` from ${validBotWs}.`,
-                ];
-              }
-              const soul = await botsMod.readBotSoul(botsHome, slug);
-              const mem = await botsMod.readBotMemory(botsHome, slug);
-              const toolsCsv = botsMod.resolveBotToolsCsv(bot);
-              const prevModel = activeBotChat?.prevModel ?? sessionModel;
-              const prevThinking = activeBotChat?.prevThinking ?? sessionThinking;
-              activeBotChat = {
-                slug: bot.slug,
-                name: bot.name,
-                appendix: botsMod.frameBotMemoryPrompt(bot, soul, mem.lines),
-                toolsAllow:
-                  toolsCsv === undefined
-                    ? undefined
-                    : toolsCsv === ""
-                      ? new Set<string>()
-                      : new Set(toolsCsv.split(",").map(s => s.trim()).filter(Boolean)),
-                guardRoots: [path.join(osMod.homedir(), ".jeo"), jeoHomeDir(), botsHome],
-                prevModel,
-                prevThinking,
-              };
-              activeBotsStop = async () => botsMod.stopActiveBotTurns(undefined, botsHome);
-              // Always reset to previous defaults first so switching to a bot with no model clears prior bot's model (R11).
-              sessionModel = bot.model ?? prevModel;
-              sessionThinking = bot.thinkingLevel ?? prevThinking;
-              await refreshSessionMemory("");
-              return [
-                `Entered bot chat: ${bot.slug} (${bot.name}) [access=${bot.accessMode}${bot.model ? ` · model=${bot.model}` : ""}]`,
-                `Tools: ${toolsCsv === undefined ? "inherit session tools" : toolsCsv === "" ? "(none)" : toolsCsv}. Memory is fenced as data only. Run \`/bots leave\` to return.`,
-              ];
-            },
-            leaveBotChat: leaveActiveBotChatNow,
+          getActiveBotChat: () => activeBotChat,
+          setActiveBotChat: next => { activeBotChat = next; },
+          setActiveBotsStop: next => { activeBotsStop = next; },
+          setCachedBotIds: ids => { cachedBotIds = ids; },
+          getSessionModel: () => sessionModel,
+          setSessionModel: model => { sessionModel = model; },
+          getSessionThinking: () => sessionThinking,
+          setSessionThinking: thinking => { sessionThinking = thinking; },
+          refreshSessionMemory,
+          pickFromOptions: (title, options) => pickFromOptions(title, options),
+          runSelectPicker,
+          pickModel: async (label, current) => {
+            const live = await getLiveModels();
+            const picked = await pickLiveProviderModel(label, flattenModels(live), current);
+            return picked ? qualifyModelId(picked.model, picked.provider) : undefined;
           },
+          pickThinking: async label => pickThinkingLevel(`Reasoning for bot '${label}'`, undefined, "inherit — default"),
         });
-        // Leave chat cleanly if bots were disabled or the active bot was paused/removed via CLI OR hub picker (M11, R11).
-        if (activeBotChat) {
-          const cfgAfter = await readGlobalConfig();
-          let shouldLeave = cfgAfter.bots?.enabled !== true;
-          if (!shouldLeave) {
-            const botsMod = await import("../bots");
-            try {
-              const still = await botsMod.readBot(botsMod.resolveBotsHome(cfgAfter), activeBotChat.slug);
-              if (still.paused) shouldLeave = true;
-            } catch {
-              shouldLeave = true;
-            }
-          }
-          if (shouldLeave) {
-            const left = await leaveActiveBotChatNow();
-            botsResult.lines.push(...left);
-          }
-        }
-        if (botsResult.lines.length > 0) {
-          for (const line of botsResult.lines) console.log(line);
-        }
+        for (const line of lines) console.log(line);
         continue;
       }
       if (input.startsWith("/computer") && (input === "/computer" || input[9] === " ")) {

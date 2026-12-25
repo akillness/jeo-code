@@ -3,6 +3,7 @@
  * and exact center-pixel forward/inverse coordinate transforms for HiDPI & multi-monitor setups.
  */
 import * as os from "node:os";
+import { runCuaSubprocess } from "./subprocess";
 
 export const PARETO_MAX_WIDTH = 1280;
 export const PARETO_MAX_HEIGHT = 768;
@@ -185,28 +186,8 @@ export function parseMacScreensJson(rawJson: string): DisplayBounds[] {
 }
 
 async function defaultExecStdout(cmd: string[], timeoutMs = 2_000): Promise<string | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
-    const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).then(
-      ([stdout, , code]) => (code === 0 ? stdout : null),
-    );
-    done.catch(() => {});
-    const result = await Promise.race([
-      done,
-      new Promise<null>(resolve => {
-        timer = setTimeout(() => {
-          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-          resolve(null);
-        }, timeoutMs);
-      }),
-    ]);
-    return result;
-  } catch {
-    return null;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  const res = await runCuaSubprocess(cmd, { timeoutMs });
+  return res.success ? res.stdout : null;
 }
 
 export class DisplayRegistry {

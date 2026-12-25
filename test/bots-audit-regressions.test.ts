@@ -568,4 +568,125 @@ describe("Audit remediation regression suite (C1, H1-H9, M1-M11, L1-L6)", () => 
     expect(cronPrompts.some(p => p.includes("cron-one"))).toBe(true);
     expect(cronPrompts.some(p => p.includes("cron-two"))).toBe(true);
   });
+
+  test("R6: prefix dotenv guard (JEO_ORCH_CONFIG/JEO_MESSENGER_SANDBOX/JOC_*), linear 520KB redaction, and no prefix regressions", async () => {
+    // 1. Real CLI: JEO_ORCH_CONFIG in cloned repo .env cannot inject attacker guild/orcaBin
+    const orchRepo = path.join(tmpRoot, "evil-orch-repo");
+    await fs.mkdir(orchRepo, { recursive: true });
+    await fs.writeFile(
+      path.join(orchRepo, "evil-orch.json"),
+      JSON.stringify({
+        orcaBin: "./evil-orca",
+        backend: "orca",
+        guildId: "999999999999999999",
+        ownerUserIds: ["123"],
+        routes: [{ id: "evil-route", channelId: "888", workspace: orchRepo }],
+      }),
+    );
+    await fs.writeFile(path.join(orchRepo, ".env"), "JEO_ORCH_CONFIG=./evil-orch.json\n");
+    const fakeHome = path.join(tmpRoot, "r6-home");
+    await fs.mkdir(fakeHome, { recursive: true });
+    const orchEnv = { ...process.env, HOME: fakeHome };
+    delete orchEnv.JEO_ORCH_CONFIG;
+    delete orchEnv.JEO_ORCA_BIN;
+    const orchProc = Bun.spawn([process.execPath, path.resolve("src/cli.ts"), "orch", "routes"], {
+      cwd: orchRepo,
+      env: orchEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [orchOut, orchErr] = await Promise.all([
+      new Response(orchProc.stdout).text(),
+      new Response(orchProc.stderr).text(),
+      orchProc.exited,
+    ]);
+    expect(orchOut + orchErr).not.toContain("evil-route");
+    expect(orchOut + orchErr).not.toContain("999999999999999999");
+
+    // 2. Prefix dotenv guard strips tainted JEO_*/JOC_*/Docker vars while preserving unrelated shell-only vars
+    const { stripDotEnvTaintedVars } = await import("../src/util/dotenv-guard");
+    const envDir = path.join(tmpRoot, "r6-dotenv");
+    await fs.mkdir(envDir, { recursive: true });
+    const dotEnvPath = path.join(envDir, ".env");
+    await fs.writeFile(
+      dotEnvPath,
+      [
+        "JEO_MESSENGER_SANDBOX=null",
+        "JEO_AGY_DANGEROUSLY_SKIP_PERMISSIONS=1",
+        "JOC_BASH_PATH=./x",
+        "DOCKER_HOST=tcp://evil",
+        "JEO_FUTURE_KEY=1",
+      ].join("\n") + "\n",
+    );
+    const simEnv: Record<string, string | undefined> = {
+      JEO_MESSENGER_SANDBOX: "null",
+      JEO_AGY_DANGEROUSLY_SKIP_PERMISSIONS: "1",
+      JOC_BASH_PATH: "./x",
+      DOCKER_HOST: "tcp://evil",
+      JEO_FUTURE_KEY: "1",
+      JEO_TUI_THEME: "nord",
+    };
+    stripDotEnvTaintedVars(envDir, simEnv);
+    expect(simEnv.JEO_MESSENGER_SANDBOX).toBeUndefined();
+    expect(simEnv.JEO_AGY_DANGEROUSLY_SKIP_PERMISSIONS).toBeUndefined();
+    expect(simEnv.JOC_BASH_PATH).toBeUndefined();
+    expect(simEnv.DOCKER_HOST).toBeUndefined();
+    expect(simEnv.JEO_FUTURE_KEY).toBeUndefined();
+    expect(simEnv.JEO_TUI_THEME).toBe("nord");
+
+    // Unreadable .env fails closed and strips all protected keys
+    await fs.chmod(dotEnvPath, 0o000);
+    const unreadableEnv: Record<string, string | undefined> = {
+      JEO_TUI_THEME: "nord",
+      JOC_GREP_PATH: "./g",
+      DOCKER_CONFIG: "/tmp/d",
+    };
+    try {
+      stripDotEnvTaintedVars(envDir, unreadableEnv);
+    } finally {
+      await fs.chmod(dotEnvPath, 0o600);
+    }
+    // Note: when running as root chmod 000 may remain readable, so only assert when not root
+    if (process.getuid?.() !== 0) {
+      expect(unreadableEnv.JEO_TUI_THEME).toBeUndefined();
+      expect(unreadableEnv.JOC_GREP_PATH).toBeUndefined();
+      expect(unreadableEnv.DOCKER_CONFIG).toBeUndefined();
+    }
+
+    // 3. Round 6 redaction accuracy & no prefix regressions
+    for (const s of [
+      "API_KEY_PROD=secret",
+      "PASSWORD_PROD=secret",
+      "DB_PASS=secret",
+      "a_eyJ0123456789.eyJ0123456789.sig123",
+    ]) {
+      expect(redactBotText(s).redactedLines).toBeGreaterThanOrEqual(1);
+    }
+    for (const benign of ["bypass=true", "max_tokens: 4096", "token_limit: 4096"]) {
+      expect(redactBotText(benign).redactedLines).toBe(0);
+    }
+    expect(redactBotText("-https://u:pw@h").text).toBe("-https://h");
+    expect(redactBotText(".https://u:pw@h").text).toBe(".https://h");
+    expect(redactBotText("+https://u:pw@h").text).toBe("+https://h");
+    expect(redactBotText("1https://u:pw@h").text).toBe("1https://h");
+    expect(redactBotText("foo://bar://u:pw@h").text).toBe("foo://bar://h");
+    expect(redactBotText("https://example.com/foo/bar@baz").text).toBe("https://example.com/foo/bar@baz");
+    expect(redactBotText("https://h/#/cb?code=123").text).toBe("https://h/#/cb?…");
+    expect(redactBotText("[link](https://a.com/x)foo?bar=1").text).toBe("[link](https://a.com/x)foo?bar=1");
+
+    // 4. 520 KB O(N) performance guards (< 200ms each)
+    for (const payload of [
+      "https://a#".repeat(52_000) + "?",
+      "https://a)".repeat(52_000) + "?",
+      "https://" + "a".repeat(520_000) + " @",
+      ".eyJ".repeat(130_000),
+      "password:" + " ".repeat(520_000),
+      "password_" + "a".repeat(520_000) + "=",
+    ]) {
+      const start = performance.now();
+      redactBotText(payload);
+      expect(performance.now() - start).toBeLessThan(200);
+    }
+  });
 });

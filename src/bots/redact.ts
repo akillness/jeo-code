@@ -100,43 +100,122 @@ export function assertSafeImportPath(inputPath: string, opts: { mustBeFile?: boo
   return real;
 }
 
-// Fast O(N) substring pre-filter + linear delimiters prevents ReDoS while matching long env var names & padded separators.
+// Fast O(N) substring pre-filter + lookbehind-free linear scanners prevent ReDoS while matching long/suffixed names & padded delimiters.
 const SECRET_LINE_HINT_RE = /(?:key|token|secret|credential|pass|pwd|authorization|bearer)/i;
-const SECRET_LINE_RE =
-  /(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|authorization|bearer|token)["']?[ \t]{0,16}(?:[:=][ \t]*\S+|[ \t]{1,16}(?:is[ \t]{1,16})?(?!are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S+)/i;
+const SECRET_ASSIGN_RE =
+  /(?:(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|passphrase|password|passwd|pwd|(?:^|[^a-z0-9])pass)(?:[_-][a-z0-9_-]{1,32})?|credentials?|authorization|bearer|token)["']?[ \t]{0,16}[:=][ \t]*\S/i;
+
+const SECRET_PROSE_RE =
+  /(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key|[_-]?token)?|credentials?|passphrase|password|passwd|pwd|authorization|bearer|token)["']?[ \t]{1,16}(?:is[ \t]{1,16})?(?!are\b|for\b|to\b|from\b|in\b|of\b|not\b|or\b|and\b|file\b|ref\b|name\b|path\b|env\b|here\b|below\b|above\b|check\b|policy\b|guard\b|must\b|should\b|will\b|can\b|never\b|only\b)\S/i;
 
 const SECRET_SHAPE_RE =
-  /(?:sk-ant-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpas]-[A-Za-z0-9-]{8,}|gh[opusr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|tvly-[A-Za-z0-9_-]{12,}|[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})/i;
+  /(?:sk-ant-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpas]-[A-Za-z0-9-]{8,}|gh[opusr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|tvly-[A-Za-z0-9_-]{12,}|[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})/i;
 
-const URL_USERINFO_RE = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)[^@\s/]+@/gi;
+function isB64UrlCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 45;
+}
+
+function hasJwtShape(line: string): boolean {
+  if (!line.includes(".")) return false;
+  const lower = line.toLowerCase();
+  let pos = lower.indexOf(".eyj", 0);
+  while (pos !== -1) {
+    let h = pos - 1;
+    while (h >= 0 && isB64UrlCode(line.charCodeAt(h))) h--;
+    const header = lower.slice(h + 1, pos);
+    const eIdx = header.indexOf("eyj");
+    if (eIdx !== -1 && header.length - (eIdx + 3) >= 10) {
+      let p = pos + 4;
+      while (p < line.length && isB64UrlCode(line.charCodeAt(p))) p++;
+      if (p - (pos + 4) >= 10 && p < line.length && line.charCodeAt(p) === 46) {
+        let s = p + 1;
+        while (s < line.length && isB64UrlCode(line.charCodeAt(s))) s++;
+        if (s - (p + 1) >= 6) return true;
+      }
+    }
+    pos = lower.indexOf(".eyj", pos + 4);
+  }
+  return false;
+}
+
+function isSchemeChar(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 45 || c === 46;
+}
+
+function isAlpha(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function scrubUrlUserinfo(line: string): { line: string; count: number } {
+  if (!line.includes("@") || !line.includes("://")) return { line, count: 0 };
+  let pos = 0;
+  let lastCopied = 0;
+  let res = "";
+  let count = 0;
+  while (pos < line.length) {
+    const sep = line.indexOf("://", pos);
+    if (sep === -1) break;
+    let s = sep - 1;
+    const minS = Math.max(0, sep - 32);
+    let hasLetter = false;
+    while (s >= minS && isSchemeChar(line.charCodeAt(s))) {
+      if (isAlpha(line.charCodeAt(s))) hasLetter = true;
+      s--;
+    }
+    const afterSep = sep + 3;
+    if (!hasLetter) {
+      pos = afterSep;
+      continue;
+    }
+    let i = afterSep;
+    while (i < line.length) {
+      const ch = line.charCodeAt(i);
+      if (ch === 64 || ch === 47 || ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12) break;
+      i++;
+    }
+    if (i > afterSep && i < line.length && line.charCodeAt(i) === 64) {
+      res += line.slice(lastCopied, afterSep);
+      lastCopied = i + 1;
+      pos = i + 1;
+      count++;
+    } else if (i > afterSep && i < line.length && line.charCodeAt(i) === 47 && line.charCodeAt(i - 1) === 58) {
+      pos = i - 1;
+    } else {
+      pos = Math.max(afterSep, i);
+    }
+  }
+  return count > 0 ? { line: res + line.slice(lastCopied), count } : { line, count: 0 };
+}
 
 function scrubUrlQueries(line: string): { line: string; count: number } {
-  if (!line.includes("?")) return { line, count: 0 };
+  if (!line.includes("?") || !line.includes("://")) return { line, count: 0 };
   let count = 0;
   const out = line.replace(/\S+/g, token => {
     if (!token.includes("?") || !token.includes("://")) return token;
     const lower = token.toLowerCase();
     let cursor = 0;
+    let nextHttp = lower.indexOf("http://", 0);
+    let nextHttps = lower.indexOf("https://", 0);
     let res = "";
     let changed = false;
     while (cursor < token.length) {
-      const iHttp = lower.indexOf("http://", cursor);
-      const iHttps = lower.indexOf("https://", cursor);
+      if (nextHttp !== -1 && nextHttp < cursor) nextHttp = lower.indexOf("http://", cursor);
+      if (nextHttps !== -1 && nextHttps < cursor) nextHttps = lower.indexOf("https://", cursor);
       let start = -1;
       let schemeLen = 0;
-      if (iHttp !== -1 && (iHttps === -1 || iHttp < iHttps)) {
-        start = iHttp;
+      if (nextHttp !== -1 && (nextHttps === -1 || nextHttp < nextHttps)) {
+        start = nextHttp;
         schemeLen = 7;
-      } else if (iHttps !== -1) {
-        start = iHttps;
+      } else if (nextHttps !== -1) {
+        start = nextHttps;
         schemeLen = 8;
       }
       if (start === -1) break;
       const bodyStart = start + schemeLen;
       let i = bodyStart;
-      while (i < token.length && token[i] !== "?" && token[i] !== "#") i++;
+      while (i < token.length && token[i] !== "?" && token[i] !== ")") i++;
       if (i >= token.length) break;
-      if (token[i] === "#" || i === bodyStart) {
+      if (token[i] === ")" || i === bodyStart) {
         res += token.slice(cursor, i + 1);
         cursor = i + 1;
         continue;
@@ -191,7 +270,10 @@ export function redactBotText(input: string): RedactionResult {
       continue;
     }
 
-    if ((SECRET_LINE_HINT_RE.test(rawLine) && SECRET_LINE_RE.test(rawLine)) || SECRET_SHAPE_RE.test(rawLine)) {
+    const looksLikeSecretLine =
+      SECRET_LINE_HINT_RE.test(rawLine) &&
+      (((rawLine.includes("=") || rawLine.includes(":")) && SECRET_ASSIGN_RE.test(rawLine)) || SECRET_PROSE_RE.test(rawLine));
+    if (looksLikeSecretLine || SECRET_SHAPE_RE.test(rawLine) || hasJwtShape(rawLine)) {
       redactedLines++;
       out.push(REDACTED_LINE_MARKER);
       continue;
@@ -199,12 +281,13 @@ export function redactBotText(input: string): RedactionResult {
 
     let line = rawLine;
     if (line.includes("://")) {
-      if (line.includes("@") && URL_USERINFO_RE.test(line)) {
-        scrubbedUrls++;
-        URL_USERINFO_RE.lastIndex = 0;
-        line = line.replace(URL_USERINFO_RE, "$1");
+      if (line.includes("@")) {
+        const u = scrubUrlUserinfo(line);
+        if (u.count > 0) {
+          scrubbedUrls++;
+          line = u.line;
+        }
       }
-      URL_USERINFO_RE.lastIndex = 0;
       if (line.includes("?")) {
         const q = scrubUrlQueries(line);
         if (q.count > 0) {
